@@ -8,7 +8,7 @@ import type { Scope } from "./routing.js";
 import { REDACTED } from "./redact.js";
 import type { Store } from "./store.js";
 
-const VERSION = "0.4.5";
+const VERSION = "0.5.0";
 const MAX_TRANSCRIPT_BYTES = 1536 * 1024;
 const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
 const scopeArgs = {

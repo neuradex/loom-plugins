@@ -86,6 +86,10 @@ disk until then. Bug-report previews use the same redactor, and a credential pas
 prompt no longer reaches the recall query or the local receipt. Record ids still hash the line
 as read, so re-reading a line does not upload it twice.
 
+Version 0.5.0 adds the working board from Loom CLI: `inquiry_open` / `inquiry_close`
+register the questions the model hunts down while coding, and closed questions land in the
+graph as knowledge for later sessions.
+
 The plugin keeps the host MCP connection in a supervisor and runs capture/tools
 in a replaceable worker. Requests have a 30-second response deadline; an independent
 status probe detects idle stalls, and a 60-second collection watchdog ends a stuck
