@@ -27,6 +27,19 @@ pair is collapsed on the next upload, keeping the further valid cursor so no lin
 second time. Records that both sources had already queued still upload, and lines that 0.4.0
 already uploaded twice stay on the server until it removes them.
 
+Version 0.4.2 lets an organization member move a session to the organization's team
+graph by name. `switch_graph` and `/loom-memory:switch` accept the organization's name or
+`org:<name>` as well as a slug, and `.loom.yml` still receives the plain slug, so its format
+and loom-cli's reading of it are unchanged. `list_graphs` shows the team graph as
+"<organization> (team)". When a member asks to create a graph, the server's refusal now
+reaches the session with its pointer to the team graph, instead of a generic "owners only".
+Switching by name needs the team graphs from
+[nd-cloud #596](https://github.com/neuradex/nd-cloud/pull/596); an older server lists none,
+so only switching by slug works there. Committing `graph: <team slug>` in `.loom.yml` applies
+to everyone who opens the repository: sessions of people outside that organization get 403 on
+capture, and their records stay queued and retried rather than falling back to their personal
+graph.
+
 The plugin keeps the host MCP connection in a supervisor and runs capture/tools
 in a replaceable worker. Requests have a 30-second response deadline; an independent
 status probe detects idle stalls, and a 60-second collection watchdog ends a stuck

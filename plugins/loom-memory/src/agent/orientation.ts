@@ -37,6 +37,7 @@ export function sessionOrientation(store: Store, project: Project | undefined, s
 		`Capture is automatic through hooks: ${captured} in the last 24 h, ${upload}, ${queued} queued; nothing needs to be saved by hand.`,
 		"Recall arrives with each prompt as cards (ref, kind, date, snippet) under a receipt; read a card's full text with memory_read and call report_memory_use before finishing.",
 		"Graph tools on this server: memory_status, list_graphs, switch_graph, create_graph — or /loom-memory:graph, /loom-memory:switch, /loom-memory:create. The remote `loom` server searches the same memory directly (search, fetch, remember).",
+		"For work the team should share, every organization member can already use that organization's team graph (list_graphs labels it \"<org> (team)\"): switch_graph or /loom-memory:switch with the organization name. No owner needs to create a graph first.",
 	].join("\n");
 	return settings.notifications.session_start ? { additionalContext, systemMessage } : { additionalContext };
 }
