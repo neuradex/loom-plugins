@@ -12,37 +12,68 @@ async function request(store: Store, path: string, body: unknown, fetcher: typeo
 		...(body === undefined ? {} : { body: JSON.stringify(body) }), redirect: "error", signal: AbortSignal.timeout(10_000) });
 	let response = await send(token);
 	if (response.status === 401 && store.config.oauth) response = await send(await accessToken(store.home, store.config, fetcher, token));
-	if (!response.ok) throw new Error(`Graph request failed (HTTP ${response.status}). Verify organization ownership, access and slug. After a timeout, check list_graphs before retrying creation.`);
+	if (!response.ok) {
+		// A member's create attempt is refused with a pointer to the organization's team graph;
+		// surface that sentence so the agent switches there instead of giving up on recording.
+		const detail = await response.json().catch(() => null) as { message?: unknown } | null;
+		const hint = typeof detail?.message === "string" ? ` ${detail.message.slice(0, 500)}` : " Verify organization ownership, access and slug. Members can use their organization's team graph from list_graphs without creating one.";
+		throw new Error(`Graph request failed (HTTP ${response.status}).${hint} After a timeout, check list_graphs before retrying creation.`);
+	}
 	return response.json();
 }
 async function graphs(store: Store, fetcher: typeof fetch) {
 	const result = await request(store, "/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_graphs", arguments: {} } }, fetcher);
 	const text = result.result?.content?.find((item: any) => item.type === "text")?.text;
 	if (result.result?.isError || !text) throw new Error("Could not verify accessible graphs. The current graph is unchanged.");
-	const parsed = z.object({ graphs: z.array(z.object({ id: z.string(), slug: z.string().nullable().optional(), kind: z.string().optional(), name: z.string().nullable().optional() })) }).parse(JSON.parse(text));
+	const parsed = z.object({ graphs: z.array(z.object({
+		id: z.string(), slug: z.string().nullable().optional(), kind: z.string().optional(), name: z.string().nullable().optional(),
+		isOrgDefault: z.boolean().optional(), label: z.string().optional(),
+		organization: z.object({ id: z.string(), name: z.string() }).nullable().optional(),
+	})) }).parse(JSON.parse(text));
 	return parsed;
+}
+type Listed = Awaited<ReturnType<typeof graphs>>["graphs"][number];
+
+/** What switch_graph accepts, turned into the slug written to .loom.yml (null = personal).
+ * A slug wins; otherwise an organization name (or "org:<name>") selects that organization's team
+ * graph, so a member can say "switch to Neuradex" without knowing the slug. .loom.yml always gets
+ * the slug, which Loom CLI reads unchanged. */
+export function resolveGraphTarget(requested: string, available: readonly Listed[]): string | null {
+	const wanted = requested.trim();
+	if (!wanted || wanted.toLowerCase() === "personal") {
+		if (!available.some(g => g.kind === "personal")) throw new Error("Personal memory is not accessible. No configuration was changed.");
+		return null;
+	}
+	if (available.some(g => g.slug === wanted)) return wanted;
+	const org = wanted.replace(/^org:/i, "").trim().toLowerCase();
+	const team = available.filter(g => g.isOrgDefault && g.slug && (g.organization?.name.trim().toLowerCase() === org || g.organization?.id === org));
+	if (team.length === 1) return team[0]!.slug!;
+	const choices = available.map(g => g.kind === "personal" ? "personal" : `${g.slug}${g.label ? ` — ${g.label}` : ""}`).join("; ");
+	if (team.length > 1) throw new Error(`"${requested}" names more than one organization. Pass the team graph's slug instead: ${choices}. No configuration was changed.`);
+	throw new Error(`"${requested}" is not an accessible graph slug or organization name. Accessible: ${choices}. No configuration was changed.`);
 }
 export function registerGraphTools(server: McpServer, routing: Routing, fetcher = fetch): void {
 	const run = async (fn: () => Promise<unknown>) => {
 		try { return { content: [{ type: "text" as const, text: JSON.stringify(await fn()) }] }; }
 		catch (error) { return { isError: true, content: [{ type: "text" as const, text: error instanceof Error && !["ZodError", "SyntaxError"].includes(error.name) ? error.message : "Invalid graph response. The pending data is retained." }] }; }
 	};
-	server.registerTool("list_graphs", { description: "List accessible Loom graphs before switching.", inputSchema: {}, annotations: { readOnlyHint: true } },
+	server.registerTool("list_graphs", { description: "List accessible Loom graphs before switching. Each team organization has one team graph (isOrgDefault, label \"<org> (team)\") that every member can read and write without an owner creating anything — use it for work the team should share.", inputSchema: {}, annotations: { readOnlyHint: true } },
 		() => run(async () => graphs(await routing.base(), fetcher)));
-	server.registerTool("list_graph_organizations", { description: "List organizations and your role. Graph creation requires ownership.", inputSchema: {}, annotations: { readOnlyHint: true } },
+	server.registerTool("list_graph_organizations", { description: "List organizations, your role and each organization's team graph (defaultGraph). Members already have the team graph; only owners create additional graphs.", inputSchema: {}, annotations: { readOnlyHint: true } },
 		() => run(async () => request(await routing.base(), "/me/organizations", undefined, fetcher)));
 	server.registerTool("create_graph", {
-		description: "Create a graph when requested by the user, using the same API as Loom CLI. Creation does not switch sessions: call switch_graph next if requested. Check list_graphs after ambiguous failure before retrying.",
+		description: "Create an additional graph when the user explicitly asks for a new one (organization owners only), using the same API as Loom CLI. To record work the team shares, switch to the organization's existing team graph instead. Creation does not switch sessions: call switch_graph next if requested. Check list_graphs after ambiguous failure before retrying.",
 		inputSchema: { organization_id: z.string().uuid(), slug, name: z.string().trim().min(1).max(200) }, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
 	}, ({ organization_id, ...input }) => run(async () => request(await routing.base(), `/me/organizations/${organization_id}/graphs`, input, fetcher)));
 	server.registerTool("switch_graph", {
-		description: "Switch this running session and its .loom.yml to an accessible graph requested by the user. Use its current receipt; if recall failed, pass the host session_id and absolute cwd. Use an empty graph for personal memory. Old queued experience and receipts stay in their original graph; subsequent capture uses the selected graph. Other running sessions keep their graph.",
-		inputSchema: { graph: z.union([slug, z.literal("")]), receipt: z.string().uuid().optional(), session_id: z.string().min(1).optional(), cwd: z.string().optional() },
+		description: "Switch this running session and its .loom.yml to an accessible graph requested by the user. graph is a slug from list_graphs, an organization name (or \"org:<name>\") for that organization's team graph, or empty/\"personal\" for personal memory. Use its current receipt; if recall failed, pass the host session_id and absolute cwd. Old queued experience and receipts stay in their original graph; subsequent capture uses the selected graph. Other running sessions keep their graph.",
+		inputSchema: { graph: z.string().max(205), receipt: z.string().uuid().optional(), session_id: z.string().min(1).optional(), cwd: z.string().optional() },
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
 	}, ({ graph, receipt, session_id, cwd }) => run(async () => {
 		const base = await routing.base();
 		const available = await graphs(base, fetcher);
-		if (!available.graphs.some(g => graph ? g.slug === graph : g.kind === "personal")) throw new Error("The requested graph is not accessible. No configuration was changed.");
-		return routing.switchGraph({ receipt, session: session_id, cwd }, graph || null);
+		const target = resolveGraphTarget(graph, available.graphs);
+		if (target !== null && !slug.safeParse(target).success) throw new Error("The requested graph has a slug .loom.yml cannot hold. No configuration was changed.");
+		return routing.switchGraph({ receipt, session: session_id, cwd }, target);
 	}));
 }

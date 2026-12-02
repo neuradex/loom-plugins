@@ -33873,7 +33873,8 @@ function sessionOrientation(store, project, settings, now = Date.now()) {
     `Loom memory for this session \u2014 graph: ${graph}${file2 ? `, pinned by ${file2}` : " (no .loom.yml; the person's personal memory)"}.`,
     `Capture is automatic through hooks: ${captured} in the last 24 h, ${upload}, ${queued} queued; nothing needs to be saved by hand.`,
     "Recall arrives with each prompt as cards (ref, kind, date, snippet) under a receipt; read a card's full text with memory_read and call report_memory_use before finishing.",
-    "Graph tools on this server: memory_status, list_graphs, switch_graph, create_graph \u2014 or /loom-memory:graph, /loom-memory:switch, /loom-memory:create. The remote `loom` server searches the same memory directly (search, fetch, remember)."
+    "Graph tools on this server: memory_status, list_graphs, switch_graph, create_graph \u2014 or /loom-memory:graph, /loom-memory:switch, /loom-memory:create. The remote `loom` server searches the same memory directly (search, fetch, remember).",
+    `For work the team should share, every organization member can already use that organization's team graph (list_graphs labels it "<org> (team)"): switch_graph or /loom-memory:switch with the organization name. No owner needs to create a graph first. If list_graphs shows no team graph (an older server), switch by one of the listed slugs instead.`
   ].join("\n");
   return settings.notifications.session_start ? { additionalContext, systemMessage } : { additionalContext };
 }
@@ -33891,15 +33892,41 @@ async function request(store, path, body, fetcher) {
   });
   let response = await send(token);
   if (response.status === 401 && store.config.oauth) response = await send(await accessToken(store.home, store.config, fetcher, token));
-  if (!response.ok) throw new Error(`Graph request failed (HTTP ${response.status}). Verify organization ownership, access and slug. After a timeout, check list_graphs before retrying creation.`);
+  if (!response.ok) {
+    const detail = await response.json().catch(() => null);
+    const hint = typeof detail?.message === "string" ? ` ${detail.message.slice(0, 500)}` : " Verify organization ownership, access and slug. Members can use their organization's team graph from list_graphs without creating one.";
+    throw new Error(`Graph request failed (HTTP ${response.status}).${hint} After a timeout, check list_graphs before retrying creation.`);
+  }
   return response.json();
 }
 async function graphs(store, fetcher) {
   const result = await request(store, "/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_graphs", arguments: {} } }, fetcher);
   const text = result.result?.content?.find((item) => item.type === "text")?.text;
   if (result.result?.isError || !text) throw new Error("Could not verify accessible graphs. The current graph is unchanged.");
-  const parsed = external_exports.object({ graphs: external_exports.array(external_exports.object({ id: external_exports.string(), slug: external_exports.string().nullable().optional(), kind: external_exports.string().optional(), name: external_exports.string().nullable().optional() })) }).parse(JSON.parse(text));
+  const parsed = external_exports.object({ graphs: external_exports.array(external_exports.object({
+    id: external_exports.string(),
+    slug: external_exports.string().nullable().optional(),
+    kind: external_exports.string().optional(),
+    name: external_exports.string().nullable().optional(),
+    isOrgDefault: external_exports.boolean().optional(),
+    label: external_exports.string().optional(),
+    organization: external_exports.object({ id: external_exports.string(), name: external_exports.string() }).nullable().optional()
+  })) }).parse(JSON.parse(text));
   return parsed;
+}
+function resolveGraphTarget(requested, available) {
+  const wanted = requested.trim();
+  if (!wanted || wanted.toLowerCase() === "personal") {
+    if (!available.some((g) => g.kind === "personal")) throw new Error("Personal memory is not accessible. No configuration was changed.");
+    return null;
+  }
+  if (available.some((g) => g.slug === wanted)) return wanted;
+  const org = wanted.replace(/^org:/i, "").trim().toLowerCase();
+  const team = available.filter((g) => g.isOrgDefault && g.slug && (g.organization?.name.trim().toLowerCase() === org || g.organization?.id === org));
+  if (team.length === 1) return team[0].slug;
+  const choices = available.map((g) => g.kind === "personal" ? "personal" : `${g.slug}${g.label ? ` \u2014 ${g.label}` : ""}`).join("; ");
+  if (team.length > 1) throw new Error(`"${requested}" names more than one organization. Pass the team graph's slug instead: ${choices}. No configuration was changed.`);
+  throw new Error(`"${requested}" is not an accessible graph slug or organization name. Accessible: ${choices}. No configuration was changed.`);
 }
 function registerGraphTools(server, routing, fetcher = fetch) {
   const run = async (fn) => {
@@ -33911,28 +33938,29 @@ function registerGraphTools(server, routing, fetcher = fetch) {
   };
   server.registerTool(
     "list_graphs",
-    { description: "List accessible Loom graphs before switching.", inputSchema: {}, annotations: { readOnlyHint: true } },
+    { description: 'List accessible Loom graphs before switching. Each team organization has one team graph (isOrgDefault, label "<org> (team)") that every member can read and write without an owner creating anything \u2014 use it for work the team should share.', inputSchema: {}, annotations: { readOnlyHint: true } },
     () => run(async () => graphs(await routing.base(), fetcher))
   );
   server.registerTool(
     "list_graph_organizations",
-    { description: "List organizations and your role. Graph creation requires ownership.", inputSchema: {}, annotations: { readOnlyHint: true } },
+    { description: "List organizations, your role and each organization's team graph (defaultGraph). Members already have the team graph; only owners create additional graphs.", inputSchema: {}, annotations: { readOnlyHint: true } },
     () => run(async () => request(await routing.base(), "/me/organizations", void 0, fetcher))
   );
   server.registerTool("create_graph", {
-    description: "Create a graph when requested by the user, using the same API as Loom CLI. Creation does not switch sessions: call switch_graph next if requested. Check list_graphs after ambiguous failure before retrying.",
+    description: "Create an additional graph when the user explicitly asks for a new one (organization owners only), using the same API as Loom CLI. To record work the team shares, switch to the organization's existing team graph instead. Creation does not switch sessions: call switch_graph next if requested. Check list_graphs after ambiguous failure before retrying.",
     inputSchema: { organization_id: external_exports.string().uuid(), slug, name: external_exports.string().trim().min(1).max(200) },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false }
   }, ({ organization_id, ...input }) => run(async () => request(await routing.base(), `/me/organizations/${organization_id}/graphs`, input, fetcher)));
   server.registerTool("switch_graph", {
-    description: "Switch this running session and its .loom.yml to an accessible graph requested by the user. Use its current receipt; if recall failed, pass the host session_id and absolute cwd. Use an empty graph for personal memory. Old queued experience and receipts stay in their original graph; subsequent capture uses the selected graph. Other running sessions keep their graph.",
-    inputSchema: { graph: external_exports.union([slug, external_exports.literal("")]), receipt: external_exports.string().uuid().optional(), session_id: external_exports.string().min(1).optional(), cwd: external_exports.string().optional() },
+    description: `Switch this running session and its .loom.yml to an accessible graph requested by the user. graph is a slug from list_graphs, an organization name (or "org:<name>") for that organization's team graph, or empty/"personal" for personal memory. Use its current receipt; if recall failed, pass the host session_id and absolute cwd. Old queued experience and receipts stay in their original graph; subsequent capture uses the selected graph. Other running sessions keep their graph.`,
+    inputSchema: { graph: external_exports.string().max(205), receipt: external_exports.string().uuid().optional(), session_id: external_exports.string().min(1).optional(), cwd: external_exports.string().optional() },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true }
   }, ({ graph, receipt, session_id, cwd }) => run(async () => {
     const base = await routing.base();
     const available = await graphs(base, fetcher);
-    if (!available.graphs.some((g) => graph ? g.slug === graph : g.kind === "personal")) throw new Error("The requested graph is not accessible. No configuration was changed.");
-    return routing.switchGraph({ receipt, session: session_id, cwd }, graph || null);
+    const target = resolveGraphTarget(graph, available.graphs);
+    if (target !== null && !slug.safeParse(target).success) throw new Error("The requested graph has a slug .loom.yml cannot hold. No configuration was changed.");
+    return routing.switchGraph({ receipt, session: session_id, cwd }, target);
   }));
 }
 
@@ -42094,7 +42122,7 @@ function safeJson(text) {
 import { randomUUID as randomUUID8 } from "node:crypto";
 import { open } from "node:fs/promises";
 import { arch, platform, release } from "node:os";
-var VERSION = "0.4.1";
+var VERSION = "0.4.2";
 var MAX_TRANSCRIPT_BYTES = 1536 * 1024;
 var DRAFT_TTL_MS = 24 * 60 * 60 * 1e3;
 var scopeArgs = {
@@ -42301,7 +42329,7 @@ function expose(store, id, refs) {
   });
 }
 function createAgentServer(source, fetcher = fetch, status) {
-  const server = new McpServer({ name: "loom-memory", version: "0.4.1" }, { instructions: SERVER_INSTRUCTIONS });
+  const server = new McpServer({ name: "loom-memory", version: "0.4.2" }, { instructions: SERVER_INSTRUCTIONS });
   const getStore = async (scope) => typeof source === "function" ? source(scope) : source;
   registerBugReportTools(server, getStore, fetcher);
   const memoryFor = (store) => createMemoryClient(store.config.url, { fetch: fetcher });
@@ -43315,7 +43343,7 @@ var RECOVERY_MESSAGE = "The Loom worker stopped responding. Its connection is be
 function createSupervisedServer(workerPath, options = {}) {
   const timeout = options.requestTimeoutMs ?? 3e4;
   const healthTimeout = options.healthTimeoutMs ?? 15e3;
-  const server = new Server({ name: "loom-memory", version: "0.4.1" }, {
+  const server = new Server({ name: "loom-memory", version: "0.4.2" }, {
     capabilities: { tools: {} },
     instructions: SERVER_INSTRUCTIONS
   });
@@ -43364,7 +43392,7 @@ function createSupervisedServer(workerPath, options = {}) {
       });
       let finish;
       const current = {
-        client: new Client({ name: "loom-supervisor", version: "0.4.1" }),
+        client: new Client({ name: "loom-supervisor", version: "0.4.2" }),
         transport,
         exited: new Promise((resolve3) => {
           finish = resolve3;

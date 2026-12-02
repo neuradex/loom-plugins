@@ -1,5 +1,7 @@
 # Add to your project .loom.yml, shared with Loom CLI.
 # The graph is pinned per session; notifications reload each prompt.
+# A graph slug from list_graphs. Your organization's team graph (shared by
+# every member) is usually the organization name, e.g. `graph: neuradex`.
 graph: acme/backend
 notifications:
   recall_errors: false
