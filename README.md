@@ -139,11 +139,17 @@ code) pass that address to `cli.js login --callback '<address>'`, or paste it to
 `complete_connection`'s `callback_url`. Only this listener's own callback address, exactly as
 Loom sent it, is accepted (also the address of a listener the current one took over from while it
 finishes its flows; `login` prints the port to expect), and its code is useless without the
-verifier in the listener's memory.
+verifier in the listener's memory. A callback is accepted for Loom's 10-minute request lifetime
+plus the code's own 2 minutes, so a sign-in finished at the last moment still completes. Once
+credentials are saved, `complete_connection` reports success even if starting local capture
+fails afterwards (that is logged and retried), and a callback sent again after connecting says
+Loom is already connected. Commands shown to the person single-quote the install path for the
+shell.
 Captured records have the query of such addresses and of direct links, the login link's secret
 and both `login.json` secrets replaced with `[REDACTED]` before they are queued, whether written
 with `localhost`, percent-encoded, JSON-escaped (`\/`) or with JSON unicode escapes (`\u002f`);
-a listener's secrets stay on the retired list after `login.json` stops naming it. Loom's
+a listener's secrets stay on the retired list after `login.json` stops naming it (or, while
+that list cannot be written, in `login.json` itself). Loom's
 authorization server offers no device-code grant for connector tokens, so there is no
 device-code fallback.
 

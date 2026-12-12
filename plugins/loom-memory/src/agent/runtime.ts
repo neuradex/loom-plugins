@@ -8,7 +8,7 @@ import { Routing, type Scope } from "./routing.js";
 import { readSettings } from "./settings.js";
 import { createAgentServer, deliverUsage } from "./server.js";
 import { drain } from "./delivery.js";
-import { finishLoginFromUrl, LoginError, loginGuidance, loginLine, loginLink, type LoginLink } from "./login.js";
+import { ALREADY_CONNECTED, finishLoginFromUrl, LoginError, loginGuidance, loginLine, loginLink, type LoginLink } from "./login.js";
 
 export interface RuntimeOptions {
 	/** Starts the detached login listener. Without it, no login link is prepared. */
@@ -68,29 +68,41 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 		},
 		annotations: { readOnlyHint: false, destructiveHint: false },
 	}, async ({ encrypted, callback_url }) => {
-		const done = async () => {
-			const current = await routing.base();
-			await adoptEnrollment(routing);
-			return { content: [{ type: "text" as const, text: JSON.stringify({ connected: true, capture: current.config.capture, recall: current.config.recall, graph: current.config.graph ?? "personal" }) }] };
+		/** The credential is saved: whatever fails after this (opening the local store,
+		 * resetting delivery) is logged, not reported as a failed sign-in, as the browser
+		 * page does. Capture picks the enrollment up on its next pass. */
+		const done = async (note?: string) => {
+			let detail: Record<string, unknown> = {};
+			try {
+				const current = await routing.base();
+				detail = { capture: current.config.capture, recall: current.config.recall, graph: current.config.graph ?? "personal" };
+				await adoptEnrollment(routing);
+			} catch {
+				console.error("Loom Memory: signed in, but starting local capture failed; it is retried on the next pass.");
+				detail = { ...detail, note: "Signed in. Local capture could not start yet and is retried automatically; restart the session if memory_status still shows it off." };
+			}
+			return { content: [{ type: "text" as const, text: JSON.stringify({ connected: true, ...detail, ...note && { note } }) }] };
 		};
 		if (!encrypted === !callback_url) {
 			return { isError: true, content: [{ type: "text" as const, text: "Pass exactly one of encrypted or callback_url." }] };
 		}
 		if (callback_url) {
-			try { await finishLoginFromUrl(home, callback_url); return await done(); }
+			let outcome: Awaited<ReturnType<typeof finishLoginFromUrl>>;
+			try { outcome = await finishLoginFromUrl(home, callback_url); }
 			catch (error) {
 				// Only messages written for people pass; a response body could hold anything.
 				return { isError: true, content: [{ type: "text" as const, text: `${error instanceof LoginError ? error.message : "Sign-in could not be completed."} Existing capture queues are retained.` }] };
 			}
+			return await done(outcome === ALREADY_CONNECTED ? "Loom was already connected on this machine; nothing was changed." : undefined);
 		}
 		try {
 			await completeConnection(encrypted!, home, fetcher);
-			return await done();
 		} catch (error) {
 			if (error instanceof AlreadyConnectedError) return { isError: true, content: [{ type: "text" as const, text: error.message }] };
 			// Crypto/validation errors can embed key material. Never return them.
 			return { isError: true, content: [{ type: "text" as const, text: "Connection could not be completed. Read memory_status, call the authenticated Loom connect_collector with its request, and pass the fresh encrypted result here. Existing capture queues are retained." }] };
 		}
+		return await done();
 	});
 	return {
 		server, getStore, status, routing,

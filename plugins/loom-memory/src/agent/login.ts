@@ -65,6 +65,7 @@ export const MAX_LIFETIME_MS = 2 * 60 * 60_000;
 export const FLOW_TTL_MS = 10 * 60_000;
 /** Loom's authorization code is valid for 2 minutes after the person signs in. */
 export const CODE_TTL_TEXT = "2 minutes";
+export const CODE_TTL_MS = 2 * 60_000;
 const CALLBACK_PATH = "/callback";
 const LOGIN_PATH = "/login";
 const SCOPE = "memory:read memory:write";
@@ -84,6 +85,9 @@ const loginFileSchema = z.object({
 	/** A listener this one took over from that still finishes the flows it started, so
 	 * a callback address pasted from one of them still reaches it. */
 	retiring: z.object({ pid: z.number().int().positive(), port: z.number().int().min(1024).max(65_535), id: z.string().regex(/^[A-Za-z0-9_-]{22,64}$/) }).strict().optional(),
+	/** Keys of replaced listeners that could not be put on the retired list: kept here,
+	 * where the redactor also reads, until a later takeover retires them. */
+	unretired: z.array(z.string().regex(/^[A-Za-z0-9_-]{32,64}$/)).max(32).optional(),
 }).strict();
 type LoginFile = z.infer<typeof loginFileSchema>;
 const clientSchema = z.object({
@@ -198,7 +202,10 @@ async function register(issuer: string, redirectUri: string, fetcher: typeof fet
  * callback page it could not load. Accepted only as this listener's own callback
  * address; only its code and state are passed on, to the listener, which alone holds
  * the matching verifier. The URL itself is never fetched. */
-export async function finishLoginFromUrl(home: string, callbackUrl: string): Promise<void> {
+export async function finishLoginFromUrl(home: string, callbackUrl: string): Promise<"signed_in" | typeof ALREADY_CONNECTED> {
+	// Already connected (this callback was used, or another sign-in finished): nothing to
+	// do, whether or not a listener is still up.
+	if (isConnected(await currentEnrollment(home))) return ALREADY_CONNECTED;
 	const login = await readLogin(home, null);
 	// The current listener, or one it took over from that still finishes its flows: a
 	// flow started just before the takeover must not be refused here.
@@ -219,7 +226,13 @@ export async function finishLoginFromUrl(home: string, callbackUrl: string): Pro
 		{ redirect: "error", signal: AbortSignal.timeout(30_000) });
 	const outcome = decodeURIComponent(response.headers.get("x-loom-login") ?? "");
 	await response.body?.cancel();
-	if (outcome !== "signed_in" && outcome !== ALREADY_CONNECTED) throw new LoginError(outcome || "The sign-in could not be completed. Open the login link again.");
+	if (outcome !== "signed_in" && outcome !== ALREADY_CONNECTED) {
+		// A late resend of a callback another sign-in beat: report the connection, not
+		// the refused flow.
+		if (isConnected(await currentEnrollment(home))) return ALREADY_CONNECTED;
+		throw new LoginError(outcome || "The sign-in could not be completed. Open the login link again.");
+	}
+	return outcome;
 }
 
 function page(response: ServerResponse, status: number, title: string, body: string, outcome?: string): void {
@@ -241,10 +254,15 @@ type Ending = "signed_in" | "expired" | "superseded" | "connected";
  * with how it ended, or "busy" when another live listener already serves.
  */
 export async function runLoginListener(home = dataHome(), options: { fetcher?: typeof fetch; ttlMs?: number; flowTtlMs?: number;
-	maxLifetimeMs?: number; onFinished?: () => Promise<void> | void; cliPath?: string; stop?: AbortSignal } = {}): Promise<Ending | "busy"> {
+	codeTtlMs?: number; maxLifetimeMs?: number; onFinished?: () => Promise<void> | void; cliPath?: string; stop?: AbortSignal } = {}): Promise<Ending | "busy"> {
 	const fetcher = options.fetcher ?? fetch;
 	const ttl = options.ttlMs ?? LOGIN_TTL_MS;
 	const flowTtl = options.flowTtlMs ?? FLOW_TTL_MS;
+	// A code issued just before Loom's authorization request expires is still good for
+	// its own 2 minutes, so a flow's callback is accepted that much longer. (Scaled with
+	// a shortened flow lifetime, for tests.)
+	const codeTtl = options.codeTtlMs ?? CODE_TTL_MS * flowTtl / FLOW_TTL_MS;
+	const callbackTtl = flowTtl + codeTtl;
 	// Trusted once, at start: the process environment, the existing enrollment or the
 	// built-in default. Never login.json, oauth-client.json or a callback.
 	const issuer = enrollmentUrl(await currentEnrollment(home));
@@ -255,7 +273,7 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 	const maxLifetime = options.maxLifetimeMs ?? MAX_LIFETIME_MS;
 	let expiresAt = startedAt + ttl;
 	/** The last moment a new flow can start and still finish within the total lifetime. */
-	const acceptsUntil = startedAt + maxLifetime - flowTtl;
+	const acceptsUntil = startedAt + maxLifetime - callbackTtl;
 	let port = 0;
 	let registration: Promise<ClientRecord> | undefined;
 	const flows = new Map<string, { verifier: string; client: ClientRecord; createdAt: number }>();
@@ -266,6 +284,9 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 	/** The listener this one took over from, while it may still be finishing flows. */
 	let retiring: Listener | undefined;
 	let previous: LoginFile | undefined;
+	/** Replaced listeners' keys not yet on the retired list. */
+	let unretired: string[] | undefined;
+	const record = (): LoginFile => ({ pid: process.pid, port, id, key, cliKey, expiresAt, ...retiring && { retiring }, ...unretired && { unretired } });
 	let resolveEnd!: (how: Ending) => void;
 	const ended = new Promise<Ending>(resolve => { resolveEnd = resolve; });
 
@@ -273,7 +294,7 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 	const ours = async () => (await readLogin(home, null))?.id === id;
 	const publish = () => authLock(home, async () => {
 		if (!await ours()) return false;
-		await atomicJson(join(home, LOGIN_FILE), { pid: process.pid, port, id, key, cliKey, expiresAt, ...retiring && { retiring } } satisfies LoginFile);
+		await atomicJson(join(home, LOGIN_FILE), record());
 		return true;
 	});
 	/** Never past the total lifetime: a link handed out again and again does not keep a
@@ -293,7 +314,7 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		return fresh;
 	})().catch((error: unknown) => { registration = undefined; throw error; });
 
-	const liveFlows = (now = Date.now()) => [...flows.values()].filter(flow => now - flow.createdAt <= flowTtl).length;
+	const liveFlows = (now = Date.now()) => [...flows.values()].filter(flow => now - flow.createdAt <= callbackTtl).length;
 	async function startFlow(): Promise<string> {
 		// A flow must be able to finish before the listener's total lifetime ends.
 		if (Date.now() >= acceptsUntil) throw new RetiringError();
@@ -301,13 +322,13 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		const now = Date.now();
 		// Registering can take seconds: check again that the flow still fits.
 		if (now >= acceptsUntil || now > expiresAt) throw new RetiringError();
-		for (const [state, flow] of flows) if (now - flow.createdAt > flowTtl) flows.delete(state);
+		for (const [state, flow] of flows) if (now - flow.createdAt > callbackTtl) flows.delete(state);
 		// A sign-in in progress is never pushed out by newer visits.
 		if (flows.size >= MAX_FLOWS) throw new LoginError("Too many Loom sign-ins are open on this machine. Finish one, or wait 10 minutes.");
 		const verifier = randomBytes(32).toString("base64url");
 		const state = randomBytes(24).toString("base64url");
 		flows.set(digestOf(state), { verifier, client: registered, createdAt: now });
-		await extend(now + flowTtl + 60_000);
+		await extend(now + callbackTtl + 60_000);
 		const authorize = new URL(`${issuer}/oauth/authorize`);
 		for (const [name, value] of Object.entries({ response_type: "code", client_id: registered.clientId, redirect_uri: registered.redirectUri,
 			code_challenge: digestOf(verifier), code_challenge_method: "S256", state, scope: SCOPE, resource: `${issuer}/mcp` })) authorize.searchParams.set(name, value);
@@ -319,7 +340,7 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		// Single use: a flow is gone as soon as a callback names it.
 		const digest = state ? digestOf(state) : "";
 		const flow = flows.get(digest); flows.delete(digest);
-		if (!flow || Date.now() - flow.createdAt > flowTtl) throw new LoginError("This sign-in does not belong to a current Loom login on this machine, or it expired. Open the login link again.");
+		if (!flow || Date.now() - flow.createdAt > callbackTtl) throw new LoginError("This sign-in does not belong to a current Loom login on this machine, or it expired. Open the login link again.");
 		if (!code) throw new LoginError("The sign-in did not return an authorization code.");
 		// A sign-in that completed first (here, or through /mcp) wins; a later one does
 		// not spend its code or replace that credential.
@@ -397,7 +418,7 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 			// Only the person's own browser gets a flow: a client that reads the link but is
 			// not a top-level navigation they started never sees a state.
 			if (request.headers["sec-fetch-mode"] !== "navigate" || request.headers["sec-fetch-site"] !== "none") {
-				const cli = options.cliPath ? `node ${JSON.stringify(options.cliPath)} login` : "the plugin's `node dist/cli.js login`";
+				const cli = options.cliPath ? `node ${shellQuote(options.cliPath)} login` : "the plugin's `node dist/cli.js login`";
 				page(response, 200, "Open this link in your web browser", "This is the Loom sign-in link. Open it in your web browser (paste it into the address bar) to sign in. " +
 					`If your browser is too old to send Sec-Fetch headers, run ${cli} in a terminal on this machine instead.`);
 				return;
@@ -456,16 +477,18 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 			if (other && other.id !== id) {
 				// A live listener is replaced only when it is retiring (probe says so).
 				if (await readLogin(home) && await probe(other, false)) return false;
-				// Its keys leave login.json: keep them scrubbed from captured text. A failure
-				// here must not keep every future listener from starting.
-				await retireLoginKeys(home, [other.key, other.cliKey]).catch(() => {});
+				// Its keys leave login.json: keep them scrubbed from captured text. If they cannot
+				// be retired they stay in login.json (unretired) rather than keep every future
+				// listener from starting.
+				const leaving = [other.key, other.cliKey, ...other.unretired ?? []];
+				if (!await retireLoginKeys(home, leaving).then(() => true, () => false)) unretired = leaving.slice(0, 32);
 				if (await status(other)) {
 					retiring = { pid: other.pid, port: other.port, id: other.id };
 					const { retiring: _older, ...record } = other;
 					previous = record;
 				}
 			}
-			await atomicJson(join(home, LOGIN_FILE), { pid: process.pid, port, id, key, cliKey, expiresAt, ...retiring && { retiring } } satisfies LoginFile);
+			await atomicJson(join(home, LOGIN_FILE), record());
 			return true;
 		});
 		if (!claimed) return "busy";
@@ -505,7 +528,7 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 			// cannot be retired, login.json stays as their record: readers check the
 			// listener's id, so a stale file is never trusted, and the next listener
 			// retires its keys when it takes over.
-			await retireLoginKeys(home, [key, cliKey]);
+			await retireLoginKeys(home, [key, cliKey, ...unretired ?? []]);
 			if (!await ours()) return;
 			// A listener this one took over from may still be finishing flows: it becomes
 			// the named listener again so pasted callbacks still find it. It is past its
@@ -519,14 +542,22 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 /** A flow's direct authorization link, for a browser on another machine. It carries a
  * state, so only `cli.js login` asks for it, with the cliKey from the owner's login.json,
  * and prints it in the person's terminal. */
-export async function directLoginLink(home = dataHome()): Promise<string> {
+export async function directLoginLink(home = dataHome()): Promise<{ url: string; port: number; local: LoginLink }> {
 	const login = await readLogin(home);
 	if (!login || !await probe(login, false)) throw new LoginError("No Loom login is waiting. Run `login` again.");
 	const response = await fetch(loopback(login.port, `/direct/${login.cliKey}`), { redirect: "error", signal: AbortSignal.timeout(10_000) });
 	const text = await response.text();
 	if (response.status === 409) throw new LoginError("Loom is already signed in on this machine.");
 	if (!response.ok) throw new LoginError("A direct login link could not be prepared; Loom may be unreachable. Retry shortly.");
-	return text.trim();
+	// The port its sign-in returns to is this listener's, which may not be the one whose
+	// link was printed first: another session can have replaced it in between.
+	return { url: text.trim(), port: login.port, local: linkOf(login) };
+}
+
+/** A path as one POSIX shell word: single-quoted, so `$`, backticks and spaces in an
+ * install path are never expanded when the person pastes the command. */
+export function shellQuote(value: string): string {
+	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 /** What the agent should tell the person, as one paragraph. Only the listener's own
@@ -545,7 +576,7 @@ export function loginGuidance(given: LoginLink | undefined, cliPath?: string): s
 			"Meanwhile the person can sign in through the host: open /mcp, choose the remote Loom server (plugin:loom-memory:loom), Authenticate, then call its connect_collector with memory_status's request and pass the encrypted result to the local complete_connection.";
 	}
 	const port = Math.trunc(link.port);
-	const cli = cliPath ? `node ${JSON.stringify(cliPath)} login` : "the plugin's `node dist/cli.js login`";
+	const cli = cliPath ? `node ${shellQuote(cliPath)} login` : "the plugin's `node dist/cli.js login`";
 	return `Loom memory is not signed in, so automatic capture and recall are off. Give the person this link to open in a browser on this machine: ${link.url} ` +
 		"— after they sign in, capture and recall start by themselves; there is no /mcp step, restart or tool call to make. Do not open or fetch the link yourself: it only works as the person's own browser visit. " +
 		`If their browser is on another machine, they forward the port first (ssh -L ${port}:127.0.0.1:${port} <this host>) and open the same link there. ` +

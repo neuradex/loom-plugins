@@ -7,7 +7,7 @@ import { captureHook, hookLockWaitMs, recallHook, startFinalDrain } from "./hook
 import { sessionOrientation } from "./orientation.js";
 import { readSettings } from "./settings.js";
 import { adoptEnrollment, connectionHook, createRuntime, mergeHookOutput } from "./runtime.js";
-import { CODE_TTL_TEXT, detachedListener, directLoginLink, finishLoginFromUrl, LoginError, loginLink, runLoginListener } from "./login.js";
+import { ALREADY_CONNECTED, CODE_TTL_TEXT, detachedListener, directLoginLink, finishLoginFromUrl, LoginError, loginLink, runLoginListener, shellQuote } from "./login.js";
 import { currentEnrollment } from "./auth.js";
 import { Routing } from "./routing.js";
 import { createSupervisedServer } from "./supervisor.js";
@@ -50,8 +50,9 @@ async function main(): Promise<void> {
 		const current = await currentEnrollment(home);
 		if (current?.oauth && !current.oauth.needsReconnect) { console.log("Loom is already signed in on this machine."); return; }
 		if (process.argv[3] === "--callback") {
-			await finishLoginFromUrl(home, process.argv[4] ?? "");
-			console.log("Loom is connected. Memory capture and recall start by themselves."); return;
+			const outcome = await finishLoginFromUrl(home, process.argv[4] ?? "");
+			console.log(outcome === ALREADY_CONNECTED ? "Loom is already signed in on this machine; nothing was changed."
+				: "Loom is connected. Memory capture and recall start by themselves."); return;
 		}
 		const link = await loginLink(home, { ...LOGIN, waitMs: 10_000 });
 		if (!link) throw new Error("A Loom login link could not be prepared. Check the network connection and retry.");
@@ -60,17 +61,23 @@ async function main(): Promise<void> {
 		console.log(["Sign in to Loom with a browser on this machine:", `  ${link.url}`, "",
 			"Browser on another machine? Either forward the port and open the link above there:",
 			`  ssh -L ${link.port}:127.0.0.1:${link.port} <this host>`].join("\n"));
-		let direct: string;
+		let direct: Awaited<ReturnType<typeof directLoginLink>>;
 		try { direct = await directLoginLink(home); }
 		catch (error) {
 			console.log(error instanceof LoginError && /already signed in/.test(error.message) ? error.message
 				: "A one-time direct link for another machine could not be prepared now (Loom unreachable); retry `login` later or forward the port.");
 			return;
 		}
+		// Another session may have replaced the listener meanwhile: everything below names
+		// the listener that issued the direct link.
+		if (direct.port !== link.port) {
+			console.log(["", "The login listener was just replaced; use this link and port instead of the ones above:", `  ${direct.local.url}`,
+				`  ssh -L ${direct.port}:127.0.0.1:${direct.port} <this host>`].join("\n"));
+		}
 		console.log([
-			"or open this one-time link there (valid for 10 minutes; do not share it):", `  ${direct}`,
-			`then copy the address of the page that fails to load (it starts with http://127.0.0.1:${link.port}/callback?) and, within ${CODE_TTL_TEXT}, run:`,
-			`  node ${JSON.stringify(CLI_PATH)} login --callback '<address>'`,
+			"or open this one-time link there (valid for 10 minutes; do not share it):", `  ${direct.url}`,
+			`then copy the address of the page that fails to load (it starts with http://127.0.0.1:${direct.port}/callback?) and, within ${CODE_TTL_TEXT}, run:`,
+			`  node ${shellQuote(CLI_PATH)} login --callback '<address>'`,
 		].join("\n"));
 		return;
 	}

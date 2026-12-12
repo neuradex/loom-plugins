@@ -120,8 +120,9 @@ export async function retireLoginKeys(home: string, values: readonly string[]): 
  * credentials but must not leave the machine in captured text either. */
 function loginKeys(home: string): string[] {
 	try {
-		const login = JSON.parse(readFileSync(join(home, "login.json"), "utf8")) as { key?: unknown; cliKey?: unknown };
-		return [login.key, login.cliKey].filter((item): item is string => typeof item === "string" && item.length >= 32);
+		const login = JSON.parse(readFileSync(join(home, "login.json"), "utf8")) as { key?: unknown; cliKey?: unknown; unretired?: unknown };
+		const carried = Array.isArray(login.unretired) ? login.unretired.slice(0, 32) : [];
+		return [login.key, login.cliKey, ...carried].filter((item): item is string => typeof item === "string" && item.length >= 32);
 	} catch { return []; }
 }
 

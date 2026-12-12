@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -11,7 +11,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { credentialRedactor, readConfig, saveConfig } from "../src/agent/config.js";
 import { enroll } from "../src/agent/auth.js";
 import { Redactor } from "../src/agent/redact.js";
-import { ALREADY_CONNECTED, CLIENT_FILE, directLoginLink, finishLoginFromUrl, LOGIN_FILE, loginGuidance, loginLink, runLoginListener } from "../src/agent/login.js";
+import { ALREADY_CONNECTED, CLIENT_FILE, directLoginLink, finishLoginFromUrl, LOGIN_FILE, loginGuidance, loginLink, runLoginListener, shellQuote } from "../src/agent/login.js";
 import { connectionHook, createRuntime, mergeHookOutput } from "../src/agent/runtime.js";
 import { HEARTBEAT_META } from "../src/agent/server.js";
 
@@ -240,8 +240,9 @@ describe("the plugin's own browser login", () => {
 		const { home, launch, listeners } = await setup();
 		await expect(finishLoginFromUrl(home, "http://127.0.0.1:1/callback?code=a&state=b")).rejects.toThrow("No Loom login is waiting");
 		const link = (await loginLink(home, { launch }))!;
-		const direct = await directLoginLink(home);
+		const { url: direct, port: directPort } = await directLoginLink(home);
 		expect(direct).toContain("/oauth/authorize?");
+		expect(directPort).toBe(link.port);
 		const callback = await callbackFor(direct);
 		const wrong = new URL(callback);
 		for (const tamper of [(u: URL) => { u.protocol = "https:"; }, (u: URL) => { u.hostname = "evil.example"; }, (u: URL) => { u.port = "1234"; }, (u: URL) => { u.pathname = "/other"; }]) {
@@ -252,8 +253,10 @@ describe("the plugin's own browser login", () => {
 		await finishLoginFromUrl(home, callback);
 		expect((await readConfig(home)).userId).toBe(USER_ID);
 		expect(await listeners[0]).toBe("signed_in");
-		// Single use, and nothing is waiting any more.
-		await expect(finishLoginFromUrl(home, callback)).rejects.toThrow("No Loom login is waiting");
+		// Single use: sent again once connected, it says so and changes nothing.
+		const refreshToken = (await readConfig(home)).oauth?.refreshToken;
+		await expect(finishLoginFromUrl(home, callback)).resolves.toBe(ALREADY_CONNECTED);
+		expect((await readConfig(home)).oauth?.refreshToken).toBe(refreshToken);
 	});
 
 	it("expires a flow after Loom's request lifetime, and the listener after its idle lifetime", async () => {
@@ -541,7 +544,7 @@ describe("the plugin's own browser login", () => {
 			request: { nonce: expect.any(String) } });
 		expect(status.login).toContain(status.login_url);
 		expect(status.login).toContain("ssh -L");
-		expect(status.login).toContain('node "/opt/loom plugin/dist/cli.js" login');
+		expect(status.login).toContain("node '/opt/loom plugin/dist/cli.js' login");
 		expect(status.login).toContain("2 minutes");
 		expect(status.login).not.toContain("state=");
 
@@ -589,8 +592,8 @@ describe("the plugin's own browser login", () => {
 	it.each([false, true])("finishes a pasted callback through the listener a fresh one took over from (fresh one stopped: %s)", async (stopFresh) => {
 		const stop = new AbortController();
 		const { home, launch, listeners } = await setup({ stop: stop.signal });
-		// Takes new flows for 1.5 s; the flows it started live on for 8.5 s.
-		const retiring = runLoginListener(home, { maxLifetimeMs: 10_000, flowTtlMs: 8_500 });
+		// Takes new flows for 1.6 s; the flows it started live on for 8.4 s.
+		const retiring = runLoginListener(home, { maxLifetimeMs: 10_000, flowTtlMs: 7_000, codeTtlMs: 1_400 });
 		let file: { port: number; key: string; cliKey: string; id: string } | undefined;
 		while (!file) { await new Promise(resolve => setTimeout(resolve, 20)); try { file = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8")); } catch { /* not yet */ } }
 		const callback = await callbackFor(`http://127.0.0.1:${file.port}/login/${file.key}`);
@@ -622,7 +625,7 @@ describe("the plugin's own browser login", () => {
 			if (String(input).endsWith("/oauth/register")) await new Promise(resolve => setTimeout(resolve, 800));
 			return fetch(input, init);
 		};
-		const { home, fake, launch } = await setup({ fetcher: slow, maxLifetimeMs: 3_000, flowTtlMs: 2_500 });
+		const { home, fake, launch } = await setup({ fetcher: slow, maxLifetimeMs: 3_000, flowTtlMs: 2_500, codeTtlMs: 0 });
 		const link = (await loginLink(home, { launch }))!;
 		const page = await browse(link.url, { redirect: "manual" });
 		expect(page.status).toBe(410);
@@ -662,9 +665,9 @@ describe("the plugin's own browser login", () => {
 		expect(refused.body).toContain("paste it into your browser&#39;s address bar");
 		const plain = await rawPage(link.port, path, {});
 		expect(plain.status).toBe(200);
-		expect(plain.body).toContain("node &#34;/opt/loom plugin/dist/cli.js&#34; login");
+		expect(plain.body).toContain("node &#39;/opt/loom plugin/dist/cli.js&#39; login");
 		const guidance = loginGuidance(link, "/opt/loom plugin/dist/cli.js");
-		expect(guidance).toContain('node "/opt/loom plugin/dist/cli.js" login');
+		expect(guidance).toContain("node '/opt/loom plugin/dist/cli.js' login");
 		expect(guidance).toContain("the command's own output is what counts");
 	});
 
@@ -729,5 +732,76 @@ describe("the plugin's own browser login", () => {
 		const scrubbed = new Redactor([]).text(padded);
 		expect(scrubbed).not.toContain("SECRETCODE"); expect(scrubbed).not.toContain("SECRETSTATE");
 		expect(scrubbed).toBe("http://127.0.0.1:41234/callback?[REDACTED] done");
+	});
+
+	it("still exchanges a code issued just before Loom's authorization request expired, within the code's own lifetime", async () => {
+		const { home, fake, launch, listeners } = await setup({ flowTtlMs: 300, codeTtlMs: 1_500 });
+		const link = (await loginLink(home, { launch }))!;
+		const callback = await callbackFor(link.url);
+		// Past the request lifetime, within the code's.
+		await new Promise(resolve => setTimeout(resolve, 700));
+		const page = await browse(callback);
+		expect(page.status).toBe(200);
+		expect(page.headers.get("x-loom-login")).toBe("signed_in");
+		expect(fake.tokenRequests).toHaveLength(1);
+		expect(await listeners[0]).toBe("signed_in");
+	});
+
+	it("reports complete_connection as connected once the credential is saved, even when local capture cannot start", async () => {
+		const { home, launch } = await setup();
+		const runtime = createRuntime(home, fetch, { launch }); cleanup.push(() => runtime.close());
+		const [a, b] = InMemoryTransport.createLinkedPair(); const client = new Client({ name: "host", version: "1" });
+		await runtime.server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+		await loginLink(home, { launch });
+		const callback = await callbackFor((await directLoginLink(home)).url);
+		const base = vi.spyOn(runtime.routing, "base").mockRejectedValue(new Error("database is locked"));
+		const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+		cleanup.push(() => { base.mockRestore(); logged.mockRestore(); });
+		const result = await client.callTool({ name: "complete_connection", arguments: { callback_url: callback } });
+		expect(result.isError).toBeFalsy();
+		const body = JSON.parse((result.content as any)[0].text);
+		expect(body).toMatchObject({ connected: true, note: expect.stringContaining("retried automatically") });
+		expect(logged).toHaveBeenCalled();
+		expect(JSON.stringify(logged.mock.calls)).not.toContain("database is locked");
+		expect((await readConfig(home)).userId).toBe(USER_ID);
+		// Sent again: already connected, not "no login is waiting".
+		base.mockRestore();
+		const again = await client.callTool({ name: "complete_connection", arguments: { callback_url: callback } });
+		expect(again.isError).toBeFalsy();
+		expect(JSON.parse((again.content as any)[0].text)).toMatchObject({ connected: true, note: expect.stringContaining("already connected") });
+	});
+
+	it("keeps a replaced listener's keys in login.json when they cannot be retired", async () => {
+		const stop = new AbortController();
+		const { home, launch, listeners } = await setup({ stop: stop.signal });
+		// A stale record of a listener that is gone, whose keys must stay scrubbed.
+		const stale = { pid: process.pid, port: 1024, id: "S".repeat(32), key: "k".repeat(43), cliKey: "c".repeat(43), expiresAt: Date.now() + 60_000 };
+		await writeFile(join(home, LOGIN_FILE), JSON.stringify(stale));
+		await mkdir(join(home, "retired-credentials.json", "blocked"), { recursive: true });
+		await loginLink(home, { launch });
+		const current = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8"));
+		expect(current.id).not.toBe(stale.id);
+		expect(current.unretired).toEqual([stale.key, stale.cliKey]);
+		const config = { token: "legacy-static-token", url: "https://x.example", capture: true, recall: true, batchEvents: 100, batchBytes: 524288, flushMs: 10000, maxQueueBytes: 1073741824, segmentIdleMs: 60000, segmentMaxMs: 300000 };
+		const out = credentialRedactor(home, config).text(`${stale.key} ${stale.cliKey}`);
+		expect(out).not.toContain(stale.key); expect(out).not.toContain(stale.cliKey);
+		// Once the retired list works again, they go there with the listener's own keys.
+		await rm(join(home, "retired-credentials.json"), { recursive: true });
+		stop.abort();
+		expect(await listeners[0]).toBe("expired");
+		const retired = (JSON.parse(await readFile(join(home, "retired-credentials.json"), "utf8")) as Array<{ value: string }>).map(entry => entry.value);
+		expect(retired).toEqual(expect.arrayContaining([stale.key, stale.cliKey, current.key, current.cliKey]));
+	});
+
+	it("names the listener that issued the direct link, and quotes the install path for the shell", async () => {
+		const { home, launch } = await setup({ cliPath: "/opt/$HOME/`id`/it's/cli.js" });
+		const link = (await loginLink(home, { launch }))!;
+		const direct = await directLoginLink(home);
+		expect(direct.port).toBe(link.port);
+		expect(direct.local.url).toBe(link.url);
+		expect(shellQuote("/opt/$HOME/`id`/it's/cli.js")).toBe(`'/opt/$HOME/\`id\`/it'\\''s/cli.js'`);
+		expect(loginGuidance(link, "/opt/$HOME/`id`/it's/cli.js")).toContain(`node '/opt/$HOME/\`id\`/it'\\''s/cli.js' login`);
+		const page = await rawPage(link.port, new URL(link.url).pathname, {});
+		expect(page.body).toContain("node &#39;/opt/$HOME/`id`/it&#39;\\&#39;&#39;s/cli.js&#39; login");
 	});
 });

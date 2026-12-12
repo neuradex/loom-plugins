@@ -31251,7 +31251,8 @@ async function retireLoginKeys(home, values) {
 function loginKeys(home) {
   try {
     const login = JSON.parse(readFileSync(join(home, "login.json"), "utf8"));
-    return [login.key, login.cliKey].filter((item) => typeof item === "string" && item.length >= 32);
+    const carried = Array.isArray(login.unretired) ? login.unretired.slice(0, 32) : [];
+    return [login.key, login.cliKey, ...carried].filter((item) => typeof item === "string" && item.length >= 32);
   } catch {
     return [];
   }
@@ -42881,6 +42882,7 @@ var LOGIN_TTL_MS = 30 * 6e4;
 var MAX_LIFETIME_MS = 2 * 60 * 6e4;
 var FLOW_TTL_MS = 10 * 6e4;
 var CODE_TTL_TEXT = "2 minutes";
+var CODE_TTL_MS = 2 * 6e4;
 var CALLBACK_PATH = "/callback";
 var LOGIN_PATH = "/login";
 var SCOPE = "memory:read memory:write";
@@ -42898,7 +42900,10 @@ var loginFileSchema = external_exports.object({
   expiresAt: external_exports.number(),
   /** A listener this one took over from that still finishes the flows it started, so
    * a callback address pasted from one of them still reaches it. */
-  retiring: external_exports.object({ pid: external_exports.number().int().positive(), port: external_exports.number().int().min(1024).max(65535), id: external_exports.string().regex(/^[A-Za-z0-9_-]{22,64}$/) }).strict().optional()
+  retiring: external_exports.object({ pid: external_exports.number().int().positive(), port: external_exports.number().int().min(1024).max(65535), id: external_exports.string().regex(/^[A-Za-z0-9_-]{22,64}$/) }).strict().optional(),
+  /** Keys of replaced listeners that could not be put on the retired list: kept here,
+   * where the redactor also reads, until a later takeover retires them. */
+  unretired: external_exports.array(external_exports.string().regex(/^[A-Za-z0-9_-]{32,64}$/)).max(32).optional()
 }).strict();
 var clientSchema = external_exports.object({
   issuer: external_exports.string(),
@@ -43008,6 +43013,7 @@ async function register(issuer, redirectUri, fetcher) {
   return clientSchema.shape.clientId.parse((await response.json()).client_id);
 }
 async function finishLoginFromUrl(home, callbackUrl) {
+  if (isConnected(await currentEnrollment(home))) return ALREADY_CONNECTED;
   const login = await readLogin(home, null);
   const running = [];
   for (const listener of [login, login?.retiring]) if (listener && await status(listener)) running.push(listener);
@@ -43027,7 +43033,11 @@ async function finishLoginFromUrl(home, callbackUrl) {
   );
   const outcome2 = decodeURIComponent(response.headers.get("x-loom-login") ?? "");
   await response.body?.cancel();
-  if (outcome2 !== "signed_in" && outcome2 !== ALREADY_CONNECTED) throw new LoginError(outcome2 || "The sign-in could not be completed. Open the login link again.");
+  if (outcome2 !== "signed_in" && outcome2 !== ALREADY_CONNECTED) {
+    if (isConnected(await currentEnrollment(home))) return ALREADY_CONNECTED;
+    throw new LoginError(outcome2 || "The sign-in could not be completed. Open the login link again.");
+  }
+  return outcome2;
 }
 function page(response, status2, title, body, outcome2) {
   if (response.headersSent) return;
@@ -43046,6 +43056,8 @@ async function runLoginListener(home = dataHome(), options = {}) {
   const fetcher = options.fetcher ?? fetch;
   const ttl = options.ttlMs ?? LOGIN_TTL_MS;
   const flowTtl = options.flowTtlMs ?? FLOW_TTL_MS;
+  const codeTtl = options.codeTtlMs ?? CODE_TTL_MS * flowTtl / FLOW_TTL_MS;
+  const callbackTtl = flowTtl + codeTtl;
   const issuer = enrollmentUrl(await currentEnrollment(home));
   const id = randomBytes2(24).toString("base64url");
   const key = randomBytes2(32).toString("base64url");
@@ -43053,7 +43065,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
   const startedAt = Date.now();
   const maxLifetime = options.maxLifetimeMs ?? MAX_LIFETIME_MS;
   let expiresAt = startedAt + ttl;
-  const acceptsUntil = startedAt + maxLifetime - flowTtl;
+  const acceptsUntil = startedAt + maxLifetime - callbackTtl;
   let port = 0;
   let registration;
   const flows = /* @__PURE__ */ new Map();
@@ -43062,6 +43074,8 @@ async function runLoginListener(home = dataHome(), options = {}) {
   let signedIn = false;
   let retiring;
   let previous;
+  let unretired;
+  const record2 = () => ({ pid: process.pid, port, id, key, cliKey, expiresAt, ...retiring && { retiring }, ...unretired && { unretired } });
   let resolveEnd;
   const ended = new Promise((resolve3) => {
     resolveEnd = resolve3;
@@ -43069,7 +43083,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
   const ours = async () => (await readLogin(home, null))?.id === id;
   const publish = () => authLock(home, async () => {
     if (!await ours()) return false;
-    await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, key, cliKey, expiresAt, ...retiring && { retiring } });
+    await atomicJson(join9(home, LOGIN_FILE), record2());
     return true;
   });
   const extend2 = async (until) => {
@@ -43094,18 +43108,18 @@ async function runLoginListener(home = dataHome(), options = {}) {
     registration = void 0;
     throw error51;
   });
-  const liveFlows = (now = Date.now()) => [...flows.values()].filter((flow) => now - flow.createdAt <= flowTtl).length;
+  const liveFlows = (now = Date.now()) => [...flows.values()].filter((flow) => now - flow.createdAt <= callbackTtl).length;
   async function startFlow() {
     if (Date.now() >= acceptsUntil) throw new RetiringError();
     const registered = await client();
     const now = Date.now();
     if (now >= acceptsUntil || now > expiresAt) throw new RetiringError();
-    for (const [state2, flow] of flows) if (now - flow.createdAt > flowTtl) flows.delete(state2);
+    for (const [state2, flow] of flows) if (now - flow.createdAt > callbackTtl) flows.delete(state2);
     if (flows.size >= MAX_FLOWS) throw new LoginError("Too many Loom sign-ins are open on this machine. Finish one, or wait 10 minutes.");
     const verifier = randomBytes2(32).toString("base64url");
     const state = randomBytes2(24).toString("base64url");
     flows.set(digestOf(state), { verifier, client: registered, createdAt: now });
-    await extend2(now + flowTtl + 6e4);
+    await extend2(now + callbackTtl + 6e4);
     const authorize = new URL(`${issuer}/oauth/authorize`);
     for (const [name, value] of Object.entries({
       response_type: "code",
@@ -43123,7 +43137,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
     const digest3 = state ? digestOf(state) : "";
     const flow = flows.get(digest3);
     flows.delete(digest3);
-    if (!flow || Date.now() - flow.createdAt > flowTtl) throw new LoginError("This sign-in does not belong to a current Loom login on this machine, or it expired. Open the login link again.");
+    if (!flow || Date.now() - flow.createdAt > callbackTtl) throw new LoginError("This sign-in does not belong to a current Loom login on this machine, or it expired. Open the login link again.");
     if (!code) throw new LoginError("The sign-in did not return an authorization code.");
     const connected = await currentEnrollment(home);
     if (signedIn || connected?.oauth && !connected.oauth.needsReconnect) return false;
@@ -43219,7 +43233,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
         return;
       }
       if (request2.headers["sec-fetch-mode"] !== "navigate" || request2.headers["sec-fetch-site"] !== "none") {
-        const cli = options.cliPath ? `node ${JSON.stringify(options.cliPath)} login` : "the plugin's `node dist/cli.js login`";
+        const cli = options.cliPath ? `node ${shellQuote(options.cliPath)} login` : "the plugin's `node dist/cli.js login`";
         page(response, 200, "Open this link in your web browser", `This is the Loom sign-in link. Open it in your web browser (paste it into the address bar) to sign in. If your browser is too old to send Sec-Fetch headers, run ${cli} in a terminal on this machine instead.`);
         return;
       }
@@ -43292,15 +43306,15 @@ async function runLoginListener(home = dataHome(), options = {}) {
       const other = await readLogin(home, null);
       if (other && other.id !== id) {
         if (await readLogin(home) && await probe(other, false)) return false;
-        await retireLoginKeys(home, [other.key, other.cliKey]).catch(() => {
-        });
+        const leaving = [other.key, other.cliKey, ...other.unretired ?? []];
+        if (!await retireLoginKeys(home, leaving).then(() => true, () => false)) unretired = leaving.slice(0, 32);
         if (await status(other)) {
           retiring = { pid: other.pid, port: other.port, id: other.id };
-          const { retiring: _older, ...record2 } = other;
-          previous = record2;
+          const { retiring: _older, ...record3 } = other;
+          previous = record3;
         }
       }
-      await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, key, cliKey, expiresAt, ...retiring && { retiring } });
+      await atomicJson(join9(home, LOGIN_FILE), record2());
       return true;
     });
     if (!claimed) return "busy";
@@ -43334,7 +43348,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
     server.closeAllConnections?.();
     await closed;
     await authLock(home, async () => {
-      await retireLoginKeys(home, [key, cliKey]);
+      await retireLoginKeys(home, [key, cliKey, ...unretired ?? []]);
       if (!await ours()) return;
       if (previous && await status(previous)) await atomicJson(join9(home, LOGIN_FILE), previous);
       else await rm4(join9(home, LOGIN_FILE), { force: true });
@@ -43349,7 +43363,10 @@ async function directLoginLink(home = dataHome()) {
   const text = await response.text();
   if (response.status === 409) throw new LoginError("Loom is already signed in on this machine.");
   if (!response.ok) throw new LoginError("A direct login link could not be prepared; Loom may be unreachable. Retry shortly.");
-  return text.trim();
+  return { url: text.trim(), port: login.port, local: linkOf(login) };
+}
+function shellQuote(value) {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 var LINK_SHAPE = /^http:\/\/127\.0\.0\.1:(\d{4,5})\/login\/[A-Za-z0-9_-]{32,64}$/;
 function shown(link) {
@@ -43361,7 +43378,7 @@ function loginGuidance(given, cliPath) {
     return "Loom memory is not signed in, so automatic capture and recall are off. A login link could not be prepared right now (read memory_status to try again). Meanwhile the person can sign in through the host: open /mcp, choose the remote Loom server (plugin:loom-memory:loom), Authenticate, then call its connect_collector with memory_status's request and pass the encrypted result to the local complete_connection.";
   }
   const port = Math.trunc(link.port);
-  const cli = cliPath ? `node ${JSON.stringify(cliPath)} login` : "the plugin's `node dist/cli.js login`";
+  const cli = cliPath ? `node ${shellQuote(cliPath)} login` : "the plugin's `node dist/cli.js login`";
   return `Loom memory is not signed in, so automatic capture and recall are off. Give the person this link to open in a browser on this machine: ${link.url} \u2014 after they sign in, capture and recall start by themselves; there is no /mcp step, restart or tool call to make. Do not open or fetch the link yourself: it only works as the person's own browser visit. If their browser is on another machine, they forward the port first (ssh -L ${port}:127.0.0.1:${port} <this host>) and open the same link there. Without port forwarding, the person runs ${cli} in a terminal on this host: it prints a direct link and the port its sign-in returns to (usually ${port}, but the command's own output is what counts). After signing in through that link, the page at http://127.0.0.1:<that port>${CALLBACK_PATH}?\u2026 fails to load; its full address, pasted within ${CODE_TTL_TEXT}, goes unchanged to the local complete_connection as callback_url (or to the command it printed).`;
 }
 var loginLine = (link) => shown(link) ? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent)` : "Loom memory is off until you sign in: ask the agent for a login link.";
@@ -43419,29 +43436,37 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
     },
     annotations: { readOnlyHint: false, destructiveHint: false }
   }, async ({ encrypted, callback_url }) => {
-    const done = async () => {
-      const current = await routing.base();
-      await adoptEnrollment(routing);
-      return { content: [{ type: "text", text: JSON.stringify({ connected: true, capture: current.config.capture, recall: current.config.recall, graph: current.config.graph ?? "personal" }) }] };
+    const done = async (note) => {
+      let detail = {};
+      try {
+        const current = await routing.base();
+        detail = { capture: current.config.capture, recall: current.config.recall, graph: current.config.graph ?? "personal" };
+        await adoptEnrollment(routing);
+      } catch {
+        console.error("Loom Memory: signed in, but starting local capture failed; it is retried on the next pass.");
+        detail = { ...detail, note: "Signed in. Local capture could not start yet and is retried automatically; restart the session if memory_status still shows it off." };
+      }
+      return { content: [{ type: "text", text: JSON.stringify({ connected: true, ...detail, ...note && { note } }) }] };
     };
     if (!encrypted === !callback_url) {
       return { isError: true, content: [{ type: "text", text: "Pass exactly one of encrypted or callback_url." }] };
     }
     if (callback_url) {
+      let outcome2;
       try {
-        await finishLoginFromUrl(home, callback_url);
-        return await done();
+        outcome2 = await finishLoginFromUrl(home, callback_url);
       } catch (error51) {
         return { isError: true, content: [{ type: "text", text: `${error51 instanceof LoginError ? error51.message : "Sign-in could not be completed."} Existing capture queues are retained.` }] };
       }
+      return await done(outcome2 === ALREADY_CONNECTED ? "Loom was already connected on this machine; nothing was changed." : void 0);
     }
     try {
       await completeConnection(encrypted, home, fetcher);
-      return await done();
     } catch (error51) {
       if (error51 instanceof AlreadyConnectedError) return { isError: true, content: [{ type: "text", text: error51.message }] };
       return { isError: true, content: [{ type: "text", text: "Connection could not be completed. Read memory_status, call the authenticated Loom connect_collector with its request, and pass the fresh encrypted result here. Existing capture queues are retained." }] };
     }
+    return await done();
   });
   return {
     server,
@@ -44509,8 +44534,8 @@ async function main() {
       return;
     }
     if (process.argv[3] === "--callback") {
-      await finishLoginFromUrl(home, process.argv[4] ?? "");
-      console.log("Loom is connected. Memory capture and recall start by themselves.");
+      const outcome2 = await finishLoginFromUrl(home, process.argv[4] ?? "");
+      console.log(outcome2 === ALREADY_CONNECTED ? "Loom is already signed in on this machine; nothing was changed." : "Loom is connected. Memory capture and recall start by themselves.");
       return;
     }
     const link = await loginLink(home, { ...LOGIN, waitMs: 1e4 });
@@ -44529,11 +44554,19 @@ async function main() {
       console.log(error51 instanceof LoginError && /already signed in/.test(error51.message) ? error51.message : "A one-time direct link for another machine could not be prepared now (Loom unreachable); retry `login` later or forward the port.");
       return;
     }
+    if (direct.port !== link.port) {
+      console.log([
+        "",
+        "The login listener was just replaced; use this link and port instead of the ones above:",
+        `  ${direct.local.url}`,
+        `  ssh -L ${direct.port}:127.0.0.1:${direct.port} <this host>`
+      ].join("\n"));
+    }
     console.log([
       "or open this one-time link there (valid for 10 minutes; do not share it):",
-      `  ${direct}`,
-      `then copy the address of the page that fails to load (it starts with http://127.0.0.1:${link.port}/callback?) and, within ${CODE_TTL_TEXT}, run:`,
-      `  node ${JSON.stringify(CLI_PATH)} login --callback '<address>'`
+      `  ${direct.url}`,
+      `then copy the address of the page that fails to load (it starts with http://127.0.0.1:${direct.port}/callback?) and, within ${CODE_TTL_TEXT}, run:`,
+      `  node ${shellQuote(CLI_PATH)} login --callback '<address>'`
     ].join("\n"));
     return;
   }
