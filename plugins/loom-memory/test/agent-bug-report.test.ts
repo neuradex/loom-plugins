@@ -63,6 +63,17 @@ describe("MCP bug reports", () => {
 		await f.submit(prepared.draft_id);
 		expect(f.calls[0]!.init.body).toBe(draft);
 	});
+	it("scrubs retired, encoded and escaped OAuth credentials with the capture redactor", async () => {
+		const f = await fixture();
+		const retired = `retired-${randomUUID()}`; const other = `other-${randomUUID()}`;
+		await saveConfig({ ...f.config, token: retired }, f.home); await saveConfig(f.config, f.home);
+		writeFileSync(f.path, JSON.stringify({ type: "tool_result",
+			content: `${Buffer.from(retired).toString("base64")} {\"refreshToken\":\"${other}\"}` }) + "\n");
+		const prepared = data(await f.prepare({ include_transcript: true }));
+		const draft = f.store.db.prepare("SELECT payload FROM bug_report_drafts WHERE id=?").get(prepared.draft_id)!.payload as string;
+		for (const secret of [retired, Buffer.from(retired).toString("base64").slice(0, 24), other]) expect(draft).not.toContain(secret);
+		expect(prepared.redactions).toBeGreaterThanOrEqual(2);
+	});
 	it("bounds UTF-8 attachments and keeps complete recent records", async () => {
 		const f = await fixture();
 		writeFileSync(f.path, (JSON.stringify({ content: "한".repeat(1000) }) + "\n").repeat(700) + '{"content":"latest"}\n{"partial":');

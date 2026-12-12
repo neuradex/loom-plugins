@@ -82,6 +82,44 @@ describe("Redactor", () => {
 		expect(redactor.text(once)).toBe(once);
 	});
 
+	it("redacts only the value of an assignment and never consumes code around it", () => {
+		const other = synthetic("other"); const plain = new Redactor([]);
+		const code = [
+			'data=dict(refresh_token=refresh_token, grant_type="refresh_token")', "f(refresh_token=tok)",
+			'client_secret=os.environ["CLIENT_SECRET"]', "if access_token==expected:", "export ACCESS_TOKEN=$(cat token.txt)",
+			"refresh_token=self.refresh_token)", "access_token=getAccessToken() # comment", "{client_secret=config.clientSecret}",
+		];
+		for (const line of code) expect(plain.text(line)).toBe(line);
+		expect(plain.text(`f(refresh_token=${other})`)).toBe(`f(refresh_token=${REDACTED})`);
+		expect(plain.text(`dict(refresh_token=${other}, x=1)`)).toBe(`dict(refresh_token=${REDACTED}, x=1)`);
+		expect(plain.text(`body = "client_secret=${other}&x=1"`)).toBe(`body = "client_secret=${REDACTED}&x=1"`);
+	});
+
+	it("leaves placeholder and prose values of OAuth fields alone", () => {
+		const plain = new Redactor([]);
+		for (const text of ['"refresh_token": "string"', "{'client_secret': 'see docs for value'}", '"has_access_token": "yes"',
+			'"refreshToken": "placeholder value"', '"accessToken": "${ACCESS_TOKEN}"', '"refresh_token": "<your refresh token>"',
+			'curl -H "Authorization: Bearer $TOKEN"']) {
+			expect(plain.text(text)).toBe(text);
+		}
+	});
+
+	it("stays linear on adversarial input", () => {
+		const redactor = new Redactor([synthetic("access"), synthetic("refresh")]);
+		const inputs = [
+			`authorization:${" ".repeat(20_000)}x`.repeat(10),
+			`\\"authorization\\":${" ".repeat(50_000)}\\"${" ".repeat(50_000)}bearer`,
+			`"accessToken":"${"a".repeat(200_000)}`, `refresh_token=${"a".repeat(200_000)}(`,
+			`authorization: bearer ${"a".repeat(200_000)}(`, `${"refreshToken\\\":".repeat(20_000)}`,
+			`${"\\".repeat(100_000)}"refreshToken${"\\".repeat(100_000)}`,
+		];
+		for (const input of inputs) {
+			const started = performance.now(); redactor.json(JSON.stringify({ content: input })); redactor.text(input);
+			// Quadratic backtracking took 169 ms for a single 20k-space case; linear runs take a few ms.
+			expect(performance.now() - started).toBeLessThan(100);
+		}
+	});
+
 	it("keeps a JSON document valid", () => {
 		const odd = `${synthetic("odd")}"},{"`;
 		const document = JSON.stringify({ a: odd, b: [odd, { c: "refreshToken" }], [odd]: 1 });
@@ -194,6 +232,27 @@ describe("rotated and previously queued credentials", () => {
 		expect(retired).toHaveLength(16);
 		writeFileSync(join(home, RETIRED_CREDENTIALS), JSON.stringify(retired.map((entry) => ({ ...entry, retiredAt: 0 }))));
 		expect(credentialRedactor(home, { ...config, token: synthetic("other") }).text(retired[0]!.value)).toBe(retired[0]!.value);
+	});
+
+	it("scrubs a credential that straddles two parts of a record queued by an earlier version", async () => {
+		const { store, refresh } = await fixture();
+		const raw = JSON.stringify({ type: "user", message: { role: "user", content: `before ${refresh} after` } });
+		const cut = raw.indexOf(refresh) + 10;
+		const pieces = [raw.slice(0, cut), raw.slice(cut)];
+		let total = 0;
+		for (const [index, content] of pieces.entries()) {
+			const body = JSON.stringify({ idempotency_key: `legacy:${index}`, actor_type: "user", type: "message", content,
+				metadata: { record_id: "legacy-record", part: index + 1, parts: 2 }, session_id: "agent:legacy" });
+			store.db.prepare("INSERT INTO outbox(id,segment,body,bytes) VALUES (?,?,?,?)").run(`legacy:${index}`, "agent:legacy", body, Buffer.byteLength(body));
+			total += Buffer.byteLength(body);
+		}
+		store.set("queueBytes", total);
+		const rows = store.batch();
+		const joined = rows.map((row) => JSON.parse(row.body).content).join("");
+		expect(joined).toBe(raw.replace(refresh, REDACTED));
+		expect(rows.map((row) => JSON.parse(row.body).metadata.part)).toEqual([1, 2]);
+		expect(queued(store)).not.toContain(refresh.slice(0, 10));
+		expect(store.get("queueBytes", 0)).toBe(rows.reduce((sum, row) => sum + row.bytes, 0));
 	});
 
 	it("scrubs rows queued by an earlier version before upload and in the outbox", async () => {

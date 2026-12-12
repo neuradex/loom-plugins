@@ -75,10 +75,16 @@ URL-encoded or base64-encoded. Retired values are kept in `retired-credentials.j
 0600) beside `config.json`, whose strict format older versions sharing the home still read. A
 generic pass also redacts OAuth-shaped values of unknown credentials at any depth of JSON
 escaping: `refreshToken`, `accessToken`, `access_token`, `refresh_token`, `client_secret`
-fields, `refresh_token=` form or environment assignments, and `Authorization: Bearer`. Rows
-already queued by an earlier version are scrubbed on their way to upload and replaced in the
-outbox, and a credential pasted into a prompt no longer reaches the recall query or the local
-receipt. Record ids still hash the line as read, so re-reading a line does not upload it twice.
+fields, `refresh_token=` form or environment assignments, and `Authorization: Bearer`. It takes
+only a credential-shaped value (no spaces, brackets, commas or `$`, at least 8 characters in a
+quoted field and 16 in an assignment that also looks generated), so code such as
+`f(refresh_token=tok)` and placeholders such as `"refresh_token": "string"` are captured
+unchanged, and every pattern matches in linear time. Rows already queued by an earlier version
+are scrubbed when they reach the head of the upload queue, with the parts of a split record
+scrubbed together, and the stored copy is replaced; rows further back keep their old bodies on
+disk until then. Bug-report previews use the same redactor, and a credential pasted into a
+prompt no longer reaches the recall query or the local receipt. Record ids still hash the line
+as read, so re-reading a line does not upload it twice.
 
 The plugin keeps the host MCP connection in a supervisor and runs capture/tools
 in a replaceable worker. Requests have a 30-second response deadline; an independent

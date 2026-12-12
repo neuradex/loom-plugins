@@ -1,3 +1,4 @@
+import { authLock } from "./auth.js";
 import { captureLock } from "./capture-lock.js";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -21,7 +22,10 @@ async function stdin(): Promise<unknown> {
 async function main(): Promise<void> {
 	const command = process.argv[2];
 	if (command === "configure") {
-		await saveConfig(await stdin());
+		const config = await stdin();
+		// Refresh and enrollment rewrite config.json and the retired-credential list
+		// under this lock too.
+		await authLock(dataHome(), () => saveConfig(config));
 		console.log("Loom Memory configured. Full experience capture is enabled unless capture=false was supplied."); return;
 	}
 	if (!["hook", "mcp", "mcp-worker", "flush", "status"].includes(command ?? "")) {

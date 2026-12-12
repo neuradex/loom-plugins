@@ -14,17 +14,32 @@ export const REDACTED = "[REDACTED]";
 /** Shorter values are not realistic bearer credentials and would match ordinary text. */
 export const MIN_SECRET_LENGTH = 12;
 
+// Characters of a credential value: base64/base64url, JWT dots, URL escapes. No
+// brackets, commas, `$` or quotes, so code such as f(refresh_token=tok),
+// os.environ["CLIENT_SECRET"] or $(cat token.txt) is never consumed.
+const VALUE = "[A-Za-z0-9_.~+/%-]";
+// An unquoted value must end at a delimiter, so a prefix of a longer expression is
+// never taken; a quoted value must fill its whole string.
+const END = String.raw`(?=$|[\s&"'\\,;)\]}#])`;
+const CLOSE = String.raw`(?=\\*["'])`;
+// Every repetition below is bounded or followed by a required literal, so matching
+// stays linear in the input: this runs inside the synchronous collect transaction.
 // OAuth-shaped fields, at any depth of JSON string escaping:
 //   "refreshToken":"…"   \"refresh_token\":\"…\"   'client_secret': '…'
-// The value stops at the first quote or backslash, so a replacement never crosses
-// a JSON string boundary and the document stays valid.
-const QUOTED_FIELD = /((?:refresh|access)_?token|client_?secret)(\\*["']\s*:\s*\\*["'])([^"'\\]+)/gi;
+const QUOTED_FIELD = new RegExp(String.raw`((?:refresh|access)_?token|client_?secret)(\\*["'][ \t]{0,8}:[ \t]{0,8}\\*["'])((?:bearer[ \t]{1,8})?)${VALUE}{8,}=*${CLOSE}`, "gi");
 // Form bodies and environment assignments: refresh_token=…&, CLIENT_SECRET=…
-const FORM_FIELD = /((?:refresh|access)_token|client_secret)=([^&\s"'\\]+)/gi;
+const FORM_FIELD = new RegExp(String.raw`((?:refresh|access)_token|client_secret)=(?!=)(${VALUE}{16,}=*)${END}`, "gi");
 // Authorization: Bearer …, also as an escaped JSON header ("authorization":"Bearer …").
-const BEARER = /(authorization\\*["']?\s*[:=]\s*\\*["']?\s*bearer\s+)([^\s"'\\,;]+)/gi;
+const BEARER = new RegExp(String.raw`(authorization\\*["']?[ \t]{0,8}[:=][ \t]{0,8}(?:\\*["'][ \t]{0,8})?bearer[ \t]{1,8})${VALUE}{8,}=*${END}`, "gi");
 // One scan decides whether the three patterns above need to run at all.
 const HINT = /(?:refresh|access)_?token|client_?secret|authorization/i;
+
+/** An unquoted assignment can be code (refresh_token=self.refresh_token): take its
+ * value only when it looks generated, carrying a digit or a base64/URL symbol, or
+ * when it is long. */
+function generated(value: string): boolean {
+	return value.length >= 32 || /[0-9+/~%-]/.test(value);
+}
 
 /** The forms a credential takes in captured text, longest first. Escaping does not
  * change the base64url characters tokens are made of, so the raw form also matches
@@ -62,8 +77,8 @@ export class Redactor {
 		}
 		if (!HINT.test(result)) return result;
 		return result
-			.replace(QUOTED_FIELD, (_, key: string, separator: string) => `${key}${separator}${REDACTED}`)
-			.replace(FORM_FIELD, (_, key: string) => `${key}=${REDACTED}`)
+			.replace(QUOTED_FIELD, (_, key: string, separator: string, bearer: string) => `${key}${separator}${bearer}${REDACTED}`)
+			.replace(FORM_FIELD, (match: string, key: string, value: string) => generated(value) ? `${key}=${REDACTED}` : match)
 			.replace(BEARER, (_, prefix: string) => `${prefix}${REDACTED}`);
 	}
 
