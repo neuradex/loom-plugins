@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { SignJWT } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { credentialRedactor, readConfig, saveConfig } from "../src/agent/config.js";
+import { credentialRedactor, readConfig, retireLoginKeys, saveConfig } from "../src/agent/config.js";
 import { enroll } from "../src/agent/auth.js";
 import { Redactor } from "../src/agent/redact.js";
 import { ALREADY_CONNECTED, CLIENT_FILE, directLoginLink, finishLoginFromUrl, LOGIN_FILE, loginGuidance, loginLink, runLoginListener, shellQuote } from "../src/agent/login.js";
@@ -839,5 +839,16 @@ describe("the plugin's own browser login", () => {
 		const config = { token: "legacy-static-token", url: "https://x.example", capture: true, recall: true, batchEvents: 100, batchBytes: 524288, flushMs: 10000, maxQueueBytes: 1073741824, segmentIdleMs: 60000, segmentMaxMs: 300000 };
 		const out = credentialRedactor(home, config).text(every.join(" "));
 		for (const value of every) expect(out).not.toContain(value);
+	});
+
+	it("never cuts the keys it is retiring, even at the bound", async () => {
+		const home = await mkdtemp(join(tmpdir(), "loom-login-")); cleanup.push(() => rm(home, { recursive: true, force: true }));
+		const keyOf = (i: number, c: string) => `${c}${String(i).padStart(5, "0")}`.padEnd(43, c);
+		const giving = Array.from({ length: 1026 }, (_, i) => keyOf(i, "g"));
+		await writeFile(join(home, "retired-credentials.json"), JSON.stringify([{ value: "credential-retired-earlier", retiredAt: Date.now(), kind: undefined },
+			...Array.from({ length: 50 }, (_, i) => ({ value: keyOf(i, "o"), retiredAt: Date.now() - 1_000, kind: "login" }))]));
+		await retireLoginKeys(home, giving);
+		const retired = (JSON.parse(await readFile(join(home, "retired-credentials.json"), "utf8")) as Array<{ value: string }>).map(entry => entry.value);
+		expect(retired).toEqual(expect.arrayContaining([...giving, "credential-retired-earlier"]));
 	});
 });

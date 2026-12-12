@@ -484,6 +484,8 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 				// be retired they stay in login.json (unretired) rather than keep every future
 				// listener from starting.
 				const leaving = [other.key, other.cliKey, ...other.unretired ?? []];
+				// (Only after about 500 takeovers with the retired list unwritable would the bound
+				// drop the oldest carried keys.)
 				if (!await retireLoginKeys(home, leaving).then(() => true, () => false)) unretired = leaving.slice(0, LOGIN_SECRET_LIMIT);
 				if (await status(other)) {
 					retiring = { pid: other.pid, port: other.port, id: other.id };

@@ -117,9 +117,12 @@ export async function retireLoginKeys(home: string, values: readonly string[]): 
 	const fresh = values.filter((value) => value.length >= 12);
 	if (!fresh.length) return;
 	const now = Date.now();
-	const entries = [...fresh.map((value) => ({ value, retiredAt: now, kind: "login" as const })),
-		...readRetired(home, now).filter((entry) => !fresh.includes(entry.value))];
-	await atomicJson(join(home, RETIRED_CREDENTIALS), capRetired(entries));
+	// The values given are never cut: the caller removes their only other copy
+	// (login.json) once this returns. The bound applies to older entries only.
+	const older = readRetired(home, now).filter((entry) => !fresh.includes(entry.value));
+	const olderLogin = older.filter((entry) => entry.kind === "login").slice(0, Math.max(0, LOGIN_SECRET_LIMIT - fresh.length));
+	await atomicJson(join(home, RETIRED_CREDENTIALS), [...fresh.map((value) => ({ value, retiredAt: now, kind: "login" as const })),
+		...older.filter((entry) => entry.kind !== "login").slice(0, RETIRED_LIMIT), ...olderLogin]);
 }
 
 /** The browser login's link secret and CLI key (login.json), which are not

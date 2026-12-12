@@ -31243,11 +31243,13 @@ async function retireLoginKeys(home, values) {
   const fresh = values.filter((value) => value.length >= 12);
   if (!fresh.length) return;
   const now = Date.now();
-  const entries = [
+  const older = readRetired(home, now).filter((entry) => !fresh.includes(entry.value));
+  const olderLogin = older.filter((entry) => entry.kind === "login").slice(0, Math.max(0, LOGIN_SECRET_LIMIT - fresh.length));
+  await atomicJson(join(home, RETIRED_CREDENTIALS), [
     ...fresh.map((value) => ({ value, retiredAt: now, kind: "login" })),
-    ...readRetired(home, now).filter((entry) => !fresh.includes(entry.value))
-  ];
-  await atomicJson(join(home, RETIRED_CREDENTIALS), capRetired(entries));
+    ...older.filter((entry) => entry.kind !== "login").slice(0, RETIRED_LIMIT),
+    ...olderLogin
+  ]);
 }
 function loginKeys(home) {
   try {
