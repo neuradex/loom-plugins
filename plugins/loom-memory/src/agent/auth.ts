@@ -104,6 +104,7 @@ export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>,
 	if (rpc.result?.isError || !text) throw new Error("Loom account verification failed.");
 	const result = JSON.parse(text) as { graphs?: Array<{ kind: string; id: string }> };
 	if (!result.graphs?.some(g => g.kind === "personal" && g.id === userId)) throw new Error("Loom account verification did not match.");
+	let saved = false;
 	await authLock(home, async () => {
 		const previous = await currentEnrollment(home);
 		// A working sign-in is never replaced, even for the same account: whichever
@@ -114,10 +115,14 @@ export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>,
 		if (enrollmentUrl(previous) !== url) throw new Error("The Loom configuration changed during sign-in. Open a new login link.");
 		await saveConfig({ ...previous, url, userId, token: tokens.access_token,
 			oauth: { refreshToken: tokens.refresh_token, expiresAt: Date.now() + tokens.expires_in * 1000 } }, home);
+		saved = true;
 		// The credential is saved: housekeeping that fails now must not turn this into a
 		// reported failure. A pending hand-off request ends here; the browser login's
 		// listener sees the enrollment and winds itself down.
 		await rm(join(home, "connection.json"), { force: true }).catch(() => {});
+	}).catch((error: unknown) => {
+		// Releasing the lock can fail too; a stale lock is reclaimed after 30 seconds.
+		if (!saved) throw error;
 	});
 }
 

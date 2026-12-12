@@ -31079,7 +31079,7 @@ var SLASH = String.raw`(?:\\{0,8}(?:\/|(?<=\\)u002[fF])|%2F)`;
 var COLON = String.raw`(?::|%3A|\\{1,8}u003[aA])`;
 var QUESTION = String.raw`(?:\?|%3F|\\{1,8}u003[fF])`;
 var LOOPBACK = String.raw`(?:127\.0\.0\.1|localhost|\[::1\]|%5B%3A%3A1%5D)${COLON}\d{1,5}`;
-var QUERY = String.raw`(?:[^\s"'<>\x60\\]|\\{1,8}(?![\\"'])){1,4096}`;
+var QUERY = String.raw`(?:[^\s"'<>\x60\\]|\\{1,8}(?![\\"']))+`;
 var LOGIN_QUERY = new RegExp(String.raw`(${LOOPBACK}${SLASH}callback${QUESTION}|${SLASH}oauth${SLASH}authorize${QUESTION})${QUERY}`, "gi");
 var LOGIN_KEY = new RegExp(String.raw`(${LOOPBACK}${SLASH}(?:login|direct)${SLASH})[A-Za-z0-9_-]{32,64}`, "gi");
 var HINT = /(?:refresh|access)_?token|client_?secret|authoriz|callback|login|direct/i;
@@ -31270,8 +31270,9 @@ function credentialRedactor(home, config2, now = Date.now()) {
   const own = credentialsIn(config2);
   const key = `${home}\0${digest2(own.join("\0"))}`;
   const cached2 = redactors.get(key);
-  if (cached2 && now - cached2.checkedAt < REDACTOR_RECHECK_MS) return cached2.redactor;
-  const stamp = `${fileStamp(join(home, "config.json"))}|${fileStamp(join(home, RETIRED_CREDENTIALS))}|${fileStamp(join(home, "login.json"))}`;
+  const loginStamp = fileStamp(join(home, "login.json"));
+  if (cached2 && now - cached2.checkedAt < REDACTOR_RECHECK_MS && cached2.stamp.endsWith(`|${loginStamp}`)) return cached2.redactor;
+  const stamp = `${fileStamp(join(home, "config.json"))}|${fileStamp(join(home, RETIRED_CREDENTIALS))}|${loginStamp}`;
   if (cached2 && cached2.stamp === stamp) {
     cached2.checkedAt = now;
     return cached2.redactor;
@@ -31410,6 +31411,7 @@ async function enroll(home, tokens, userId, fetcher = fetch, issuer) {
   if (rpc.result?.isError || !text) throw new Error("Loom account verification failed.");
   const result = JSON.parse(text);
   if (!result.graphs?.some((g) => g.kind === "personal" && g.id === userId)) throw new Error("Loom account verification did not match.");
+  let saved = false;
   await authLock(home, async () => {
     const previous = await currentEnrollment(home);
     if (connectedOAuth(previous)) throw new AlreadyConnectedError();
@@ -31422,8 +31424,11 @@ async function enroll(home, tokens, userId, fetcher = fetch, issuer) {
       token: tokens.access_token,
       oauth: { refreshToken: tokens.refresh_token, expiresAt: Date.now() + tokens.expires_in * 1e3 }
     }, home);
+    saved = true;
     await rm2(join2(home, "connection.json"), { force: true }).catch(() => {
     });
+  }).catch((error51) => {
+    if (!saved) throw error51;
   });
 }
 async function completeConnection(encrypted, home = dataHome(), fetcher = fetch) {
@@ -43056,6 +43061,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
   let callbacks = Promise.resolve();
   let signedIn = false;
   let retiring;
+  let previous;
   let resolveEnd;
   const ended = new Promise((resolve3) => {
     resolveEnd = resolve3;
@@ -43286,8 +43292,13 @@ async function runLoginListener(home = dataHome(), options = {}) {
       const other = await readLogin(home, null);
       if (other && other.id !== id) {
         if (await readLogin(home) && await probe(other, false)) return false;
-        await retireLoginKeys(home, [other.key, other.cliKey]);
-        if (await status(other)) retiring = { pid: other.pid, port: other.port, id: other.id };
+        await retireLoginKeys(home, [other.key, other.cliKey]).catch(() => {
+        });
+        if (await status(other)) {
+          retiring = { pid: other.pid, port: other.port, id: other.id };
+          const { retiring: _older, ...record2 } = other;
+          previous = record2;
+        }
       }
       await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, key, cliKey, expiresAt, ...retiring && { retiring } });
       return true;
@@ -43323,9 +43334,10 @@ async function runLoginListener(home = dataHome(), options = {}) {
     server.closeAllConnections?.();
     await closed;
     await authLock(home, async () => {
-      await retireLoginKeys(home, [key, cliKey]).catch(() => {
-      });
-      if (await ours()) await rm4(join9(home, LOGIN_FILE), { force: true });
+      await retireLoginKeys(home, [key, cliKey]);
+      if (!await ours()) return;
+      if (previous && await status(previous)) await atomicJson(join9(home, LOGIN_FILE), previous);
+      else await rm4(join9(home, LOGIN_FILE), { force: true });
     }).catch(() => {
     });
   }

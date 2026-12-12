@@ -265,6 +265,7 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 	let signedIn = false;
 	/** The listener this one took over from, while it may still be finishing flows. */
 	let retiring: Listener | undefined;
+	let previous: LoginFile | undefined;
 	let resolveEnd!: (how: Ending) => void;
 	const ended = new Promise<Ending>(resolve => { resolveEnd = resolve; });
 
@@ -455,9 +456,14 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 			if (other && other.id !== id) {
 				// A live listener is replaced only when it is retiring (probe says so).
 				if (await readLogin(home) && await probe(other, false)) return false;
-				// Its keys leave login.json: keep them scrubbed from captured text.
-				await retireLoginKeys(home, [other.key, other.cliKey]);
-				if (await status(other)) retiring = { pid: other.pid, port: other.port, id: other.id };
+				// Its keys leave login.json: keep them scrubbed from captured text. A failure
+				// here must not keep every future listener from starting.
+				await retireLoginKeys(home, [other.key, other.cliKey]).catch(() => {});
+				if (await status(other)) {
+					retiring = { pid: other.pid, port: other.port, id: other.id };
+					const { retiring: _older, ...record } = other;
+					previous = record;
+				}
 			}
 			await atomicJson(join(home, LOGIN_FILE), { pid: process.pid, port, id, key, cliKey, expiresAt, ...retiring && { retiring } } satisfies LoginFile);
 			return true;
@@ -495,9 +501,17 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		server.closeAllConnections?.();
 		await closed;
 		await authLock(home, async () => {
-			// Its link and CLI key stay scrubbed from text captured after it is gone.
-			await retireLoginKeys(home, [key, cliKey]).catch(() => {});
-			if (await ours()) await rm(join(home, LOGIN_FILE), { force: true });
+			// Its link and CLI key stay scrubbed from text captured after it is gone. If they
+			// cannot be retired, login.json stays as their record: readers check the
+			// listener's id, so a stale file is never trusted, and the next listener
+			// retires its keys when it takes over.
+			await retireLoginKeys(home, [key, cliKey]);
+			if (!await ours()) return;
+			// A listener this one took over from may still be finishing flows: it becomes
+			// the named listener again so pasted callbacks still find it. It is past its
+			// deadline for new flows, so it is not handed out.
+			if (previous && await status(previous)) await atomicJson(join(home, LOGIN_FILE), previous);
+			else await rm(join(home, LOGIN_FILE), { force: true });
 		}).catch(() => {});
 	}
 }

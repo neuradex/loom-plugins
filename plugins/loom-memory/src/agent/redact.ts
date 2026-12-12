@@ -48,7 +48,10 @@ const QUESTION = String.raw`(?:\?|%3F|\\{1,8}u003[fF])`;
 const LOOPBACK = String.raw`(?:127\.0\.0\.1|localhost|\[::1\]|%5B%3A%3A1%5D)${COLON}\d{1,5}`;
 // A query runs until whitespace, a quote, markup or an escaped quote (\" at any depth);
 // escaped separators such as \u0026 or \\u0026 are part of it.
-const QUERY = String.raw`(?:[^\s"'<>\x60\\]|\\{1,8}(?![\\"'])){1,4096}`;
+// Unbounded but linear: the two alternatives never match the same character and
+// nothing follows, so there is no backtracking. A prefix cap would leave the rest of a
+// padded query (with its code) in place.
+const QUERY = String.raw`(?:[^\s"'<>\x60\\]|\\{1,8}(?![\\"']))+`;
 const LOGIN_QUERY = new RegExp(String.raw`(${LOOPBACK}${SLASH}callback${QUESTION}|${SLASH}oauth${SLASH}authorize${QUESTION})${QUERY}`, "gi");
 const LOGIN_KEY = new RegExp(String.raw`(${LOOPBACK}${SLASH}(?:login|direct)${SLASH})[A-Za-z0-9_-]{32,64}`, "gi");
 // One scan decides whether the patterns above need to run at all.

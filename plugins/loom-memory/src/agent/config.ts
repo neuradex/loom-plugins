@@ -140,8 +140,12 @@ export function credentialRedactor(home: string, config: Config, now = Date.now(
 	const own = credentialsIn(config);
 	const key = `${home}\0${digest(own.join("\0"))}`;
 	const cached = redactors.get(key);
-	if (cached && now - cached.checkedAt < REDACTOR_RECHECK_MS) return cached.redactor;
-	const stamp = `${fileStamp(join(home, "config.json"))}|${fileStamp(join(home, RETIRED_CREDENTIALS))}|${fileStamp(join(home, "login.json"))}`;
+	// A login listener another process starts writes its keys to login.json, and a record
+	// captured right after may carry them: that file is checked on every call, not once a
+	// second like the credential files.
+	const loginStamp = fileStamp(join(home, "login.json"));
+	if (cached && now - cached.checkedAt < REDACTOR_RECHECK_MS && cached.stamp.endsWith(`|${loginStamp}`)) return cached.redactor;
+	const stamp = `${fileStamp(join(home, "config.json"))}|${fileStamp(join(home, RETIRED_CREDENTIALS))}|${loginStamp}`;
 	if (cached && cached.stamp === stamp) { cached.checkedAt = now; return cached.redactor; }
 	let stored: unknown;
 	try { stored = JSON.parse(readFileSync(join(home, "config.json"), "utf8")); } catch { /* in-memory config still applies */ }

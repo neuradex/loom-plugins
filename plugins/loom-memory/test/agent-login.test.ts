@@ -424,7 +424,10 @@ describe("the plugin's own browser login", () => {
 		const host = `127.0.0.1:${link.port}`;
 		for (const headers of [{}, { "sec-fetch-mode": "cors", "sec-fetch-site": "none" }, { "sec-fetch-mode": "navigate" }, { "sec-fetch-site": "none" }]) {
 			expect(await rawGet(link.port, path, host, headers)).toBe(200);
-			expect(await rawGet(link.port, `${path}?format=text`, host, headers)).toBe(200);
+			const asText = await rawPage(link.port, `${path}?format=text`, { host, ...headers });
+			expect(asText.status).toBe(200);
+			expect(asText.body).toContain("Open this link in your web browser");
+			expect(asText.body).not.toContain("state="); expect(asText.body).not.toContain("oauth/authorize");
 		}
 		const plain = await fetch(link.url);
 		expect(plain.headers.get("location")).toBeNull();
@@ -583,26 +586,36 @@ describe("the plugin's own browser login", () => {
 			hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "orientation\nsign in" } });
 	});
 
-	it("finishes a pasted callback through the listener a fresh one took over from", async () => {
-		const { home, launch, listeners } = await setup();
-		// Retiring soon after its start, but its flows live on for a few seconds.
-		const retiring = runLoginListener(home, { maxLifetimeMs: 8_000, flowTtlMs: 7_500 });
-		let file: { port: number; key: string; cliKey: string } | undefined;
+	it.each([false, true])("finishes a pasted callback through the listener a fresh one took over from (fresh one stopped: %s)", async (stopFresh) => {
+		const stop = new AbortController();
+		const { home, launch, listeners } = await setup({ stop: stop.signal });
+		// Takes new flows for 1.5 s; the flows it started live on for 8.5 s.
+		const retiring = runLoginListener(home, { maxLifetimeMs: 10_000, flowTtlMs: 8_500 });
+		let file: { port: number; key: string; cliKey: string; id: string } | undefined;
 		while (!file) { await new Promise(resolve => setTimeout(resolve, 20)); try { file = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8")); } catch { /* not yet */ } }
 		const callback = await callbackFor(`http://127.0.0.1:${file.port}/login/${file.key}`);
-		await new Promise(resolve => setTimeout(resolve, 600));
+		expect(new URL(callback).pathname).toBe("/callback");
+		// Wait, by the listener's own clock, until it stops taking new flows.
+		const { acceptsUntil } = await (await fetch(`http://127.0.0.1:${file.port}/status`)).json() as { acceptsUntil: number };
+		await new Promise(resolve => setTimeout(resolve, Math.max(0, acceptsUntil - Date.now()) + 50));
 		const fresh = (await loginLink(home, { launch }))!;
 		expect(fresh.port).not.toBe(file.port);
 		const current = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8"));
-		expect(current.retiring).toMatchObject({ port: file.port });
+		expect(current.retiring).toMatchObject({ port: file.port, id: file.id });
 		// The old keys left login.json but stay scrubbed.
 		const retired = JSON.parse(await readFile(join(home, "retired-credentials.json"), "utf8")) as Array<{ value: string; kind?: string }>;
 		expect(retired.filter(entry => entry.kind === "login").map(entry => entry.value)).toEqual(expect.arrayContaining([file.key, file.cliKey]));
+		if (stopFresh) {
+			// The fresh listener goes first: login.json names the retiring one again.
+			stop.abort();
+			expect(await listeners[0]).toBe("expired");
+			expect(JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8")).id).toBe(file.id);
+		}
 		await finishLoginFromUrl(home, callback);
 		expect((await readConfig(home)).userId).toBe(USER_ID);
 		expect(await retiring).toBe("signed_in");
-		expect(await listeners[0]).toBe("connected");
-	}, 20_000);
+		if (!stopFresh) expect(await listeners[0]).toBe("connected");
+	}, 30_000);
 
 	it("checks the listener's deadline again after waiting for Loom to register it", async () => {
 		const slow: typeof fetch = async (input, init) => {
@@ -688,5 +701,33 @@ describe("the plugin's own browser login", () => {
 		expect(existsSync(join(home, LOGIN_FILE))).toBe(false);
 		const retired = JSON.parse(await readFile(join(home, "retired-credentials.json"), "utf8")) as Array<{ value: string }>;
 		expect(retired.map(entry => entry.value)).toEqual(expect.arrayContaining([key, cliKey]));
+		// When the keys cannot be retired, login.json stays as their record for the redactor.
+		const stopAgain = new AbortController();
+		const other = await setup({ stop: stopAgain.signal });
+		await mkdir(join(other.home, "retired-credentials.json", "blocked"), { recursive: true });
+		await loginLink(other.home, { launch: other.launch });
+		const kept = JSON.parse(await readFile(join(other.home, LOGIN_FILE), "utf8"));
+		stopAgain.abort();
+		expect(await other.listeners[0]).toBe("expired");
+		expect(JSON.parse(await readFile(join(other.home, LOGIN_FILE), "utf8")).key).toBe(kept.key);
+		const out = credentialRedactor(other.home, { token: "legacy-static-token", url: "https://x.example", capture: true, recall: true, batchEvents: 100, batchBytes: 524288, flushMs: 10000, maxQueueBytes: 1073741824, segmentIdleMs: 60000, segmentMaxMs: 300000 })
+			.text(`${kept.key} ${kept.cliKey}`);
+		expect(out).not.toContain(kept.key); expect(out).not.toContain(kept.cliKey);
+	});
+
+	it("scrubs login keys written by another process at once, and a padded callback query whole", async () => {
+		const home = await mkdtemp(join(tmpdir(), "loom-login-")); cleanup.push(() => rm(home, { recursive: true, force: true }));
+		const config = { token: "legacy-static-token", url: "https://x.example", capture: true, recall: true, batchEvents: 100, batchBytes: 524288, flushMs: 10000, maxQueueBytes: 1073741824, segmentIdleMs: 60000, segmentMaxMs: 300000 };
+		const now = Date.now();
+		credentialRedactor(home, config, now);
+		const key = "K".repeat(40) + "abc", cliKey = "C".repeat(40) + "xyz";
+		await writeFile(join(home, LOGIN_FILE), JSON.stringify({ key, cliKey }));
+		// Within the one-second recheck window of the cached redactor.
+		const out = credentialRedactor(home, config, now + 10).text(`${key} ${cliKey}`);
+		expect(out).not.toContain(key); expect(out).not.toContain(cliKey);
+		const padded = `http://127.0.0.1:41234/callback?pad=${"p".repeat(9_000)}&code=SECRETCODE1234&state=SECRETSTATE5678 done`;
+		const scrubbed = new Redactor([]).text(padded);
+		expect(scrubbed).not.toContain("SECRETCODE"); expect(scrubbed).not.toContain("SECRETSTATE");
+		expect(scrubbed).toBe("http://127.0.0.1:41234/callback?[REDACTED] done");
 	});
 });
