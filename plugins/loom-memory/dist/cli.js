@@ -31204,8 +31204,9 @@ async function saveConfig(value, home = dataHome()) {
 var RETIRED_CREDENTIALS = "retired-credentials.json";
 var RETIRED_LIMIT = 16;
 var RETIRED_MAX_AGE_MS = 7 * 864e5;
+var LOGIN_SECRET_LIMIT = 1024;
 function capRetired(entries) {
-  const login = entries.filter((entry) => entry.kind === "login").slice(0, RETIRED_LIMIT);
+  const login = entries.filter((entry) => entry.kind === "login").slice(0, LOGIN_SECRET_LIMIT);
   return entries.filter((entry) => entry.kind !== "login").slice(0, RETIRED_LIMIT).concat(login);
 }
 function credentialsIn(value) {
@@ -31251,7 +31252,7 @@ async function retireLoginKeys(home, values) {
 function loginKeys(home) {
   try {
     const login = JSON.parse(readFileSync(join(home, "login.json"), "utf8"));
-    const carried = Array.isArray(login.unretired) ? login.unretired.slice(0, 32) : [];
+    const carried = Array.isArray(login.unretired) ? login.unretired.slice(0, LOGIN_SECRET_LIMIT) : [];
     return [login.key, login.cliKey, ...carried].filter((item) => typeof item === "string" && item.length >= 32);
   } catch {
     return [];
@@ -42903,7 +42904,7 @@ var loginFileSchema = external_exports.object({
   retiring: external_exports.object({ pid: external_exports.number().int().positive(), port: external_exports.number().int().min(1024).max(65535), id: external_exports.string().regex(/^[A-Za-z0-9_-]{22,64}$/) }).strict().optional(),
   /** Keys of replaced listeners that could not be put on the retired list: kept here,
    * where the redactor also reads, until a later takeover retires them. */
-  unretired: external_exports.array(external_exports.string().regex(/^[A-Za-z0-9_-]{32,64}$/)).max(32).optional()
+  unretired: external_exports.array(external_exports.string().regex(/^[A-Za-z0-9_-]{32,64}$/)).max(LOGIN_SECRET_LIMIT).optional()
 }).strict();
 var clientSchema = external_exports.object({
   issuer: external_exports.string(),
@@ -43115,7 +43116,9 @@ async function runLoginListener(home = dataHome(), options = {}) {
     const now = Date.now();
     if (now >= acceptsUntil || now > expiresAt) throw new RetiringError();
     for (const [state2, flow] of flows) if (now - flow.createdAt > callbackTtl) flows.delete(state2);
-    if (flows.size >= MAX_FLOWS) throw new LoginError("Too many Loom sign-ins are open on this machine. Finish one, or wait 10 minutes.");
+    if (flows.size >= MAX_FLOWS) {
+      throw new LoginError(`Too many Loom sign-ins are open on this machine. Finish one, or wait ${Math.max(1, Math.ceil(callbackTtl / 6e4))} minutes.`);
+    }
     const verifier = randomBytes2(32).toString("base64url");
     const state = randomBytes2(24).toString("base64url");
     flows.set(digestOf(state), { verifier, client: registered, createdAt: now });
@@ -43307,7 +43310,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
       if (other && other.id !== id) {
         if (await readLogin(home) && await probe(other, false)) return false;
         const leaving = [other.key, other.cliKey, ...other.unretired ?? []];
-        if (!await retireLoginKeys(home, leaving).then(() => true, () => false)) unretired = leaving.slice(0, 32);
+        if (!await retireLoginKeys(home, leaving).then(() => true, () => false)) unretired = leaving.slice(0, LOGIN_SECRET_LIMIT);
         if (await status(other)) {
           retiring = { pid: other.pid, port: other.port, id: other.id };
           const { retiring: _older, ...record3 } = other;
@@ -43436,12 +43439,12 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
     },
     annotations: { readOnlyHint: false, destructiveHint: false }
   }, async ({ encrypted, callback_url }) => {
-    const done = async (note) => {
+    const done = async (note, adopt = true) => {
       let detail = {};
       try {
         const current = await routing.base();
         detail = { capture: current.config.capture, recall: current.config.recall, graph: current.config.graph ?? "personal" };
-        await adoptEnrollment(routing);
+        if (adopt) await adoptEnrollment(routing);
       } catch {
         console.error("Loom Memory: signed in, but starting local capture failed; it is retried on the next pass.");
         detail = { ...detail, note: "Signed in. Local capture could not start yet and is retried automatically; restart the session if memory_status still shows it off." };
@@ -43458,7 +43461,8 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
       } catch (error51) {
         return { isError: true, content: [{ type: "text", text: `${error51 instanceof LoginError ? error51.message : "Sign-in could not be completed."} Existing capture queues are retained.` }] };
       }
-      return await done(outcome2 === ALREADY_CONNECTED ? "Loom was already connected on this machine; nothing was changed." : void 0);
+      if (outcome2 === ALREADY_CONNECTED) return await done("Loom was already connected on this machine; nothing was changed.", false);
+      return await done();
     }
     try {
       await completeConnection(encrypted, home, fetcher);

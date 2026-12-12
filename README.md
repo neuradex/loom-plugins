@@ -70,8 +70,9 @@ refresh token into the outbox, inside escaped JSON where server-side redaction d
 it. Every transcript line and hook observation is now scrubbed before it is split and queued:
 the current access and refresh token (from the process and from `config.json`, so a rotation
 by another process is seen within a second) and up to 16 credentials retired by a refresh or
-re-enrollment in the last 7 days (plus, since 0.4.6, up to 16 retired browser-login secrets,
-counted separately so they never push a credential out) are replaced with `[REDACTED]`, raw, JSON-escaped,
+re-enrollment in the last 7 days (plus, since 0.4.6, the browser login's retired link and
+CLI secrets of the last 7 days, kept by age rather than count and apart from credentials so
+they never push one out) are replaced with `[REDACTED]`, raw, JSON-escaped,
 URL-encoded or base64-encoded. Retired values are kept in `retired-credentials.json` (mode
 0600) beside `config.json`, whose strict format older versions sharing the home still read. A
 generic pass also redacts OAuth-shaped values of unknown credentials at any depth of JSON

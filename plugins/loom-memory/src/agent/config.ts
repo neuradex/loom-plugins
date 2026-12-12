@@ -68,14 +68,20 @@ export async function saveConfig(value: unknown, home = dataHome()): Promise<voi
  * line is collected afterwards. A separate file, because config.json is strict and
  * older plugin versions sharing this home would reject an extra field. */
 export const RETIRED_CREDENTIALS = "retired-credentials.json";
-/** Per kind: login secrets churn with every listener and never push a retired
- * credential out. */
+/** Retired credentials kept (a refresh or re-enrollment retires at most two). */
 const RETIRED_LIMIT = 16;
 const RETIRED_MAX_AGE_MS = 7 * 86_400_000;
+/** Login secrets (a listener's link key and CLI key) expire by age, like credentials,
+ * not by count: a key that falls out could still be in a transcript collected later.
+ * This cap only bounds a broken setup. A listener lives at least 30 minutes and has two
+ * keys, so 7 days hold at most about 670; login.json's `unretired` shares the cap, so
+ * everything carried there always fits here. Kept apart from RETIRED_LIMIT so login
+ * secrets never push a credential out. */
+export const LOGIN_SECRET_LIMIT = 1024;
 interface RetiredCredential { value: string; retiredAt: number; kind?: "login" }
-/** Newest first, at most RETIRED_LIMIT of each kind. */
+/** Newest first: at most RETIRED_LIMIT credentials and LOGIN_SECRET_LIMIT login secrets. */
 function capRetired(entries: RetiredCredential[]): RetiredCredential[] {
-	const login = entries.filter((entry) => entry.kind === "login").slice(0, RETIRED_LIMIT);
+	const login = entries.filter((entry) => entry.kind === "login").slice(0, LOGIN_SECRET_LIMIT);
 	return entries.filter((entry) => entry.kind !== "login").slice(0, RETIRED_LIMIT).concat(login);
 }
 
@@ -121,7 +127,7 @@ export async function retireLoginKeys(home: string, values: readonly string[]): 
 function loginKeys(home: string): string[] {
 	try {
 		const login = JSON.parse(readFileSync(join(home, "login.json"), "utf8")) as { key?: unknown; cliKey?: unknown; unretired?: unknown };
-		const carried = Array.isArray(login.unretired) ? login.unretired.slice(0, 32) : [];
+		const carried = Array.isArray(login.unretired) ? login.unretired.slice(0, LOGIN_SECRET_LIMIT) : [];
 		return [login.key, login.cliKey, ...carried].filter((item): item is string => typeof item === "string" && item.length >= 32);
 	} catch { return []; }
 }

@@ -71,12 +71,12 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 		/** The credential is saved: whatever fails after this (opening the local store,
 		 * resetting delivery) is logged, not reported as a failed sign-in, as the browser
 		 * page does. Capture picks the enrollment up on its next pass. */
-		const done = async (note?: string) => {
+		const done = async (note?: string, adopt = true) => {
 			let detail: Record<string, unknown> = {};
 			try {
 				const current = await routing.base();
 				detail = { capture: current.config.capture, recall: current.config.recall, graph: current.config.graph ?? "personal" };
-				await adoptEnrollment(routing);
+				if (adopt) await adoptEnrollment(routing);
 			} catch {
 				console.error("Loom Memory: signed in, but starting local capture failed; it is retried on the next pass.");
 				detail = { ...detail, note: "Signed in. Local capture could not start yet and is retried automatically; restart the session if memory_status still shows it off." };
@@ -93,7 +93,9 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 				// Only messages written for people pass; a response body could hold anything.
 				return { isError: true, content: [{ type: "text" as const, text: `${error instanceof LoginError ? error.message : "Sign-in could not be completed."} Existing capture queues are retained.` }] };
 			}
-			return await done(outcome === ALREADY_CONNECTED ? "Loom was already connected on this machine; nothing was changed." : undefined);
+			// Already connected: a true no-op, so delivery backoff and retry state stay as they are.
+			if (outcome === ALREADY_CONNECTED) return await done("Loom was already connected on this machine; nothing was changed.", false);
+			return await done();
 		}
 		try {
 			await completeConnection(encrypted!, home, fetcher);

@@ -299,7 +299,10 @@ describe("the plugin's own browser login", () => {
 		for (let i = 1; i < 32; i++) expect((await browse(link.url, { redirect: "manual" })).status).toBe(302);
 		const full = await browse(link.url, { redirect: "manual" });
 		expect(full.status).toBe(503);
-		expect(await full.text()).toContain("Too many");
+		const fullText = await full.text();
+		expect(fullText).toContain("Too many");
+		// A slot is held for Loom's 10-minute request plus the code's 2 minutes.
+		expect(fullText).toContain("wait 12 minutes");
 		expect((await browse(first)).status).toBe(200);
 		expect(listeners).toHaveLength(1);
 		expect((await readConfig(home)).userId).toBe(USER_ID);
@@ -764,11 +767,17 @@ describe("the plugin's own browser login", () => {
 		expect(logged).toHaveBeenCalled();
 		expect(JSON.stringify(logged.mock.calls)).not.toContain("database is locked");
 		expect((await readConfig(home)).userId).toBe(USER_ID);
-		// Sent again: already connected, not "no login is waiting".
+		// Sent again: already connected, not "no login is waiting", and a true no-op that
+		// leaves delivery backoff and the usage retry alone.
 		base.mockRestore();
+		const store = await runtime.routing.base();
+		const backoff = { retryAt: Date.now() + 60_000, failures: 3, lastSuccess: 7 };
+		store.set("delivery", backoff); store.set("usageRetryAt", 12345);
 		const again = await client.callTool({ name: "complete_connection", arguments: { callback_url: callback } });
 		expect(again.isError).toBeFalsy();
 		expect(JSON.parse((again.content as any)[0].text)).toMatchObject({ connected: true, note: expect.stringContaining("already connected") });
+		expect(store.get("delivery", {})).toEqual(backoff);
+		expect(store.get("usageRetryAt", 0)).toBe(12345);
 	});
 
 	it("keeps a replaced listener's keys in login.json when they cannot be retired", async () => {
@@ -803,5 +812,32 @@ describe("the plugin's own browser login", () => {
 		expect(loginGuidance(link, "/opt/$HOME/`id`/it's/cli.js")).toContain(`node '/opt/$HOME/\`id\`/it'\\''s/cli.js' login`);
 		const page = await rawPage(link.port, new URL(link.url).pathname, {});
 		expect(page.body).toContain("node &#39;/opt/$HOME/`id`/it&#39;\\&#39;&#39;s/cli.js&#39; login");
+	});
+
+	it("keeps every replaced listener's keys redacted when replacements pile up behind a blocked retired list", async () => {
+		const stop = new AbortController();
+		const { home, launch, listeners } = await setup({ stop: stop.signal });
+		const keyOf = (i: number, c: string) => `${c}${String(i).padStart(3, "0")}`.padEnd(43, c);
+		// Eighteen earlier keys already carried in login.json, and a stale listener record.
+		const carried = Array.from({ length: 18 }, (_, i) => keyOf(i, "u"));
+		const stale = { pid: process.pid, port: 1024, id: "S".repeat(32), key: keyOf(0, "k"), cliKey: keyOf(0, "c"), expiresAt: Date.now() + 60_000, unretired: carried };
+		await writeFile(join(home, LOGIN_FILE), JSON.stringify(stale));
+		await mkdir(join(home, "retired-credentials.json", "blocked"), { recursive: true });
+		await loginLink(home, { launch });
+		const current = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8"));
+		expect(current.unretired).toEqual([stale.key, stale.cliKey, ...carried]);
+		// The retired list recovers, already holding many older login secrets.
+		await rm(join(home, "retired-credentials.json"), { recursive: true });
+		const older = Array.from({ length: 40 }, (_, i) => ({ value: keyOf(i, "o"), retiredAt: Date.now() - 1_000, kind: "login" }));
+		await writeFile(join(home, "retired-credentials.json"), JSON.stringify(older));
+		stop.abort();
+		expect(await listeners[0]).toBe("expired");
+		expect(existsSync(join(home, LOGIN_FILE))).toBe(false);
+		const every = [current.key, current.cliKey, stale.key, stale.cliKey, ...carried, ...older.map(entry => entry.value)];
+		const retired = (JSON.parse(await readFile(join(home, "retired-credentials.json"), "utf8")) as Array<{ value: string }>).map(entry => entry.value);
+		expect(retired).toEqual(expect.arrayContaining(every));
+		const config = { token: "legacy-static-token", url: "https://x.example", capture: true, recall: true, batchEvents: 100, batchBytes: 524288, flushMs: 10000, maxQueueBytes: 1073741824, segmentIdleMs: 60000, segmentMaxMs: 300000 };
+		const out = credentialRedactor(home, config).text(every.join(" "));
+		for (const value of every) expect(out).not.toContain(value);
 	});
 });

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { decodeJwt } from "jose";
 import { z } from "zod";
 import { AlreadyConnectedError, authLock, currentEnrollment, enroll, enrollmentUrl, tokensSchema } from "./auth.js";
-import { atomicJson, dataHome, retireLoginKeys } from "./config.js";
+import { atomicJson, dataHome, LOGIN_SECRET_LIMIT, retireLoginKeys } from "./config.js";
 
 /**
  * The plugin's own browser login: OAuth 2.1 authorization code with PKCE against
@@ -87,7 +87,7 @@ const loginFileSchema = z.object({
 	retiring: z.object({ pid: z.number().int().positive(), port: z.number().int().min(1024).max(65_535), id: z.string().regex(/^[A-Za-z0-9_-]{22,64}$/) }).strict().optional(),
 	/** Keys of replaced listeners that could not be put on the retired list: kept here,
 	 * where the redactor also reads, until a later takeover retires them. */
-	unretired: z.array(z.string().regex(/^[A-Za-z0-9_-]{32,64}$/)).max(32).optional(),
+	unretired: z.array(z.string().regex(/^[A-Za-z0-9_-]{32,64}$/)).max(LOGIN_SECRET_LIMIT).optional(),
 }).strict();
 type LoginFile = z.infer<typeof loginFileSchema>;
 const clientSchema = z.object({
@@ -324,7 +324,10 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		if (now >= acceptsUntil || now > expiresAt) throw new RetiringError();
 		for (const [state, flow] of flows) if (now - flow.createdAt > callbackTtl) flows.delete(state);
 		// A sign-in in progress is never pushed out by newer visits.
-		if (flows.size >= MAX_FLOWS) throw new LoginError("Too many Loom sign-ins are open on this machine. Finish one, or wait 10 minutes.");
+		if (flows.size >= MAX_FLOWS) {
+			// A slot is held for Loom's request lifetime plus the code's.
+			throw new LoginError(`Too many Loom sign-ins are open on this machine. Finish one, or wait ${Math.max(1, Math.ceil(callbackTtl / 60_000))} minutes.`);
+		}
 		const verifier = randomBytes(32).toString("base64url");
 		const state = randomBytes(24).toString("base64url");
 		flows.set(digestOf(state), { verifier, client: registered, createdAt: now });
@@ -481,7 +484,7 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 				// be retired they stay in login.json (unretired) rather than keep every future
 				// listener from starting.
 				const leaving = [other.key, other.cliKey, ...other.unretired ?? []];
-				if (!await retireLoginKeys(home, leaving).then(() => true, () => false)) unretired = leaving.slice(0, 32);
+				if (!await retireLoginKeys(home, leaving).then(() => true, () => false)) unretired = leaving.slice(0, LOGIN_SECRET_LIMIT);
 				if (await status(other)) {
 					retiring = { pid: other.pid, port: other.port, id: other.id };
 					const { retiring: _older, ...record } = other;
