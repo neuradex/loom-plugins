@@ -42124,7 +42124,7 @@ function safeJson(text) {
 import { randomUUID as randomUUID8 } from "node:crypto";
 import { open } from "node:fs/promises";
 import { arch, platform, release } from "node:os";
-var VERSION = "0.4.3";
+var VERSION = "0.4.4";
 var MAX_TRANSCRIPT_BYTES = 1536 * 1024;
 var DRAFT_TTL_MS = 24 * 60 * 60 * 1e3;
 var scopeArgs = {
@@ -42376,16 +42376,23 @@ function pageView(page) {
       withheld_omitted: page.withheld_omitted,
       note: `${page.withheld_omitted} lines by other members are not readable to you and were left out. Pass include_withheld: true to see where they fall in the conversation (no text, no speaker).`
     } : {},
+    // An unknown session_id is not an error to the memory API: it is an empty session.
+    ...page.total === 0 && !page.withheld_omitted ? {
+      note: "This session has no utterances readable in this graph. Check the session_id (memory_read shows it on an episode) and the session's graph, or start from an ep: ref."
+    } : {},
     utterances_in_page: page.episodes.length,
     transcript: renderTranscript(page.episodes),
     next_cursor: page.next_cursor
   };
 }
+var SESSION_NOT_FOUND_CODES = /* @__PURE__ */ new Set(["ref_not_found", "ref_has_no_session", "ref_not_in_session"]);
+var SERVER_TOO_OLD = "This Loom server is too old for read_session: it has no /retrieve/session or /retrieve/topic-sources endpoint (added in nd-cloud #608). Read single utterances with memory_read instead.";
 function explain(error51) {
   if (!(error51 instanceof MemoryApiError)) return error51 instanceof Error ? error51 : new Error(String(error51));
+  if (error51.status === 404 && !SESSION_NOT_FOUND_CODES.has(error51.code)) return new Error(SERVER_TOO_OLD);
   const detail = error51.detail?.detail;
   if (error51.code === "read_timeout") return new Error("The session read hit the memory service's deadline (read_timeout). Retry, or ask for a smaller limit.");
-  if (typeof detail === "string" && [400, 404].includes(error51.status)) return new Error(`${error51.code}: ${detail}`);
+  if (typeof detail === "string" && [400, 404].includes(error51.status)) return new Error(`${error51.code}: ${detail.replace(/\bwith fetch\b/g, "with memory_read")}`);
   return error51;
 }
 function check2(args) {
@@ -42405,13 +42412,22 @@ async function readTopic(memory, auth, args, ref2) {
   };
   const first = sources.sessions[0];
   if (!first) return { ...topic, next: "This topic has no readable source sessions; read its episodes with memory_read instead." };
-  const page = await memory.session(auth, {
-    ref: first.first_ref,
-    ...args.from_start ? {} : { from_ref: true },
-    limit: args.limit ?? SESSION_DEFAULT_LIMIT,
-    max_chars_per_item: args.max_chars ?? SESSION_DEFAULT_CHARS,
-    ...args.include_withheld ? { include_withheld: true } : {}
-  });
+  let page;
+  try {
+    page = await memory.session(auth, {
+      ref: first.first_ref,
+      ...args.from_start ? {} : { from_ref: true },
+      limit: args.limit ?? SESSION_DEFAULT_LIMIT,
+      max_chars_per_item: args.max_chars ?? SESSION_DEFAULT_CHARS,
+      ...args.include_withheld ? { include_withheld: true } : {}
+    });
+  } catch (error51) {
+    return {
+      ...topic,
+      error: explain(error51).message,
+      next: "The first listed session could not be read. Retry, or read a listed session with its first_ref or session_id."
+    };
+  }
   return {
     ...topic,
     ...pageView(page),
@@ -42454,7 +42470,7 @@ function expose(store, id, refs) {
   });
 }
 function createAgentServer(source, fetcher = fetch, status) {
-  const server = new McpServer({ name: "loom-memory", version: "0.4.3" }, { instructions: SERVER_INSTRUCTIONS });
+  const server = new McpServer({ name: "loom-memory", version: "0.4.4" }, { instructions: SERVER_INSTRUCTIONS });
   const getStore = async (scope) => typeof source === "function" ? source(scope) : source;
   registerBugReportTools(server, getStore, fetcher);
   const memoryFor = (store) => createMemoryClient(store.config.url, { fetch: fetcher });
@@ -42481,7 +42497,7 @@ function createAgentServer(source, fetcher = fetch, status) {
     if (receipt) active(store, receipt);
     const result = await memoryFor(store).query(await authFor(store), { text: query, limit, types });
     expose(store, receipt, result.results.map((hit) => hit.ref));
-    return result.results.some((hit) => hit.type === "episode" || hit.ref.startsWith("ep:")) ? { ...result, next: "ep: results are single utterances. read_session with ref: <ep ref> (or its session_id when shown) reads the meeting or conversation around one in order." } : result;
+    return result.results.some((hit) => hit.type === "episode" || hit.ref.startsWith("ep:")) ? { ...result, next: "ep: results are single utterances. read_session with ref: <ep ref> reads the meeting or conversation around one in order." } : result;
   }, { receipt, cwd }));
   server.registerTool("memory_read", {
     description: "Read exact stored evidence using refs returned by recall or memory_search. An episode carries its session_id when it has one; read_session reads that session in order.",
@@ -43494,7 +43510,7 @@ var RECOVERY_MESSAGE = "The Loom worker stopped responding. Its connection is be
 function createSupervisedServer(workerPath, options = {}) {
   const timeout = options.requestTimeoutMs ?? 3e4;
   const healthTimeout = options.healthTimeoutMs ?? 15e3;
-  const server = new Server({ name: "loom-memory", version: "0.4.3" }, {
+  const server = new Server({ name: "loom-memory", version: "0.4.4" }, {
     capabilities: { tools: {} },
     instructions: SERVER_INSTRUCTIONS
   });
@@ -43543,7 +43559,7 @@ function createSupervisedServer(workerPath, options = {}) {
       });
       let finish;
       const current = {
-        client: new Client({ name: "loom-supervisor", version: "0.4.3" }),
+        client: new Client({ name: "loom-supervisor", version: "0.4.4" }),
         transport,
         exited: new Promise((resolve3) => {
           finish = resolve3;

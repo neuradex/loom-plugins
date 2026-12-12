@@ -42,19 +42,32 @@ function pageView(page: MemorySessionPage): PageView {
 			withheld_omitted: page.withheld_omitted,
 			note: `${page.withheld_omitted} lines by other members are not readable to you and were left out. Pass include_withheld: true to see where they fall in the conversation (no text, no speaker).`,
 		} : {}),
+		// An unknown session_id is not an error to the memory API: it is an empty session.
+		...(page.total === 0 && !page.withheld_omitted ? {
+			note: "This session has no utterances readable in this graph. Check the session_id (memory_read shows it on an episode) and the session's graph, or start from an ep: ref.",
+		} : {}),
 		utterances_in_page: page.episodes.length,
 		transcript: renderTranscript(page.episodes),
 		next_cursor: page.next_cursor,
 	};
 }
 
-/** The memory API explains a session-read refusal in `detail` (e.g. "read it on its own
- * with memory_read"); the generic client error keeps only the status and code. */
+/** Codes /retrieve/session and /retrieve/topic-sources answer with on a 404. Any other
+ * 404 (Hono's plain-text "404 Not Found" arrives as non_json_response) means the
+ * server predates those endpoints. */
+const SESSION_NOT_FOUND_CODES = new Set(["ref_not_found", "ref_has_no_session", "ref_not_in_session"]);
+export const SERVER_TOO_OLD = "This Loom server is too old for read_session: it has no /retrieve/session or /retrieve/topic-sources endpoint (added in nd-cloud #608). " +
+	"Read single utterances with memory_read instead.";
+
+/** The memory API explains a session-read refusal in `detail`; the generic client
+ * error keeps only the status and code. Its wording names the remote `loom` server's
+ * `fetch` tool ("Read it on its own with fetch."), which is memory_read here. */
 function explain(error: unknown): Error {
 	if (!(error instanceof MemoryApiError)) return error instanceof Error ? error : new Error(String(error));
+	if (error.status === 404 && !SESSION_NOT_FOUND_CODES.has(error.code)) return new Error(SERVER_TOO_OLD);
 	const detail = (error.detail as { detail?: unknown } | null)?.detail;
 	if (error.code === "read_timeout") return new Error("The session read hit the memory service's deadline (read_timeout). Retry, or ask for a smaller limit.");
-	if (typeof detail === "string" && [400, 404].includes(error.status)) return new Error(`${error.code}: ${detail}`);
+	if (typeof detail === "string" && [400, 404].includes(error.status)) return new Error(`${error.code}: ${detail.replace(/\bwith fetch\b/g, "with memory_read")}`);
 	return error;
 }
 
@@ -76,11 +89,21 @@ async function readTopic(memory: MemoryClient, auth: MemoryAuth, args: ReadSessi
 	};
 	const first = sources.sessions[0];
 	if (!first) return { ...topic, next: "This topic has no readable source sessions; read its episodes with memory_read instead." };
-	const page = await memory.session(auth, {
-		ref: first.first_ref, ...(args.from_start ? {} : { from_ref: true }),
-		limit: args.limit ?? SESSION_DEFAULT_LIMIT, max_chars_per_item: args.max_chars ?? SESSION_DEFAULT_CHARS,
-		...(args.include_withheld ? { include_withheld: true } : {}),
-	});
+	let page: MemorySessionPage;
+	try {
+		page = await memory.session(auth, {
+			ref: first.first_ref, ...(args.from_start ? {} : { from_ref: true }),
+			limit: args.limit ?? SESSION_DEFAULT_LIMIT, max_chars_per_item: args.max_chars ?? SESSION_DEFAULT_CHARS,
+			...(args.include_withheld ? { include_withheld: true } : {}),
+		});
+	} catch (error) {
+		// The topic and its sessions were read; keep them, so a failed first session
+		// (read_timeout, ref_not_in_session) still leaves the agent a way forward.
+		return {
+			...topic, error: explain(error).message,
+			next: "The first listed session could not be read. Retry, or read a listed session with its first_ref or session_id.",
+		};
+	}
 	return {
 		...topic, ...pageView(page),
 		next: (args.from_start ? "Read the first listed session from its start." : "Read the first listed session from where this topic starts in it (from_start: true reads it from the beginning).") +

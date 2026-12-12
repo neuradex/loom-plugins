@@ -31,7 +31,7 @@ function expose(store: Store, id: string | undefined, refs: string[]): void {
 }
 
 export function createAgentServer(source: Store | ((scope?: Scope) => Promise<Store>), fetcher = fetch, status?: (scope?: Scope) => Promise<unknown>): McpServer {
-	const server = new McpServer({ name: "loom-memory", version: "0.4.3" }, { instructions: SERVER_INSTRUCTIONS });
+	const server = new McpServer({ name: "loom-memory", version: "0.4.4" }, { instructions: SERVER_INSTRUCTIONS });
 	const getStore = async (scope: Scope) => typeof source === "function" ? source(scope) : source;
 	registerBugReportTools(server, getStore, fetcher);
 	const memoryFor = (store: Store) => createMemoryClient(store.config.url, { fetch: fetcher });
@@ -55,7 +55,7 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 		const result = await memoryFor(store).query(await authFor(store), { text: query, limit, types });
 		expose(store, receipt, result.results.map((hit) => hit.ref));
 		return result.results.some((hit) => hit.type === "episode" || hit.ref.startsWith("ep:"))
-			? { ...result, next: "ep: results are single utterances. read_session with ref: <ep ref> (or its session_id when shown) reads the meeting or conversation around one in order." }
+			? { ...result, next: "ep: results are single utterances. read_session with ref: <ep ref> reads the meeting or conversation around one in order." }
 			: result;
 	}, { receipt, cwd }));
 	server.registerTool("memory_read", {

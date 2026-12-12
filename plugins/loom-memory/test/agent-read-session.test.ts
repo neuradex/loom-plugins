@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -7,6 +7,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Store } from "../src/agent/store.js";
 import { validateConfig } from "../src/agent/config.js";
 import { createAgentServer } from "../src/agent/server.js";
+import { handleHook } from "../src/agent/hooks.js";
+import { SERVER_TOO_OLD } from "../src/agent/session.js";
 import { renderTranscript, WITHHELD_SPEAKER, WITHHELD_TEXT } from "../src/agent/transcript.js";
 import type { MemorySessionEpisode } from "../src/memory.js";
 
@@ -38,7 +40,14 @@ async function fixture(routes: Record<string, Reply>) {
 		const text = result.content[0]!.text;
 		return { isError: result.isError === true, text, json: (() => { try { return JSON.parse(text); } catch { return null; } })() };
 	};
-	return { requests, call };
+	/** A receipt as the prompt hook issues it, offering kn:1. */
+	const receipt = async () => {
+		const transcript = join(home, "session.jsonl"); writeFileSync(transcript, "");
+		const response = await handleHook(store, { session_id: "s", transcript_path: transcript, hook_event_name: "UserPromptSubmit", prompt: "the meeting" }, fetcher);
+		return ((response.hookSpecificOutput as any).additionalContext as string).match(/Receipt: ([\w-]+)/)![1]!;
+	};
+	const offered = (id: string) => JSON.parse((store.db.prepare("SELECT offered FROM receipts WHERE id=?").get(id) as { offered: string }).offered) as string[];
+	return { requests, call, receipt, offered };
 }
 
 const page = (episodes: MemorySessionEpisode[], extra: Record<string, unknown> = {}) =>
@@ -172,13 +181,75 @@ describe("read_session", () => {
 		});
 		const missing = await call("read_session", { ref: "ep:9" });
 		expect(missing.isError).toBe(true);
-		expect(missing.json.error).toBe("ref_has_no_session: ep:9 was stored without a session. Read it on its own with fetch.");
+		// The API's wording names the remote server's fetch tool; here it is memory_read.
+		expect(missing.json.error).toBe("ref_has_no_session: ep:9 was stored without a session. Read it on its own with memory_read.");
 		const slow = await call("read_session", { session_id: "meeting:big" });
 		expect(slow.isError).toBe(true); expect(slow.json.error).toContain("read_timeout"); expect(slow.json.error).toContain("Retry");
 	});
 });
 
+describe("read_session edge cases", () => {
+	const sources = [
+		{ session_id: "meeting:a", episodes: 3, first_ts: "2026-12-01T09:00:00Z", last_ts: "2026-12-01T10:00:00Z", first_ref: "ep:40" },
+		{ session_id: "meeting:b", episodes: 1, first_ts: "2026-12-02T09:00:00Z", last_ts: "2026-12-02T09:00:00Z", first_ref: "ep:90" },
+	];
+	const topicSources = () => Response.json({ ref: "tp:7", title: "Pricing", episodes: 4, episodes_without_session: 0, sessions: sources, sessions_truncated: false });
+	it.each([
+		[Response.json({ error: "read_timeout", detail: "deadline" }, { status: 503 }), "read_timeout"],
+		[Response.json({ error: "ref_not_in_session", detail: "ep:40 is not in meeting:a." }, { status: 404 }), "ref_not_in_session: ep:40 is not in meeting:a."],
+	])("keeps the topic and its sessions when the first session cannot be read (%#)", async (failure, message) => {
+		const { call } = await fixture({ "/retrieve/topic-sources": topicSources(), "/retrieve/session": failure });
+		const result = await call("read_session", { ref: "tp:7" });
+		expect(result.isError).toBe(false);
+		expect(result.json).toMatchObject({ topic: { id: "tp:7", title: "Pricing" }, sessions: sources });
+		expect(result.json.error).toContain(message);
+		expect(result.json.transcript).toBeUndefined();
+		expect(result.json.next).toContain("first_ref or session_id");
+	});
+	it.each([
+		[{ session_id: "meeting:m1" }],
+		[{ ref: "ep:1" }],
+		[{ ref: "tp:7" }],
+	])("says the server is too old when it has no session endpoints (%j)", async (args) => {
+		// A server without the endpoints answers its framework default: a plain-text 404.
+		const { call } = await fixture({ "/retrieve/topic-sources": new Response("404 Not Found", { status: 404 }), "/retrieve/session": new Response("404 Not Found", { status: 404 }) });
+		const result = await call("read_session", args);
+		expect(result.isError).toBe(true);
+		expect(result.json.error).toBe(SERVER_TOO_OLD);
+	});
+	it("explains an empty session instead of returning a bare empty transcript", async () => {
+		const { call } = await fixture({ "/retrieve/session": page([], { total: 0 }) });
+		const result = await call("read_session", { session_id: "meeting:typo" });
+		expect(result.json).toMatchObject({ total_utterances: 0, utterances_in_page: 0, transcript: "" });
+		expect(result.json.note).toContain("Check the session_id");
+	});
+	it("keeps the withheld note when every line of the session was withheld", async () => {
+		const { call } = await fixture({ "/retrieve/session": page([], { total: 0, withheld_omitted: 4 }) });
+		expect((await call("read_session", { session_id: "meeting:team" })).json.note).toContain("4 lines by other members");
+	});
+	it("adds only the requested ref to the turn's receipt", async () => {
+		const { call, receipt, offered } = await fixture({
+			"/retrieve": Response.json({ candidate_lines: ['<knowledge id="1">A past decision</knowledge>'], candidates: [{ ref: "kn:1", label: "A past decision" }] }),
+			"/retrieve/topic-sources": topicSources(),
+			"/retrieve/session": page([ep(40, "2026-12-01T09:00:00Z", "Alice", "one"), ep(41, "2026-12-01T09:00:01Z", "Bob", "two")]),
+		});
+		const id = await receipt();
+		await call("read_session", { session_id: "meeting:a", receipt: id });
+		expect(offered(id)).toEqual(["kn:1"]);
+		await call("read_session", { ref: "ep:40", receipt: id });
+		await call("read_session", { ref: "tp:7", receipt: id });
+		expect(offered(id)).toEqual(["kn:1", "ep:40", "tp:7"]);
+		const stale = await call("read_session", { ref: "ep:40", receipt: "00000000-0000-4000-8000-000000000000" });
+		expect(stale.isError).toBe(true); expect(stale.json.error).toContain("receipt is not active");
+	});
+});
+
 describe("memory_search points at read_session", () => {
+	it.each([[["bogus"]], [[]]])("rejects invalid types without calling the API (%j)", async (types) => {
+		const { requests, call } = await fixture({ "/retrieve/query": Response.json({ results: [] }) });
+		const result = await call("memory_search", { query: "x", types });
+		expect(result.isError).toBe(true); expect(requests).toHaveLength(0);
+	});
 	it("forwards types and, for episode results, says how to read the conversation around them", async () => {
 		const { requests, call } = await fixture({
 			"/retrieve/query": Response.json({ results: [{ ref: "ep:3", type: "episode", id: 3, title: null, snippet: "we chose X", score: 0.9, session_id: "meeting:m1" }] }),
@@ -187,6 +258,7 @@ describe("memory_search points at read_session", () => {
 		expect(requests[0]!.body).toEqual({ text: "we chose X", limit: 10, types: ["episode"] });
 		expect(result.json.results[0]).toMatchObject({ ref: "ep:3", session_id: "meeting:m1" });
 		expect(result.json.next).toContain("read_session");
+		expect(result.json.next).not.toContain("session_id");
 	});
 	it("adds no hint when nothing came from an episode", async () => {
 		const { call } = await fixture({ "/retrieve/query": Response.json({ results: [{ ref: "tp:1", type: "topic", id: 1, title: "T", snippet: "s", score: 1 }] }) });
