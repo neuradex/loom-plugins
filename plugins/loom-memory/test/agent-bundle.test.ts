@@ -218,7 +218,7 @@ it("signs a fresh installed bundle in from the session-start link alone, through
 	cleanup.push(() => { try { process.kill(JSON.parse(readFileSync(join(home, "login.json"), "utf8")).pid); } catch { /* already gone */ } });
 	const start = await hook({ hook_event_name: "SessionStart", session_id: "fresh", cwd: dir });
 	const link = String(start.systemMessage).match(/sign in: (\S+)/)?.[1];
-	expect(link).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/login$/);
+	expect(link).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/login\/[\w-]{43}$/);
 	expect(start.hookSpecificOutput.additionalContext).toContain(link);
 	const page = await fetch(link!);
 	expect(await page.text()).toContain("Loom is connected");
@@ -228,4 +228,21 @@ it("signs a fresh installed bundle in from the session-start link alone, through
 	expect(existsSync(join(home, "login.json"))).toBe(false);
 	const prompt = await hook({ hook_event_name: "UserPromptSubmit", session_id: "fresh", cwd: dir, prompt: "hello" });
 	expect(prompt.hookSpecificOutput.additionalContext).toMatch(/Receipt: [\w-]+/);
+}, 20_000);
+
+it("prints the local login link from `cli.js login` without waiting for Loom", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "loom-cli-login-")); cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+	const home = join(dir, "home"); mkdirSync(home);
+	const bundle = join(dir, "plugin");
+	await promisify(execFile)(process.execPath, [resolve("scripts/build-memory-plugin.mjs"), bundle]);
+	writeFileSync(join(bundle, "package.json"), '{"type":"module"}');
+	cleanup.push(() => { try { process.kill(JSON.parse(readFileSync(join(home, "login.json"), "utf8")).pid); } catch { /* already gone */ } });
+	// Loom is unreachable: only the direct link for another machine needs it.
+	const env = { PATH: process.env.PATH!, LOOM_MEMORY_HOME: home, LOOM_MEMORY_API_URL: "http://127.0.0.1:1" };
+	const began = Date.now();
+	const { stdout } = await promisify(execFile)(process.execPath, [join(bundle, "dist/cli.js"), "login"], { env, timeout: 15_000 });
+	expect(stdout).toMatch(/http:\/\/127\.0\.0\.1:\d+\/login\/[\w-]{43}/);
+	expect(stdout).toContain("ssh -L");
+	expect(stdout).toContain("could not be prepared");
+	expect(Date.now() - began).toBeLessThan(12_000);
 }, 20_000);

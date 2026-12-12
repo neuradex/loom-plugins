@@ -31075,7 +31075,10 @@ var FIELD_SPACE = 64;
 var QUOTED_FIELD = new RegExp(String.raw`((?:refresh|access)_?token|client_?secret)(\\*["'][ \t]{0,${FIELD_SPACE}}:[ \t]{0,${FIELD_SPACE}}\\*["'])((?:bearer[ \t]{1,8})?)${VALUE}{8,}=*${CLOSE}`, "gi");
 var FORM_FIELD = new RegExp(String.raw`((?:refresh|access)_token|client_secret)=(?!=)(${VALUE}{16,}=*)${END}`, "gi");
 var BEARER = new RegExp(String.raw`(authorization\\*["']?[ \t]{0,8}[:=][ \t]{0,8}(?:\\*["'][ \t]{0,8})?bearer[ \t]{1,8})${VALUE}{8,}=*${END}`, "gi");
-var HINT = /(?:refresh|access)_?token|client_?secret|authorization/i;
+var LOGIN_QUERY = /(127\.0\.0\.1:\d{1,5}\/callback\?|\/oauth\/authorize\?)([^\s"'\\<>\x60]{1,4096})/gi;
+var LOGIN_KEY = /(127\.0\.0\.1:\d{1,5}\/login\/)[A-Za-z0-9_-]{32,64}/g;
+var LOGIN_PARAM = /(^|&)(code|state|code_challenge)=[^&]*/g;
+var HINT = /(?:refresh|access)_?token|client_?secret|authorization|\/callback\?|\/login\/|\/oauth\/authorize\?/i;
 function generated(value) {
   return value.length >= 32 || /[0-9+/~%-]/.test(value);
 }
@@ -31109,7 +31112,7 @@ var Redactor = class {
       if (result.includes(needle)) result = result.replaceAll(needle, REDACTED);
     }
     if (!HINT.test(result)) return result;
-    return result.replace(QUOTED_FIELD, (_, key, separator, bearer) => `${key}${separator}${bearer}${REDACTED}`).replace(FORM_FIELD, (match, key, value2) => generated(value2) ? `${key}=${REDACTED}` : match).replace(BEARER, (_, prefix) => `${prefix}${REDACTED}`);
+    return result.replace(QUOTED_FIELD, (_, key, separator, bearer) => `${key}${separator}${bearer}${REDACTED}`).replace(FORM_FIELD, (match, key, value2) => generated(value2) ? `${key}=${REDACTED}` : match).replace(BEARER, (_, prefix) => `${prefix}${REDACTED}`).replace(LOGIN_QUERY, (_, prefix, query) => `${prefix}${query.replace(LOGIN_PARAM, (__, lead, name) => `${lead}${name}=${REDACTED}`)}`).replace(LOGIN_KEY, (_, prefix) => `${prefix}${REDACTED}`);
   }
   /** text() for a JSON document: the result is valid JSON whenever the input is.
    * A known credential containing quotes or backslashes could otherwise cut an
@@ -31345,6 +31348,13 @@ async function currentEnrollment(home) {
     return void 0;
   }
 }
+var AlreadyConnectedError = class extends Error {
+  constructor() {
+    super("Loom was already connected by an earlier sign-in on this machine; nothing was changed.");
+    this.name = "AlreadyConnectedError";
+  }
+};
+var connectedOAuth = (config2) => !!config2?.oauth && !config2.oauth.needsReconnect;
 function refuseOtherAccount(previous, userId) {
   if (previous?.userId && previous.userId !== userId) {
     throw new Error("This collector already belongs to another Loom account. Its queue is retained; sign in with that account.");
@@ -31375,6 +31385,7 @@ async function enroll(home, tokens, userId, fetcher = fetch, issuer) {
   if (!result.graphs?.some((g) => g.kind === "personal" && g.id === userId)) throw new Error("Loom account verification did not match.");
   await authLock(home, async () => {
     const previous = await currentEnrollment(home);
+    if (connectedOAuth(previous) && previous.token !== before?.token) throw new AlreadyConnectedError();
     refuseOtherAccount(previous, userId);
     if (enrollmentUrl(previous) !== url2) throw new Error("The Loom configuration changed during sign-in. Open a new login link.");
     await saveConfig({
@@ -33943,14 +33954,14 @@ function buildRecallBlock(result, options = {}) {
     if (remaining < 100) break;
     const card = compactCandidateLine(line, options.snippetChars);
     if (!card || !allowed2.has(card.ref)) continue;
-    let shown = card.line;
-    if (shown.length + 1 > remaining) {
+    let shown2 = card.line;
+    if (shown2.length + 1 > remaining) {
       if (lines.length) break;
-      shown = `${shown.slice(0, remaining - 2)}\u2026`;
+      shown2 = `${shown2.slice(0, remaining - 2)}\u2026`;
     }
-    lines.push(shown);
+    lines.push(shown2);
     offered.push(card.ref);
-    remaining -= shown.length + 1;
+    remaining -= shown2.length + 1;
   }
   return { lines, offered };
 }
@@ -42827,12 +42838,14 @@ async function deliverUsage(store, fetcher = fetch) {
 // plugins/loom-memory/src/agent/login.ts
 import { createServer } from "node:http";
 import { spawn as spawn2 } from "node:child_process";
-import { createHash as createHash2, randomBytes as randomBytes2 } from "node:crypto";
+import { createHash as createHash2, randomBytes as randomBytes2, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
 import { readFile as readFile4, rm as rm4 } from "node:fs/promises";
 import { join as join9 } from "node:path";
 var LOGIN_FILE = "login.json";
+var ALREADY_CONNECTED = "already_connected";
 var CLIENT_FILE = "oauth-client.json";
 var LOGIN_TTL_MS = 30 * 6e4;
+var MAX_LIFETIME_MS = 2 * 60 * 6e4;
 var FLOW_TTL_MS = 10 * 6e4;
 var CODE_TTL_TEXT = "2 minutes";
 var CALLBACK_PATH = "/callback";
@@ -42844,6 +42857,9 @@ var loginFileSchema = external_exports.object({
   pid: external_exports.number().int().positive(),
   port: external_exports.number().int().min(1024).max(65535),
   id: external_exports.string().regex(/^[A-Za-z0-9_-]{22,64}$/),
+  /** The secret in the link. Only the owner of this 0600 file and the person given the
+   * link can start a sign-in; another local user who finds the port cannot. */
+  key: external_exports.string().regex(/^[A-Za-z0-9_-]{32,64}$/),
   expiresAt: external_exports.number()
 }).strict();
 var clientSchema = external_exports.object({
@@ -42856,6 +42872,10 @@ var LoginError = class extends Error {
 };
 var loopback = (port, path) => `http://127.0.0.1:${port}${path}`;
 var digestOf = (value) => createHash2("sha256").update(value).digest("base64url");
+function sameSecret(a, b) {
+  const x = Buffer.from(digestOf(a)), y = Buffer.from(digestOf(b));
+  return timingSafeEqual2(x, y);
+}
 function pidAlive(pid) {
   try {
     process.kill(pid, 0);
@@ -42877,12 +42897,12 @@ async function probe(login, touch) {
   try {
     const response = await fetch(`${loopback(login.port, "/status")}${touch ? "?touch=1" : ""}`, { redirect: "error", signal: AbortSignal.timeout(1500) });
     const body = external_exports.object({ id: external_exports.string(), expiresAt: external_exports.number() }).parse(await response.json());
-    return body.id === login.id ? { ...login, expiresAt: body.expiresAt } : void 0;
+    return body.id === login.id && body.expiresAt <= Date.now() + LOGIN_TTL_MS + 6e4 ? { ...login, expiresAt: body.expiresAt } : void 0;
   } catch {
     return void 0;
   }
 }
-var linkOf = (login) => ({ url: loopback(login.port, LOGIN_PATH), port: login.port, expiresAt: login.expiresAt });
+var linkOf = (login) => ({ url: loopback(login.port, `${LOGIN_PATH}/${login.key}`), port: login.port, expiresAt: login.expiresAt });
 function detachedListener(cliPath) {
   return () => {
     const child = spawn2(process.execPath, [cliPath, "login-listener"], { detached: true, stdio: "ignore", env: process.env, windowsHide: true });
@@ -42946,15 +42966,12 @@ async function finishLoginFromUrl(home, callbackUrl) {
   const login = await readLogin(home);
   const live = login && await probe(login, false);
   if (!live) throw new LoginError("No Loom login is waiting. Read memory_status for a new login link.");
-  let url2;
-  try {
-    url2 = new URL(callbackUrl.trim());
-  } catch {
-    throw new LoginError("callback_url is not a URL. Paste the full address of the page the sign-in ended on.");
+  const expected = `${loopback(live.port, CALLBACK_PATH)}?`;
+  const pasted = callbackUrl.trim();
+  if (!pasted.startsWith(expected) || /[\s#]/.test(pasted)) {
+    throw new LoginError(`callback_url must be the address of this login's callback page, starting with ${expected}`);
   }
-  if (url2.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(url2.hostname) || url2.port !== String(live.port) || url2.pathname !== CALLBACK_PATH || url2.username || url2.password) {
-    throw new LoginError(`callback_url must be the address of this login's callback page, starting with ${loopback(live.port, CALLBACK_PATH)}?code=`);
-  }
+  const url2 = new URL(pasted);
   if (url2.searchParams.get("error")) throw new LoginError("The sign-in was cancelled or refused. Open the login link again.");
   const code = url2.searchParams.get("code"), state = url2.searchParams.get("state");
   if (!code || !state) throw new LoginError("callback_url has no code and state. Paste the full address, including everything after the ?.");
@@ -42964,7 +42981,7 @@ async function finishLoginFromUrl(home, callbackUrl) {
   );
   const outcome2 = decodeURIComponent(response.headers.get("x-loom-login") ?? "");
   await response.body?.cancel();
-  if (outcome2 !== "signed_in") throw new LoginError(outcome2 || "The sign-in could not be completed. Open the login link again.");
+  if (outcome2 !== "signed_in" && outcome2 !== ALREADY_CONNECTED) throw new LoginError(outcome2 || "The sign-in could not be completed. Open the login link again.");
 }
 function page(response, status, title, body, outcome2) {
   if (response.headersSent) return;
@@ -42985,11 +43002,16 @@ async function runLoginListener(home = dataHome(), options = {}) {
   const flowTtl = options.flowTtlMs ?? FLOW_TTL_MS;
   const issuer = enrollmentUrl(await currentEnrollment(home));
   const id = randomBytes2(24).toString("base64url");
-  let expiresAt = Date.now() + ttl;
+  const key = randomBytes2(32).toString("base64url");
+  const startedAt = Date.now();
+  const maxLifetime = options.maxLifetimeMs ?? MAX_LIFETIME_MS;
+  let expiresAt = startedAt + ttl;
   let port = 0;
   let registration;
   const flows = /* @__PURE__ */ new Map();
   let exchanging = 0;
+  let callbacks = Promise.resolve();
+  let signedIn = false;
   let resolveEnd;
   const ended = new Promise((resolve3) => {
     resolveEnd = resolve3;
@@ -42997,12 +43019,13 @@ async function runLoginListener(home = dataHome(), options = {}) {
   const ours = async () => (await readLogin(home, null))?.id === id;
   const publish = () => authLock(home, async () => {
     if (!await ours()) return false;
-    await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, expiresAt });
+    await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, key, expiresAt });
     return true;
   });
   const extend2 = async (until) => {
-    if (until > expiresAt) {
-      expiresAt = until;
+    const capped = Math.min(until, startedAt + maxLifetime);
+    if (capped > expiresAt) {
+      expiresAt = capped;
       await publish();
     }
   };
@@ -43024,14 +43047,14 @@ async function runLoginListener(home = dataHome(), options = {}) {
   async function startFlow() {
     const registered = await client();
     const now = Date.now();
-    for (const [key, flow] of flows) if (now - flow.createdAt > flowTtl) flows.delete(key);
-    if (flows.size >= MAX_FLOWS) flows.delete(flows.keys().next().value);
+    for (const [state2, flow] of flows) if (now - flow.createdAt > flowTtl) flows.delete(state2);
+    if (flows.size >= MAX_FLOWS) throw new LoginError("Too many Loom sign-ins are open on this machine. Finish one, or wait 10 minutes.");
     const verifier = randomBytes2(32).toString("base64url");
     const state = randomBytes2(24).toString("base64url");
     flows.set(digestOf(state), { verifier, client: registered, createdAt: now });
     await extend2(now + flowTtl + 6e4);
     const authorize = new URL(`${issuer}/oauth/authorize`);
-    for (const [key, value] of Object.entries({
+    for (const [name, value] of Object.entries({
       response_type: "code",
       client_id: registered.clientId,
       redirect_uri: registered.redirectUri,
@@ -43040,15 +43063,17 @@ async function runLoginListener(home = dataHome(), options = {}) {
       state,
       scope: SCOPE,
       resource: `${issuer}/mcp`
-    })) authorize.searchParams.set(key, value);
+    })) authorize.searchParams.set(name, value);
     return authorize.toString();
   }
   async function exchange(code, state) {
-    const key = state ? digestOf(state) : "";
-    const flow = flows.get(key);
-    flows.delete(key);
+    const digest3 = state ? digestOf(state) : "";
+    const flow = flows.get(digest3);
+    flows.delete(digest3);
     if (!flow || Date.now() - flow.createdAt > flowTtl) throw new LoginError("This sign-in does not belong to a current Loom login on this machine, or it expired. Open the login link again.");
     if (!code) throw new LoginError("The sign-in did not return an authorization code.");
+    const connected = await currentEnrollment(home);
+    if (signedIn || connected?.oauth && !connected.oauth.needsReconnect) return false;
     if (enrollmentUrl(await currentEnrollment(home)) !== issuer || flow.client.issuer !== issuer) {
       throw new LoginError("The Loom configuration changed during sign-in. Open the login link again.");
     }
@@ -43071,8 +43096,10 @@ async function runLoginListener(home = dataHome(), options = {}) {
     try {
       await enroll(home, tokens, userId, fetcher, issuer);
     } catch (error51) {
+      if (error51 instanceof AlreadyConnectedError) return false;
       throw new LoginError(error51 instanceof Error && error51.name === "Error" ? error51.message : "Loom account verification failed.");
     }
+    return true;
   }
   async function handle(request2, response) {
     if (![`127.0.0.1:${port}`, `localhost:${port}`].includes(request2.headers.host ?? "")) {
@@ -43084,6 +43111,11 @@ async function runLoginListener(home = dataHome(), options = {}) {
       response.writeHead(405).end();
       return;
     }
+    const fromElsewhere = () => {
+      const site = request2.headers["sec-fetch-site"];
+      const origin = request2.headers.origin;
+      return site === "cross-site" || site === "same-site" || origin !== void 0 && origin !== `http://${request2.headers.host}`;
+    };
     if (url2.pathname === "/status") {
       if (url2.searchParams.get("touch")) await extend2(Date.now() + ttl).catch(() => {
       });
@@ -43091,7 +43123,19 @@ async function runLoginListener(home = dataHome(), options = {}) {
       response.end(JSON.stringify({ id, expiresAt }));
       return;
     }
-    if (url2.pathname === LOGIN_PATH) {
+    if (url2.pathname === LOGIN_PATH || url2.pathname.startsWith(`${LOGIN_PATH}/`)) {
+      if (!sameSecret(url2.pathname.slice(LOGIN_PATH.length + 1), key)) {
+        response.writeHead(404).end();
+        return;
+      }
+      if (fromElsewhere()) {
+        page(response, 403, "Loom sign-in was not started", "Open the login link yourself, from your coding agent or terminal.");
+        return;
+      }
+      if (Date.now() > expiresAt) {
+        page(response, 410, "This Loom login link expired", "Ask your coding agent for a new login link.");
+        return;
+      }
       let authorize;
       try {
         authorize = await startFlow();
@@ -43117,20 +43161,31 @@ async function runLoginListener(home = dataHome(), options = {}) {
       return;
     }
     exchanging++;
-    try {
+    const run = callbacks.then(async () => {
+      let won;
       try {
-        await exchange(url2.searchParams.get("code"), url2.searchParams.get("state"));
+        won = await exchange(url2.searchParams.get("code"), url2.searchParams.get("state"));
       } catch (error51) {
         const message2 = error51 instanceof LoginError ? error51.message : "The sign-in could not be completed. Open the login link again.";
         page(response, 400, "Loom sign-in failed", message2, message2);
         return;
       }
+      if (!won) {
+        page(response, 200, "Loom is already connected", "An earlier sign-in on this machine already connected Loom; nothing was changed. You can close this tab.", ALREADY_CONNECTED);
+        return;
+      }
+      signedIn = true;
       try {
         await options.onFinished?.();
       } catch {
       }
       page(response, 200, "Loom is connected", "You can close this tab and return to your coding agent. Memory capture and recall start by themselves.", "signed_in");
       resolveEnd("signed_in");
+    });
+    callbacks = run.catch(() => {
+    });
+    try {
+      await run;
     } finally {
       exchanging--;
     }
@@ -43159,7 +43214,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
     const claimed = await authLock(home, async () => {
       const other = await readLogin(home);
       if (other && other.id !== id && await probe(other, false)) return false;
-      await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, expiresAt });
+      await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, key, expiresAt });
       return true;
     });
     if (!claimed) return "busy";
@@ -43169,17 +43224,26 @@ async function runLoginListener(home = dataHome(), options = {}) {
       void (async () => {
         if (exchanging) return;
         const config2 = await currentEnrollment(home).catch(() => void 0);
+        const mine = await ours();
+        if (exchanging) return;
         if (config2?.oauth && !config2.oauth.needsReconnect) resolveEnd("connected");
         else if (Date.now() > expiresAt) resolveEnd("expired");
-        else if (!await ours()) resolveEnd("superseded");
+        else if (!mine) resolveEnd("superseded");
       })().catch(() => {
       });
     }, 500);
     return await ended;
   } finally {
     clearInterval(watch);
+    const closed = new Promise((resolve3) => server.close(() => resolve3()));
+    while (exchanging) {
+      await callbacks;
+      await new Promise((resolve3) => setImmediate(resolve3));
+    }
+    server.closeIdleConnections?.();
+    await Promise.race([closed, new Promise((resolve3) => setTimeout(resolve3, 2e3))]);
     server.closeAllConnections?.();
-    await new Promise((resolve3) => server.close(() => resolve3()));
+    await closed;
     await authLock(home, async () => {
       if (await ours()) await rm4(join9(home, LOGIN_FILE), { force: true });
     }).catch(() => {
@@ -43192,15 +43256,20 @@ async function directLoginLink(link) {
   if (!response.ok) throw new LoginError("A direct login link could not be prepared; Loom may be unreachable. Retry shortly.");
   return text.trim();
 }
-function loginGuidance(link, cliPath) {
+var LINK_SHAPE = /^http:\/\/127\.0\.0\.1:(\d{4,5})\/login\/[A-Za-z0-9_-]{32,64}$/;
+function shown(link) {
+  return link && LINK_SHAPE.test(link.url) && link.url.match(LINK_SHAPE)[1] === String(link.port) ? link : void 0;
+}
+function loginGuidance(given, cliPath) {
+  const link = shown(given);
   if (!link) {
     return "Loom memory is not signed in, so automatic capture and recall are off. A login link could not be prepared right now (read memory_status to try again). Meanwhile the person can sign in through the host: open /mcp, choose the remote Loom server (plugin:loom-memory:loom), Authenticate, then call its connect_collector with memory_status's request and pass the encrypted result to the local complete_connection.";
   }
   const port = Math.trunc(link.port);
   const cli = cliPath ? `node ${JSON.stringify(cliPath)} login` : "the plugin's `node dist/cli.js login`";
-  return `Loom memory is not signed in, so automatic capture and recall are off. Give the person this link to open in a browser on this machine: ${loopback(port, LOGIN_PATH)} \u2014 after they sign in, capture and recall start by themselves; there is no /mcp step, restart or tool call to make. If their browser is on another machine, they forward the port first (ssh -L ${port}:127.0.0.1:${port} <this host>) and open the same link there. Without port forwarding, the person runs ${cli} in a terminal on this host for a direct link; after signing in, the page at http://127.0.0.1:${port}${CALLBACK_PATH}?\u2026 fails to load, and its full address, pasted within ${CODE_TTL_TEXT}, goes unchanged to the local complete_connection as callback_url.`;
+  return `Loom memory is not signed in, so automatic capture and recall are off. Give the person this link to open in a browser on this machine: ${link.url} \u2014 after they sign in, capture and recall start by themselves; there is no /mcp step, restart or tool call to make. If their browser is on another machine, they forward the port first (ssh -L ${port}:127.0.0.1:${port} <this host>) and open the same link there. Without port forwarding, the person runs ${cli} in a terminal on this host for a direct link; after signing in, the page at http://127.0.0.1:${port}${CALLBACK_PATH}?\u2026 fails to load, and its full address, pasted within ${CODE_TTL_TEXT}, goes unchanged to the local complete_connection as callback_url.`;
 }
-var loginLine = (link) => `Loom memory is off until you sign in: ${loopback(Math.trunc(link.port), LOGIN_PATH)} (browser on another machine? ask the agent)`;
+var loginLine = (link) => shown(link) ? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent)` : "Loom memory is off until you sign in: ask the agent for a login link.";
 
 // plugins/loom-memory/src/agent/runtime.ts
 async function adoptEnrollment(routing) {
@@ -43274,7 +43343,8 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
     try {
       await completeConnection(encrypted, home, fetcher);
       return await done();
-    } catch {
+    } catch (error51) {
+      if (error51 instanceof AlreadyConnectedError) return { isError: true, content: [{ type: "text", text: error51.message }] };
       return { isError: true, content: [{ type: "text", text: "Connection could not be completed. Read memory_status, call the authenticated Loom connect_collector with its request, and pass the fresh encrypted result here. Existing capture queues are retained." }] };
     }
   });
@@ -44348,13 +44418,21 @@ async function main() {
     }
     const link = await loginLink(home, { ...LOGIN, waitMs: 1e4 });
     if (!link) throw new Error("A Loom login link could not be prepared. Check the network connection and retry.");
-    const direct = await directLoginLink(link);
     console.log([
       "Sign in to Loom with a browser on this machine:",
       `  ${link.url}`,
       "",
       "Browser on another machine? Either forward the port and open the link above there:",
-      `  ssh -L ${link.port}:127.0.0.1:${link.port} <this host>`,
+      `  ssh -L ${link.port}:127.0.0.1:${link.port} <this host>`
+    ].join("\n"));
+    let direct;
+    try {
+      direct = await directLoginLink(link);
+    } catch {
+      console.log("A one-time direct link for another machine could not be prepared now (Loom unreachable); retry `login` later or forward the port.");
+      return;
+    }
+    console.log([
       "or open this one-time link there (valid for 10 minutes; do not share it):",
       `  ${direct}`,
       `then copy the address of the page that fails to load and, within ${CODE_TTL_TEXT}, run:`,

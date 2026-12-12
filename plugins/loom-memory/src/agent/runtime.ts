@@ -2,7 +2,7 @@ import { captureLock } from "./capture-lock.js";
 import { registerGraphTools } from "./graphs.js";
 import { z } from "zod";
 import { dataHome, NotConnectedError } from "./config.js";
-import { completeConnection, connectionRequest } from "./auth.js";
+import { AlreadyConnectedError, completeConnection, connectionRequest } from "./auth.js";
 import { Store } from "./store.js";
 import { Routing, type Scope } from "./routing.js";
 import { readSettings } from "./settings.js";
@@ -86,7 +86,8 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 		try {
 			await completeConnection(encrypted!, home, fetcher);
 			return await done();
-		} catch {
+		} catch (error) {
+			if (error instanceof AlreadyConnectedError) return { isError: true, content: [{ type: "text" as const, text: error.message }] };
 			// Crypto/validation errors can embed key material. Never return them.
 			return { isError: true, content: [{ type: "text" as const, text: "Connection could not be completed. Read memory_status, call the authenticated Loom connect_collector with its request, and pass the fresh encrypted result here. Existing capture queues are retained." }] };
 		}

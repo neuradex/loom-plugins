@@ -53,11 +53,15 @@ async function main(): Promise<void> {
 		}
 		const link = await loginLink(home, { ...LOGIN, waitMs: 10_000 });
 		if (!link) throw new Error("A Loom login link could not be prepared. Check the network connection and retry.");
-		const direct = await directLoginLink(link);
-		console.log([
-			"Sign in to Loom with a browser on this machine:", `  ${link.url}`, "",
+		// The local link is ready as soon as the listener is; print it before asking Loom
+		// for anything.
+		console.log(["Sign in to Loom with a browser on this machine:", `  ${link.url}`, "",
 			"Browser on another machine? Either forward the port and open the link above there:",
-			`  ssh -L ${link.port}:127.0.0.1:${link.port} <this host>`,
+			`  ssh -L ${link.port}:127.0.0.1:${link.port} <this host>`].join("\n"));
+		let direct: string;
+		try { direct = await directLoginLink(link); }
+		catch { console.log("A one-time direct link for another machine could not be prepared now (Loom unreachable); retry `login` later or forward the port."); return; }
+		console.log([
 			"or open this one-time link there (valid for 10 minutes; do not share it):", `  ${direct}`,
 			`then copy the address of the page that fails to load and, within ${CODE_TTL_TEXT}, run:`,
 			`  node ${JSON.stringify(CLI_PATH)} login --callback '<address>'`,

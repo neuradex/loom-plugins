@@ -36,8 +36,13 @@ const QUOTED_FIELD = new RegExp(String.raw`((?:refresh|access)_?token|client_?se
 const FORM_FIELD = new RegExp(String.raw`((?:refresh|access)_token|client_secret)=(?!=)(${VALUE}{16,}=*)${END}`, "gi");
 // Authorization: Bearer …, also as an escaped JSON header ("authorization":"Bearer …").
 const BEARER = new RegExp(String.raw`(authorization\\*["']?[ \t]{0,8}[:=][ \t]{0,8}(?:\\*["'][ \t]{0,8})?bearer[ \t]{1,8})${VALUE}{8,}=*${END}`, "gi");
-// One scan decides whether the three patterns above need to run at all.
-const HINT = /(?:refresh|access)_?token|client_?secret|authorization/i;
+// The plugin's own sign-in addresses: a pasted loopback callback (one-time code and
+// state), a direct authorization link (state), and the login link's secret.
+const LOGIN_QUERY = /(127\.0\.0\.1:\d{1,5}\/callback\?|\/oauth\/authorize\?)([^\s"'\\<>\x60]{1,4096})/gi;
+const LOGIN_KEY = /(127\.0\.0\.1:\d{1,5}\/login\/)[A-Za-z0-9_-]{32,64}/g;
+const LOGIN_PARAM = /(^|&)(code|state|code_challenge)=[^&]*/g;
+// One scan decides whether the patterns above need to run at all.
+const HINT = /(?:refresh|access)_?token|client_?secret|authorization|\/callback\?|\/login\/|\/oauth\/authorize\?/i;
 
 /** An unquoted assignment can be code (refresh_token=self.refresh_token): take its
  * value only when it looks generated, carrying a digit or a base64/URL symbol, or
@@ -84,7 +89,9 @@ export class Redactor {
 		return result
 			.replace(QUOTED_FIELD, (_, key: string, separator: string, bearer: string) => `${key}${separator}${bearer}${REDACTED}`)
 			.replace(FORM_FIELD, (match: string, key: string, value: string) => generated(value) ? `${key}=${REDACTED}` : match)
-			.replace(BEARER, (_, prefix: string) => `${prefix}${REDACTED}`);
+			.replace(BEARER, (_, prefix: string) => `${prefix}${REDACTED}`)
+			.replace(LOGIN_QUERY, (_, prefix: string, query: string) => `${prefix}${query.replace(LOGIN_PARAM, (__, lead: string, name: string) => `${lead}${name}=${REDACTED}`)}`)
+			.replace(LOGIN_KEY, (_, prefix: string) => `${prefix}${REDACTED}`);
 	}
 
 	/** text() for a JSON document: the result is valid JSON whenever the input is.

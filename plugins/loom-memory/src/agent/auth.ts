@@ -65,6 +65,12 @@ export async function currentEnrollment(home: string): Promise<Config | undefine
 	try { return await readConfig(home); } catch (error) { if (!(error instanceof NotConnectedError)) throw error; return undefined; }
 }
 
+/** Another sign-in (browser link or /mcp hand-off) finished first: nothing was saved. */
+export class AlreadyConnectedError extends Error {
+	constructor() { super("Loom was already connected by an earlier sign-in on this machine; nothing was changed."); this.name = "AlreadyConnectedError"; }
+}
+const connectedOAuth = (config: Config | undefined) => !!config?.oauth && !config.oauth.needsReconnect;
+
 /** An installation enrolled to one Loom account is never moved to another; its queue
  * belongs to that account. A legacy static token (configured by hand, no account
  * identity) may be replaced by a sign-in: its queue keeps its own token-based key. */
@@ -99,6 +105,9 @@ export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>,
 	if (!result.graphs?.some(g => g.kind === "personal" && g.id === userId)) throw new Error("Loom account verification did not match.");
 	await authLock(home, async () => {
 		const previous = await currentEnrollment(home);
+		// Two sign-ins may verify at the same time: the first to save wins, and a later
+		// one, even for the same account, does not replace that credential.
+		if (connectedOAuth(previous) && previous!.token !== before?.token) throw new AlreadyConnectedError();
 		refuseOtherAccount(previous, userId);
 		if (enrollmentUrl(previous) !== url) throw new Error("The Loom configuration changed during sign-in. Open a new login link.");
 		await saveConfig({ ...previous, url, userId, token: tokens.access_token,
