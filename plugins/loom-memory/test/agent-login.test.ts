@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -122,6 +122,17 @@ function rawGet(port: number, path: string, host: string, headers: Record<string
 	});
 }
 
+/** A raw request with chosen headers, and the page it got. */
+function rawPage(port: number, path: string, headers: Record<string, string>): Promise<{ status: number; body: string }> {
+	return new Promise((resolve, reject) => {
+		const req = httpRequest({ host: "127.0.0.1", port, path, headers }, res => {
+			const chunks: Buffer[] = []; res.on("data", chunk => chunks.push(chunk));
+			res.on("end", () => resolve({ status: res.statusCode!, body: Buffer.concat(chunks).toString() }));
+		});
+		req.on("error", reject); req.end();
+	});
+}
+
 describe("the plugin's own browser login", () => {
 	it("hands out the listener's loopback link, keeps every secret in memory, and connects on return", async () => {
 		const { home, fake, launch, listeners } = await setup();
@@ -154,6 +165,12 @@ describe("the plugin's own browser login", () => {
 		expect(listeners).toHaveLength(1);
 		const done = await browse(first);
 		expect(done.status).toBe(200);
+		// The listener stays for a tab still open on the other flow, which is told that
+		// Loom is already connected instead of finding a closed port.
+		await new Promise(resolve => setTimeout(resolve, 700));
+		const late = await browse(second);
+		expect(late.status).toBe(200);
+		expect(late.headers.get("x-loom-login")).toBe(ALREADY_CONNECTED);
 		expect(await listeners[0]).toBe("signed_in");
 	});
 
@@ -175,7 +192,6 @@ describe("the plugin's own browser login", () => {
 		await expect(readConfig(home)).rejects.toThrow("not signed in");
 		const callback = await callbackFor(link.url);
 		expect((await browse(callback)).status).toBe(200);
-		expect(await listeners[0]).toBe("signed_in");
 		expect((await readConfig(home)).userId).toBe(USER_ID);
 	});
 
@@ -282,7 +298,8 @@ describe("the plugin's own browser login", () => {
 		expect(full.status).toBe(503);
 		expect(await full.text()).toContain("Too many");
 		expect((await browse(first)).status).toBe(200);
-		expect(await listeners[0]).toBe("signed_in");
+		expect(listeners).toHaveLength(1);
+		expect((await readConfig(home)).userId).toBe(USER_ID);
 	});
 
 	it("answers every browser of concurrent sign-ins and saves only the first", async () => {
@@ -564,5 +581,112 @@ describe("the plugin's own browser login", () => {
 			{ systemMessage: "Loom memory is off until you sign in: http://x", hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "sign in" } });
 		expect(merged).toEqual({ systemMessage: "Loom → personal\nLoom memory is off until you sign in: http://x",
 			hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "orientation\nsign in" } });
+	});
+
+	it("finishes a pasted callback through the listener a fresh one took over from", async () => {
+		const { home, launch, listeners } = await setup();
+		// Retiring soon after its start, but its flows live on for a few seconds.
+		const retiring = runLoginListener(home, { maxLifetimeMs: 8_000, flowTtlMs: 7_500 });
+		let file: { port: number; key: string; cliKey: string } | undefined;
+		while (!file) { await new Promise(resolve => setTimeout(resolve, 20)); try { file = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8")); } catch { /* not yet */ } }
+		const callback = await callbackFor(`http://127.0.0.1:${file.port}/login/${file.key}`);
+		await new Promise(resolve => setTimeout(resolve, 600));
+		const fresh = (await loginLink(home, { launch }))!;
+		expect(fresh.port).not.toBe(file.port);
+		const current = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8"));
+		expect(current.retiring).toMatchObject({ port: file.port });
+		// The old keys left login.json but stay scrubbed.
+		const retired = JSON.parse(await readFile(join(home, "retired-credentials.json"), "utf8")) as Array<{ value: string; kind?: string }>;
+		expect(retired.filter(entry => entry.kind === "login").map(entry => entry.value)).toEqual(expect.arrayContaining([file.key, file.cliKey]));
+		await finishLoginFromUrl(home, callback);
+		expect((await readConfig(home)).userId).toBe(USER_ID);
+		expect(await retiring).toBe("signed_in");
+		expect(await listeners[0]).toBe("connected");
+	}, 20_000);
+
+	it("checks the listener's deadline again after waiting for Loom to register it", async () => {
+		const slow: typeof fetch = async (input, init) => {
+			if (String(input).endsWith("/oauth/register")) await new Promise(resolve => setTimeout(resolve, 800));
+			return fetch(input, init);
+		};
+		const { home, fake, launch } = await setup({ fetcher: slow, maxLifetimeMs: 3_000, flowTtlMs: 2_500 });
+		const link = (await loginLink(home, { launch }))!;
+		const page = await browse(link.url, { redirect: "manual" });
+		expect(page.status).toBe(410);
+		expect(fake.registrations).toHaveLength(1);
+	});
+
+	it("keeps answering a tab left open when /mcp connects first, without spending its code", async () => {
+		const { home, fake, launch, listeners } = await setup();
+		const link = (await loginLink(home, { launch }))!;
+		const { key, cliKey } = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8"));
+		const callback = await callbackFor(link.url);
+		await enroll(home, { access_token: await sign(), refresh_token: "via-mcp", expires_in: 3600, scope: "memory:read memory:write" }, USER_ID, fetch, fake.url);
+		await new Promise(resolve => setTimeout(resolve, 700));
+		// Still up for the open tab: new visits are told it is done, the tab gets its page.
+		const visit = await browse(link.url, { redirect: "manual" });
+		expect(visit.status).toBe(200);
+		expect(await visit.text()).toContain("already signed in");
+		await expect(directLoginLink(home)).rejects.toThrow("already signed in");
+		const page = await browse(callback);
+		expect(page.status).toBe(200);
+		expect(decodeURIComponent(page.headers.get("x-loom-login")!)).toBe(ALREADY_CONNECTED);
+		expect(fake.tokenRequests).toHaveLength(0);
+		expect(await listeners[0]).toBe("connected");
+		expect((await readConfig(home)).oauth?.refreshToken).toBe("via-mcp");
+		// login.json is gone, and its keys are still scrubbed from later captures.
+		expect(existsSync(join(home, LOGIN_FILE))).toBe(false);
+		const out = credentialRedactor(home, await readConfig(home)).json(JSON.stringify({ tool_result: `${key} ${cliKey}` }));
+		expect(out).not.toContain(key); expect(out).not.toContain(cliKey);
+	});
+
+	it("tells a person whose click came from another site to paste the link, and names the CLI command", async () => {
+		const { home, launch } = await setup({ cliPath: "/opt/loom plugin/dist/cli.js" });
+		const link = (await loginLink(home, { launch }))!;
+		const path = new URL(link.url).pathname;
+		const refused = await rawPage(link.port, path, { "sec-fetch-mode": "navigate", "sec-fetch-site": "cross-site" });
+		expect(refused.status).toBe(403);
+		expect(refused.body).toContain("paste it into your browser&#39;s address bar");
+		const plain = await rawPage(link.port, path, {});
+		expect(plain.status).toBe(200);
+		expect(plain.body).toContain("node &#34;/opt/loom plugin/dist/cli.js&#34; login");
+		const guidance = loginGuidance(link, "/opt/loom plugin/dist/cli.js");
+		expect(guidance).toContain('node "/opt/loom plugin/dist/cli.js" login');
+		expect(guidance).toContain("the command's own output is what counts");
+	});
+
+	it("reports a saved enrollment as saved even when its cleanup fails", async () => {
+		const { home, fake } = await setup();
+		// connection.json cannot be removed (a directory with content).
+		await mkdir(join(home, "connection.json", "inner"), { recursive: true });
+		await enroll(home, { access_token: await sign(), refresh_token: "saved", expires_in: 3600, scope: "memory:read memory:write" }, USER_ID, fetch, fake.url);
+		expect((await readConfig(home)).oauth?.refreshToken).toBe("saved");
+	});
+
+	it("scrubs sign-in addresses written with JSON unicode escapes", () => {
+		const redactor = new Redactor([]);
+		for (const variant of [
+			"http:\\u002f\\u002f127.0.0.1\\u003a41234\\u002fcallback\\u003fcode=SECRETCODE1234\\u0026state=SECRETSTATE5678",
+			"http:\\u002F\\u002Flocalhost:41234\\u002Fcallback?code=SECRETCODE1234",
+			"https:\\u002f\\u002fapi.neuradex.ai\\u002foauth\\u002fauthorize\\u003fstate=SECRETSTATE5678",
+		]) {
+			for (const out of [redactor.text(variant), redactor.json(JSON.stringify({ text: variant, nested: JSON.stringify({ text: variant }) }))]) {
+				expect(out).not.toContain("SECRETCODE"); expect(out).not.toContain("SECRETSTATE");
+			}
+		}
+		const key = "B".repeat(43);
+		expect(redactor.text(`http:\\u002f\\u002f127.0.0.1\\u003a5555\\u002flogin\\u002f${key}`)).not.toContain(key);
+	});
+
+	it("cleans up and retires its secrets when stopped by a signal", async () => {
+		const stop = new AbortController();
+		const { home, launch, listeners } = await setup({ stop: stop.signal });
+		await loginLink(home, { launch });
+		const { key, cliKey } = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8"));
+		stop.abort();
+		expect(await listeners[0]).toBe("expired");
+		expect(existsSync(join(home, LOGIN_FILE))).toBe(false);
+		const retired = JSON.parse(await readFile(join(home, "retired-credentials.json"), "utf8")) as Array<{ value: string }>;
+		expect(retired.map(entry => entry.value)).toEqual(expect.arrayContaining([key, cliKey]));
 	});
 });

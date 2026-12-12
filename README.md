@@ -70,7 +70,8 @@ refresh token into the outbox, inside escaped JSON where server-side redaction d
 it. Every transcript line and hook observation is now scrubbed before it is split and queued:
 the current access and refresh token (from the process and from `config.json`, so a rotation
 by another process is seen within a second) and up to 16 credentials retired by a refresh or
-re-enrollment in the last 7 days are replaced with `[REDACTED]`, raw, JSON-escaped,
+re-enrollment in the last 7 days (plus, since 0.4.6, up to 16 retired browser-login secrets,
+counted separately so they never push a credential out) are replaced with `[REDACTED]`, raw, JSON-escaped,
 URL-encoded or base64-encoded. Retired values are kept in `retired-credentials.json` (mode
 0600) beside `config.json`, whose strict format older versions sharing the home still read. A
 generic pass also redacts OAuth-shaped values of unknown credentials at any depth of JSON
@@ -110,7 +111,12 @@ and the code comes back to its `/callback`. When 32 sign-ins are open new ones a
 than pushing an open one out, and no flow is started that could not finish before the listener's
 total lifetime ends; a fresh listener is handed out instead. Callbacks are answered one at a time,
 and a working credential is never replaced: the first enrollment to save wins (browser link or
-`/mcp`, same account or not), and a later one gets an "already connected" page. The listener
+`/mcp`, same account or not), and a later one gets an "already connected" page. After a sign-in
+(here or through `/mcp`) the listener starts no new flow but stays until the tabs already open on
+a flow are answered or expire, so a slow tab gets that page instead of a closed port. A callback
+that arrives after `/mcp` saved is not exchanged; only a `/mcp` save that lands while a browser
+code is already at Loom's token endpoint lets that code be spent, and its tokens are then
+discarded unsaved. The listener
 answers only requests addressed to its own origin, sends the code only to the trusted enrollment
 URL (the environment, the existing enrollment or the default; never a file it reads),
 re-registers instead of using a stored registration whose redirect is not exactly its own, and
@@ -131,11 +137,27 @@ one-time direct link for the other browser. After signing in, that browser fails
 `http://127.0.0.1:<port>/callback?…`; within 2 minutes (the lifetime of Loom's authorization
 code) pass that address to `cli.js login --callback '<address>'`, or paste it to the agent for
 `complete_connection`'s `callback_url`. Only this listener's own callback address, exactly as
-Loom sent it, is accepted, and its code is useless without the verifier in the listener's memory.
+Loom sent it, is accepted (also the address of a listener the current one took over from while it
+finishes its flows; `login` prints the port to expect), and its code is useless without the
+verifier in the listener's memory.
 Captured records have the query of such addresses and of direct links, the login link's secret
 and both `login.json` secrets replaced with `[REDACTED]` before they are queued, whether written
-with `localhost`, percent-encoded or JSON-escaped. Loom's authorization
-server offers no device-code grant for connector tokens, so there is no device-code fallback.
+with `localhost`, percent-encoded, JSON-escaped (`\/`) or with JSON unicode escapes (`\u002f`);
+a listener's secrets stay on the retired list after `login.json` stops naming it. Loom's
+authorization server offers no device-code grant for connector tokens, so there is no
+device-code fallback.
+
+What the browser login protects, and what it does not. It protects against other local users
+(they cannot read the owner's 0600 `login.json`, so they cannot start a sign-in on the port),
+against web pages in the person's browser (Host check against DNS rebinding, refusal of visits
+another site started, no CORS, so a page can neither read a flow's state nor start one), and
+against a model or tool that only reads the link (it gets no state, so it cannot pin the sign-in
+to an account of its choosing). It does not protect against processes running as the same OS
+user: such a process can send the headers a browser sends, read `cliKey` from `login.json` or run
+`cli.js login`, and so start a sign-in of its own. That is deliberate. The same process can read
+`config.json` and use the saved credentials directly, so the login flow gives it nothing it
+lacks; like every credential file in the plugin's home, the login trusts the user's own
+processes.
 
 The plugin keeps the host MCP connection in a supervisor and runs capture/tools
 in a replaceable worker. Requests have a 30-second response deadline; an independent

@@ -39,13 +39,17 @@ const BEARER = new RegExp(String.raw`(authorization\\*["']?[ \t]{0,8}[:=][ \t]{0
 // The plugin's own sign-in addresses: a pasted loopback callback (one-time code and
 // state) and a direct authorization link (state), whose whole query is replaced, and
 // the login link's secret. They are matched however the address was stored: with
-// localhost or [::1], percent-encoded (%3A %2F %3F), or with JSON-escaped slashes.
-const SLASH = String.raw`(?:\\{0,8}\/|%2F)`;
-const LOOPBACK = String.raw`(?:127\.0\.0\.1|localhost|\[::1\]|%5B%3A%3A1%5D)(?::|%3A)\d{1,5}`;
+// localhost or [::1], percent-encoded (%3A %2F %3F), with JSON-escaped slashes, or
+// with JSON unicode escapes (\u002f \u003a \u003f, at any escaping depth).
+// One backslash run serves both escapes, so a long run of backslashes is scanned once.
+const SLASH = String.raw`(?:\\{0,8}(?:\/|(?<=\\)u002[fF])|%2F)`;
+const COLON = String.raw`(?::|%3A|\\{1,8}u003[aA])`;
+const QUESTION = String.raw`(?:\?|%3F|\\{1,8}u003[fF])`;
+const LOOPBACK = String.raw`(?:127\.0\.0\.1|localhost|\[::1\]|%5B%3A%3A1%5D)${COLON}\d{1,5}`;
 // A query runs until whitespace, a quote, markup or an escaped quote (\" at any depth);
 // escaped separators such as \u0026 or \\u0026 are part of it.
 const QUERY = String.raw`(?:[^\s"'<>\x60\\]|\\{1,8}(?![\\"'])){1,4096}`;
-const LOGIN_QUERY = new RegExp(String.raw`(${LOOPBACK}${SLASH}callback(?:\?|%3F)|${SLASH}oauth${SLASH}authorize(?:\?|%3F))${QUERY}`, "gi");
+const LOGIN_QUERY = new RegExp(String.raw`(${LOOPBACK}${SLASH}callback${QUESTION}|${SLASH}oauth${SLASH}authorize${QUESTION})${QUERY}`, "gi");
 const LOGIN_KEY = new RegExp(String.raw`(${LOOPBACK}${SLASH}(?:login|direct)${SLASH})[A-Za-z0-9_-]{32,64}`, "gi");
 // One scan decides whether the patterns above need to run at all.
 const HINT = /(?:refresh|access)_?token|client_?secret|authoriz|callback|login|direct/i;

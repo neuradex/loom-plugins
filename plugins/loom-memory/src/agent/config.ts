@@ -68,9 +68,16 @@ export async function saveConfig(value: unknown, home = dataHome()): Promise<voi
  * line is collected afterwards. A separate file, because config.json is strict and
  * older plugin versions sharing this home would reject an extra field. */
 export const RETIRED_CREDENTIALS = "retired-credentials.json";
+/** Per kind: login secrets churn with every listener and never push a retired
+ * credential out. */
 const RETIRED_LIMIT = 16;
 const RETIRED_MAX_AGE_MS = 7 * 86_400_000;
-interface RetiredCredential { value: string; retiredAt: number }
+interface RetiredCredential { value: string; retiredAt: number; kind?: "login" }
+/** Newest first, at most RETIRED_LIMIT of each kind. */
+function capRetired(entries: RetiredCredential[]): RetiredCredential[] {
+	const login = entries.filter((entry) => entry.kind === "login").slice(0, RETIRED_LIMIT);
+	return entries.filter((entry) => entry.kind !== "login").slice(0, RETIRED_LIMIT).concat(login);
+}
 
 function credentialsIn(value: unknown): string[] {
 	const config = value && typeof value === "object" ? value as { token?: unknown; oauth?: { refreshToken?: unknown } } : {};
@@ -94,8 +101,19 @@ async function retireCredentials(home: string, next: Config): Promise<void> {
 	if (!retired.length) return;
 	const now = Date.now();
 	const entries = [...retired.map((value) => ({ value, retiredAt: now })),
-		...readRetired(home, now).filter((entry) => !retired.includes(entry.value) && !kept.has(entry.value))].slice(0, RETIRED_LIMIT);
-	await atomicJson(join(home, RETIRED_CREDENTIALS), entries);
+		...readRetired(home, now).filter((entry) => !retired.includes(entry.value) && !kept.has(entry.value))];
+	await atomicJson(join(home, RETIRED_CREDENTIALS), capRetired(entries));
+}
+
+/** Adds values that must stay scrubbed after they stop being live (the browser login's
+ * link secret and CLI key once login.json goes away). Caller holds authLock. */
+export async function retireLoginKeys(home: string, values: readonly string[]): Promise<void> {
+	const fresh = values.filter((value) => value.length >= 12);
+	if (!fresh.length) return;
+	const now = Date.now();
+	const entries = [...fresh.map((value) => ({ value, retiredAt: now, kind: "login" as const })),
+		...readRetired(home, now).filter((entry) => !fresh.includes(entry.value))];
+	await atomicJson(join(home, RETIRED_CREDENTIALS), capRetired(entries));
 }
 
 /** The browser login's link secret and CLI key (login.json), which are not

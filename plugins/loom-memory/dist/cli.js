@@ -14668,11 +14668,11 @@ var require_which = __commonJS({
   "node_modules/which/which.js"(exports, module) {
     var isWindows = process.platform === "win32" || process.env.OSTYPE === "cygwin" || process.env.OSTYPE === "msys";
     var path = __require("path");
-    var COLON = isWindows ? ";" : ":";
+    var COLON2 = isWindows ? ";" : ":";
     var isexe = require_isexe();
     var getNotFoundError = (cmd) => Object.assign(new Error(`not found: ${cmd}`), { code: "ENOENT" });
     var getPathInfo = (cmd, opt) => {
-      const colon = opt.colon || COLON;
+      const colon = opt.colon || COLON2;
       const pathEnv = cmd.match(/\//) || isWindows && cmd.match(/\\/) ? [""] : [
         // windows always checks the cwd first
         ...isWindows ? [process.cwd()] : [],
@@ -14984,14 +14984,14 @@ var require_enoent = __commonJS({
         return originalEmit.apply(cp, arguments);
       };
     }
-    function verifyENOENT(status, parsed) {
-      if (isWin && status === 1 && !parsed.file) {
+    function verifyENOENT(status2, parsed) {
+      if (isWin && status2 === 1 && !parsed.file) {
         return notFoundError(parsed.original, "spawn");
       }
       return null;
     }
-    function verifyENOENTSync(status, parsed) {
-      if (isWin && status === 1 && !parsed.file) {
+    function verifyENOENTSync(status2, parsed) {
+      if (isWin && status2 === 1 && !parsed.file) {
         return notFoundError(parsed.original, "spawnSync");
       }
       return null;
@@ -31075,10 +31075,12 @@ var FIELD_SPACE = 64;
 var QUOTED_FIELD = new RegExp(String.raw`((?:refresh|access)_?token|client_?secret)(\\*["'][ \t]{0,${FIELD_SPACE}}:[ \t]{0,${FIELD_SPACE}}\\*["'])((?:bearer[ \t]{1,8})?)${VALUE}{8,}=*${CLOSE}`, "gi");
 var FORM_FIELD = new RegExp(String.raw`((?:refresh|access)_token|client_secret)=(?!=)(${VALUE}{16,}=*)${END}`, "gi");
 var BEARER = new RegExp(String.raw`(authorization\\*["']?[ \t]{0,8}[:=][ \t]{0,8}(?:\\*["'][ \t]{0,8})?bearer[ \t]{1,8})${VALUE}{8,}=*${END}`, "gi");
-var SLASH = String.raw`(?:\\{0,8}\/|%2F)`;
-var LOOPBACK = String.raw`(?:127\.0\.0\.1|localhost|\[::1\]|%5B%3A%3A1%5D)(?::|%3A)\d{1,5}`;
+var SLASH = String.raw`(?:\\{0,8}(?:\/|(?<=\\)u002[fF])|%2F)`;
+var COLON = String.raw`(?::|%3A|\\{1,8}u003[aA])`;
+var QUESTION = String.raw`(?:\?|%3F|\\{1,8}u003[fF])`;
+var LOOPBACK = String.raw`(?:127\.0\.0\.1|localhost|\[::1\]|%5B%3A%3A1%5D)${COLON}\d{1,5}`;
 var QUERY = String.raw`(?:[^\s"'<>\x60\\]|\\{1,8}(?![\\"'])){1,4096}`;
-var LOGIN_QUERY = new RegExp(String.raw`(${LOOPBACK}${SLASH}callback(?:\?|%3F)|${SLASH}oauth${SLASH}authorize(?:\?|%3F))${QUERY}`, "gi");
+var LOGIN_QUERY = new RegExp(String.raw`(${LOOPBACK}${SLASH}callback${QUESTION}|${SLASH}oauth${SLASH}authorize${QUESTION})${QUERY}`, "gi");
 var LOGIN_KEY = new RegExp(String.raw`(${LOOPBACK}${SLASH}(?:login|direct)${SLASH})[A-Za-z0-9_-]{32,64}`, "gi");
 var HINT = /(?:refresh|access)_?token|client_?secret|authoriz|callback|login|direct/i;
 function generated(value) {
@@ -31202,6 +31204,10 @@ async function saveConfig(value, home = dataHome()) {
 var RETIRED_CREDENTIALS = "retired-credentials.json";
 var RETIRED_LIMIT = 16;
 var RETIRED_MAX_AGE_MS = 7 * 864e5;
+function capRetired(entries) {
+  const login = entries.filter((entry) => entry.kind === "login").slice(0, RETIRED_LIMIT);
+  return entries.filter((entry) => entry.kind !== "login").slice(0, RETIRED_LIMIT).concat(login);
+}
 function credentialsIn(value) {
   const config2 = value && typeof value === "object" ? value : {};
   return [config2.token, config2.oauth?.refreshToken].filter((item) => typeof item === "string" && item.length > 0);
@@ -31229,8 +31235,18 @@ async function retireCredentials(home, next) {
   const entries = [
     ...retired.map((value) => ({ value, retiredAt: now })),
     ...readRetired(home, now).filter((entry) => !retired.includes(entry.value) && !kept.has(entry.value))
-  ].slice(0, RETIRED_LIMIT);
-  await atomicJson(join(home, RETIRED_CREDENTIALS), entries);
+  ];
+  await atomicJson(join(home, RETIRED_CREDENTIALS), capRetired(entries));
+}
+async function retireLoginKeys(home, values) {
+  const fresh = values.filter((value) => value.length >= 12);
+  if (!fresh.length) return;
+  const now = Date.now();
+  const entries = [
+    ...fresh.map((value) => ({ value, retiredAt: now, kind: "login" })),
+    ...readRetired(home, now).filter((entry) => !fresh.includes(entry.value))
+  ];
+  await atomicJson(join(home, RETIRED_CREDENTIALS), capRetired(entries));
 }
 function loginKeys(home) {
   try {
@@ -31406,7 +31422,8 @@ async function enroll(home, tokens, userId, fetcher = fetch, issuer) {
       token: tokens.access_token,
       oauth: { refreshToken: tokens.refresh_token, expiresAt: Date.now() + tokens.expires_in * 1e3 }
     }, home);
-    for (const pending of ["connection.json", "login.json"]) await rm2(join2(home, pending), { force: true });
+    await rm2(join2(home, "connection.json"), { force: true }).catch(() => {
+    });
   });
 }
 async function completeConnection(encrypted, home = dataHome(), fetcher = fetch) {
@@ -33781,9 +33798,9 @@ function collectAll(store) {
 // plugins/loom-memory/src/agent/delivery.ts
 import { randomUUID as randomUUID5 } from "node:crypto";
 var DeliveryError = class extends Error {
-  constructor(status, retryAfterMs = 0) {
-    super(`Memory API HTTP ${status}`);
-    this.status = status;
+  constructor(status2, retryAfterMs = 0) {
+    super(`Memory API HTTP ${status2}`);
+    this.status = status2;
     this.retryAfterMs = retryAfterMs;
   }
   status;
@@ -34796,18 +34813,18 @@ var ParseStatus = class _ParseStatus {
     if (this.value !== "aborted")
       this.value = "aborted";
   }
-  static mergeArray(status, results) {
+  static mergeArray(status2, results) {
     const arrayValue = [];
     for (const s of results) {
       if (s.status === "aborted")
         return INVALID;
       if (s.status === "dirty")
-        status.dirty();
+        status2.dirty();
       arrayValue.push(s.value);
     }
-    return { status: status.value, value: arrayValue };
+    return { status: status2.value, value: arrayValue };
   }
-  static async mergeObjectAsync(status, pairs) {
+  static async mergeObjectAsync(status2, pairs) {
     const syncPairs = [];
     for (const pair of pairs) {
       const key = await pair.key;
@@ -34817,9 +34834,9 @@ var ParseStatus = class _ParseStatus {
         value
       });
     }
-    return _ParseStatus.mergeObjectSync(status, syncPairs);
+    return _ParseStatus.mergeObjectSync(status2, syncPairs);
   }
-  static mergeObjectSync(status, pairs) {
+  static mergeObjectSync(status2, pairs) {
     const finalObject = {};
     for (const pair of pairs) {
       const { key, value } = pair;
@@ -34828,14 +34845,14 @@ var ParseStatus = class _ParseStatus {
       if (value.status === "aborted")
         return INVALID;
       if (key.status === "dirty")
-        status.dirty();
+        status2.dirty();
       if (value.status === "dirty")
-        status.dirty();
+        status2.dirty();
       if (key.value !== "__proto__" && (typeof value.value !== "undefined" || pair.alwaysSet)) {
         finalObject[key.value] = value.value;
       }
     }
-    return { status: status.value, value: finalObject };
+    return { status: status2.value, value: finalObject };
   }
 };
 var INVALID = Object.freeze({
@@ -35295,7 +35312,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
       });
       return INVALID;
     }
-    const status = new ParseStatus();
+    const status2 = new ParseStatus();
     let ctx = void 0;
     for (const check3 of this._def.checks) {
       if (check3.kind === "min") {
@@ -35309,7 +35326,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             exact: false,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "max") {
         if (input.data.length > check3.value) {
@@ -35322,7 +35339,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             exact: false,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "length") {
         const tooBig = input.data.length > check3.value;
@@ -35348,7 +35365,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
               message: check3.message
             });
           }
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "email") {
         if (!emailRegex.test(input.data)) {
@@ -35358,7 +35375,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "emoji") {
         if (!emojiRegex) {
@@ -35371,7 +35388,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "uuid") {
         if (!uuidRegex.test(input.data)) {
@@ -35381,7 +35398,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "nanoid") {
         if (!nanoidRegex.test(input.data)) {
@@ -35391,7 +35408,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "cuid") {
         if (!cuidRegex.test(input.data)) {
@@ -35401,7 +35418,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "cuid2") {
         if (!cuid2Regex.test(input.data)) {
@@ -35411,7 +35428,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "ulid") {
         if (!ulidRegex.test(input.data)) {
@@ -35421,7 +35438,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "url") {
         try {
@@ -35433,7 +35450,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "regex") {
         check3.regex.lastIndex = 0;
@@ -35445,7 +35462,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "trim") {
         input.data = input.data.trim();
@@ -35457,7 +35474,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             validation: { includes: check3.value, position: check3.position },
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "toLowerCase") {
         input.data = input.data.toLowerCase();
@@ -35471,7 +35488,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             validation: { startsWith: check3.value },
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "endsWith") {
         if (!input.data.endsWith(check3.value)) {
@@ -35481,7 +35498,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             validation: { endsWith: check3.value },
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "datetime") {
         const regex = datetimeRegex(check3);
@@ -35492,7 +35509,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             validation: "datetime",
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "date") {
         const regex = dateRegex;
@@ -35503,7 +35520,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             validation: "date",
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "time") {
         const regex = timeRegex(check3);
@@ -35514,7 +35531,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             validation: "time",
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "duration") {
         if (!durationRegex.test(input.data)) {
@@ -35524,7 +35541,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "ip") {
         if (!isValidIP(input.data, check3.version)) {
@@ -35534,7 +35551,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "jwt") {
         if (!isValidJWT2(input.data, check3.alg)) {
@@ -35544,7 +35561,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "cidr") {
         if (!isValidCidr(input.data, check3.version)) {
@@ -35554,7 +35571,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "base64") {
         if (!base64Regex.test(input.data)) {
@@ -35564,7 +35581,7 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "base64url") {
         if (!base64urlRegex.test(input.data)) {
@@ -35574,13 +35591,13 @@ var ZodString2 = class _ZodString2 extends ZodType2 {
             code: ZodIssueCode2.invalid_string,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else {
         util.assertNever(check3);
       }
     }
-    return { status: status.value, value: input.data };
+    return { status: status2.value, value: input.data };
   }
   _regex(regex, validation, message2) {
     return this.refinement((data) => regex.test(data), {
@@ -35856,7 +35873,7 @@ var ZodNumber2 = class _ZodNumber extends ZodType2 {
       return INVALID;
     }
     let ctx = void 0;
-    const status = new ParseStatus();
+    const status2 = new ParseStatus();
     for (const check3 of this._def.checks) {
       if (check3.kind === "int") {
         if (!util.isInteger(input.data)) {
@@ -35867,7 +35884,7 @@ var ZodNumber2 = class _ZodNumber extends ZodType2 {
             received: "float",
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "min") {
         const tooSmall = check3.inclusive ? input.data < check3.value : input.data <= check3.value;
@@ -35881,7 +35898,7 @@ var ZodNumber2 = class _ZodNumber extends ZodType2 {
             exact: false,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "max") {
         const tooBig = check3.inclusive ? input.data > check3.value : input.data >= check3.value;
@@ -35895,7 +35912,7 @@ var ZodNumber2 = class _ZodNumber extends ZodType2 {
             exact: false,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "multipleOf") {
         if (floatSafeRemainder2(input.data, check3.value) !== 0) {
@@ -35905,7 +35922,7 @@ var ZodNumber2 = class _ZodNumber extends ZodType2 {
             multipleOf: check3.value,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "finite") {
         if (!Number.isFinite(input.data)) {
@@ -35914,13 +35931,13 @@ var ZodNumber2 = class _ZodNumber extends ZodType2 {
             code: ZodIssueCode2.not_finite,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else {
         util.assertNever(check3);
       }
     }
-    return { status: status.value, value: input.data };
+    return { status: status2.value, value: input.data };
   }
   gte(value, message2) {
     return this.setLimit("min", value, true, errorUtil.toString(message2));
@@ -36085,7 +36102,7 @@ var ZodBigInt2 = class _ZodBigInt extends ZodType2 {
       return this._getInvalidInput(input);
     }
     let ctx = void 0;
-    const status = new ParseStatus();
+    const status2 = new ParseStatus();
     for (const check3 of this._def.checks) {
       if (check3.kind === "min") {
         const tooSmall = check3.inclusive ? input.data < check3.value : input.data <= check3.value;
@@ -36098,7 +36115,7 @@ var ZodBigInt2 = class _ZodBigInt extends ZodType2 {
             inclusive: check3.inclusive,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "max") {
         const tooBig = check3.inclusive ? input.data > check3.value : input.data >= check3.value;
@@ -36111,7 +36128,7 @@ var ZodBigInt2 = class _ZodBigInt extends ZodType2 {
             inclusive: check3.inclusive,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "multipleOf") {
         if (input.data % check3.value !== BigInt(0)) {
@@ -36121,13 +36138,13 @@ var ZodBigInt2 = class _ZodBigInt extends ZodType2 {
             multipleOf: check3.value,
             message: check3.message
           });
-          status.dirty();
+          status2.dirty();
         }
       } else {
         util.assertNever(check3);
       }
     }
-    return { status: status.value, value: input.data };
+    return { status: status2.value, value: input.data };
   }
   _getInvalidInput(input) {
     const ctx = this._getOrReturnCtx(input);
@@ -36285,7 +36302,7 @@ var ZodDate2 = class _ZodDate extends ZodType2 {
       });
       return INVALID;
     }
-    const status = new ParseStatus();
+    const status2 = new ParseStatus();
     let ctx = void 0;
     for (const check3 of this._def.checks) {
       if (check3.kind === "min") {
@@ -36299,7 +36316,7 @@ var ZodDate2 = class _ZodDate extends ZodType2 {
             minimum: check3.value,
             type: "date"
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (check3.kind === "max") {
         if (input.data.getTime() > check3.value) {
@@ -36312,14 +36329,14 @@ var ZodDate2 = class _ZodDate extends ZodType2 {
             maximum: check3.value,
             type: "date"
           });
-          status.dirty();
+          status2.dirty();
         }
       } else {
         util.assertNever(check3);
       }
     }
     return {
-      status: status.value,
+      status: status2.value,
       value: new Date(input.data.getTime())
     };
   }
@@ -36505,7 +36522,7 @@ ZodVoid2.create = (params) => {
 };
 var ZodArray2 = class _ZodArray extends ZodType2 {
   _parse(input) {
-    const { ctx, status } = this._processInputParams(input);
+    const { ctx, status: status2 } = this._processInputParams(input);
     const def = this._def;
     if (ctx.parsedType !== ZodParsedType.array) {
       addIssueToContext(ctx, {
@@ -36528,7 +36545,7 @@ var ZodArray2 = class _ZodArray extends ZodType2 {
           exact: true,
           message: def.exactLength.message
         });
-        status.dirty();
+        status2.dirty();
       }
     }
     if (def.minLength !== null) {
@@ -36541,7 +36558,7 @@ var ZodArray2 = class _ZodArray extends ZodType2 {
           exact: false,
           message: def.minLength.message
         });
-        status.dirty();
+        status2.dirty();
       }
     }
     if (def.maxLength !== null) {
@@ -36554,20 +36571,20 @@ var ZodArray2 = class _ZodArray extends ZodType2 {
           exact: false,
           message: def.maxLength.message
         });
-        status.dirty();
+        status2.dirty();
       }
     }
     if (ctx.common.async) {
       return Promise.all([...ctx.data].map((item, i) => {
         return def.type._parseAsync(new ParseInputLazyPath(ctx, item, ctx.path, i));
       })).then((result2) => {
-        return ParseStatus.mergeArray(status, result2);
+        return ParseStatus.mergeArray(status2, result2);
       });
     }
     const result = [...ctx.data].map((item, i) => {
       return def.type._parseSync(new ParseInputLazyPath(ctx, item, ctx.path, i));
     });
-    return ParseStatus.mergeArray(status, result);
+    return ParseStatus.mergeArray(status2, result);
   }
   get element() {
     return this._def.type;
@@ -36656,7 +36673,7 @@ var ZodObject2 = class _ZodObject extends ZodType2 {
       });
       return INVALID;
     }
-    const { status, ctx } = this._processInputParams(input);
+    const { status: status2, ctx } = this._processInputParams(input);
     const { shape, keys: shapeKeys } = this._getCached();
     const extraKeys = [];
     if (!(this._def.catchall instanceof ZodNever2 && this._def.unknownKeys === "strip")) {
@@ -36691,7 +36708,7 @@ var ZodObject2 = class _ZodObject extends ZodType2 {
             code: ZodIssueCode2.unrecognized_keys,
             keys: extraKeys
           });
-          status.dirty();
+          status2.dirty();
         }
       } else if (unknownKeys === "strip") {
       } else {
@@ -36725,10 +36742,10 @@ var ZodObject2 = class _ZodObject extends ZodType2 {
         }
         return syncPairs;
       }).then((syncPairs) => {
-        return ParseStatus.mergeObjectSync(status, syncPairs);
+        return ParseStatus.mergeObjectSync(status2, syncPairs);
       });
     } else {
-      return ParseStatus.mergeObjectSync(status, pairs);
+      return ParseStatus.mergeObjectSync(status2, pairs);
     }
   }
   get shape() {
@@ -37206,7 +37223,7 @@ function mergeValues2(a, b) {
 }
 var ZodIntersection2 = class extends ZodType2 {
   _parse(input) {
-    const { status, ctx } = this._processInputParams(input);
+    const { status: status2, ctx } = this._processInputParams(input);
     const handleParsed = (parsedLeft, parsedRight) => {
       if (isAborted(parsedLeft) || isAborted(parsedRight)) {
         return INVALID;
@@ -37219,9 +37236,9 @@ var ZodIntersection2 = class extends ZodType2 {
         return INVALID;
       }
       if (isDirty(parsedLeft) || isDirty(parsedRight)) {
-        status.dirty();
+        status2.dirty();
       }
-      return { status: status.value, value: merged.data };
+      return { status: status2.value, value: merged.data };
     };
     if (ctx.common.async) {
       return Promise.all([
@@ -37259,7 +37276,7 @@ ZodIntersection2.create = (left, right, params) => {
 };
 var ZodTuple2 = class _ZodTuple extends ZodType2 {
   _parse(input) {
-    const { status, ctx } = this._processInputParams(input);
+    const { status: status2, ctx } = this._processInputParams(input);
     if (ctx.parsedType !== ZodParsedType.array) {
       addIssueToContext(ctx, {
         code: ZodIssueCode2.invalid_type,
@@ -37287,7 +37304,7 @@ var ZodTuple2 = class _ZodTuple extends ZodType2 {
         exact: false,
         type: "array"
       });
-      status.dirty();
+      status2.dirty();
     }
     const items = [...ctx.data].map((item, itemIndex) => {
       const schema2 = this._def.items[itemIndex] || this._def.rest;
@@ -37297,10 +37314,10 @@ var ZodTuple2 = class _ZodTuple extends ZodType2 {
     }).filter((x) => !!x);
     if (ctx.common.async) {
       return Promise.all(items).then((results) => {
-        return ParseStatus.mergeArray(status, results);
+        return ParseStatus.mergeArray(status2, results);
       });
     } else {
-      return ParseStatus.mergeArray(status, items);
+      return ParseStatus.mergeArray(status2, items);
     }
   }
   get items() {
@@ -37332,7 +37349,7 @@ var ZodRecord2 = class _ZodRecord extends ZodType2 {
     return this._def.valueType;
   }
   _parse(input) {
-    const { status, ctx } = this._processInputParams(input);
+    const { status: status2, ctx } = this._processInputParams(input);
     if (ctx.parsedType !== ZodParsedType.object) {
       addIssueToContext(ctx, {
         code: ZodIssueCode2.invalid_type,
@@ -37352,9 +37369,9 @@ var ZodRecord2 = class _ZodRecord extends ZodType2 {
       });
     }
     if (ctx.common.async) {
-      return ParseStatus.mergeObjectAsync(status, pairs);
+      return ParseStatus.mergeObjectAsync(status2, pairs);
     } else {
-      return ParseStatus.mergeObjectSync(status, pairs);
+      return ParseStatus.mergeObjectSync(status2, pairs);
     }
   }
   get element() {
@@ -37385,7 +37402,7 @@ var ZodMap2 = class extends ZodType2 {
     return this._def.valueType;
   }
   _parse(input) {
-    const { status, ctx } = this._processInputParams(input);
+    const { status: status2, ctx } = this._processInputParams(input);
     if (ctx.parsedType !== ZodParsedType.map) {
       addIssueToContext(ctx, {
         code: ZodIssueCode2.invalid_type,
@@ -37412,11 +37429,11 @@ var ZodMap2 = class extends ZodType2 {
             return INVALID;
           }
           if (key.status === "dirty" || value.status === "dirty") {
-            status.dirty();
+            status2.dirty();
           }
           finalMap.set(key.value, value.value);
         }
-        return { status: status.value, value: finalMap };
+        return { status: status2.value, value: finalMap };
       });
     } else {
       const finalMap = /* @__PURE__ */ new Map();
@@ -37427,11 +37444,11 @@ var ZodMap2 = class extends ZodType2 {
           return INVALID;
         }
         if (key.status === "dirty" || value.status === "dirty") {
-          status.dirty();
+          status2.dirty();
         }
         finalMap.set(key.value, value.value);
       }
-      return { status: status.value, value: finalMap };
+      return { status: status2.value, value: finalMap };
     }
   }
 };
@@ -37445,7 +37462,7 @@ ZodMap2.create = (keyType, valueType, params) => {
 };
 var ZodSet2 = class _ZodSet extends ZodType2 {
   _parse(input) {
-    const { status, ctx } = this._processInputParams(input);
+    const { status: status2, ctx } = this._processInputParams(input);
     if (ctx.parsedType !== ZodParsedType.set) {
       addIssueToContext(ctx, {
         code: ZodIssueCode2.invalid_type,
@@ -37465,7 +37482,7 @@ var ZodSet2 = class _ZodSet extends ZodType2 {
           exact: false,
           message: def.minSize.message
         });
-        status.dirty();
+        status2.dirty();
       }
     }
     if (def.maxSize !== null) {
@@ -37478,7 +37495,7 @@ var ZodSet2 = class _ZodSet extends ZodType2 {
           exact: false,
           message: def.maxSize.message
         });
-        status.dirty();
+        status2.dirty();
       }
     }
     const valueType = this._def.valueType;
@@ -37488,10 +37505,10 @@ var ZodSet2 = class _ZodSet extends ZodType2 {
         if (element.status === "aborted")
           return INVALID;
         if (element.status === "dirty")
-          status.dirty();
+          status2.dirty();
         parsedSet.add(element.value);
       }
-      return { status: status.value, value: parsedSet };
+      return { status: status2.value, value: parsedSet };
     }
     const elements = [...ctx.data.values()].map((item, i) => valueType._parse(new ParseInputLazyPath(ctx, item, ctx.path, i)));
     if (ctx.common.async) {
@@ -37822,15 +37839,15 @@ var ZodEffects = class extends ZodType2 {
     return this._def.schema._def.typeName === ZodFirstPartyTypeKind2.ZodEffects ? this._def.schema.sourceType() : this._def.schema;
   }
   _parse(input) {
-    const { status, ctx } = this._processInputParams(input);
+    const { status: status2, ctx } = this._processInputParams(input);
     const effect = this._def.effect || null;
     const checkCtx = {
       addIssue: (arg) => {
         addIssueToContext(ctx, arg);
         if (arg.fatal) {
-          status.abort();
+          status2.abort();
         } else {
-          status.dirty();
+          status2.dirty();
         }
       },
       get path() {
@@ -37842,7 +37859,7 @@ var ZodEffects = class extends ZodType2 {
       const processed = effect.transform(ctx.data, checkCtx);
       if (ctx.common.async) {
         return Promise.resolve(processed).then(async (processed2) => {
-          if (status.value === "aborted")
+          if (status2.value === "aborted")
             return INVALID;
           const result = await this._def.schema._parseAsync({
             data: processed2,
@@ -37853,12 +37870,12 @@ var ZodEffects = class extends ZodType2 {
             return INVALID;
           if (result.status === "dirty")
             return DIRTY(result.value);
-          if (status.value === "dirty")
+          if (status2.value === "dirty")
             return DIRTY(result.value);
           return result;
         });
       } else {
-        if (status.value === "aborted")
+        if (status2.value === "aborted")
           return INVALID;
         const result = this._def.schema._parseSync({
           data: processed,
@@ -37869,7 +37886,7 @@ var ZodEffects = class extends ZodType2 {
           return INVALID;
         if (result.status === "dirty")
           return DIRTY(result.value);
-        if (status.value === "dirty")
+        if (status2.value === "dirty")
           return DIRTY(result.value);
         return result;
       }
@@ -37894,17 +37911,17 @@ var ZodEffects = class extends ZodType2 {
         if (inner.status === "aborted")
           return INVALID;
         if (inner.status === "dirty")
-          status.dirty();
+          status2.dirty();
         executeRefinement(inner.value);
-        return { status: status.value, value: inner.value };
+        return { status: status2.value, value: inner.value };
       } else {
         return this._def.schema._parseAsync({ data: ctx.data, path: ctx.path, parent: ctx }).then((inner) => {
           if (inner.status === "aborted")
             return INVALID;
           if (inner.status === "dirty")
-            status.dirty();
+            status2.dirty();
           return executeRefinement(inner.value).then(() => {
-            return { status: status.value, value: inner.value };
+            return { status: status2.value, value: inner.value };
           });
         });
       }
@@ -37922,13 +37939,13 @@ var ZodEffects = class extends ZodType2 {
         if (result instanceof Promise) {
           throw new Error(`Asynchronous transform encountered during synchronous parse operation. Use .parseAsync instead.`);
         }
-        return { status: status.value, value: result };
+        return { status: status2.value, value: result };
       } else {
         return this._def.schema._parseAsync({ data: ctx.data, path: ctx.path, parent: ctx }).then((base) => {
           if (!isValid(base))
             return INVALID;
           return Promise.resolve(effect.transform(base.value, checkCtx)).then((result) => ({
-            status: status.value,
+            status: status2.value,
             value: result
           }));
         });
@@ -38106,7 +38123,7 @@ var ZodBranded = class extends ZodType2 {
 };
 var ZodPipeline = class _ZodPipeline extends ZodType2 {
   _parse(input) {
-    const { status, ctx } = this._processInputParams(input);
+    const { status: status2, ctx } = this._processInputParams(input);
     if (ctx.common.async) {
       const handleAsync = async () => {
         const inResult = await this._def.in._parseAsync({
@@ -38117,7 +38134,7 @@ var ZodPipeline = class _ZodPipeline extends ZodType2 {
         if (inResult.status === "aborted")
           return INVALID;
         if (inResult.status === "dirty") {
-          status.dirty();
+          status2.dirty();
           return DIRTY(inResult.value);
         } else {
           return this._def.out._parseAsync({
@@ -38137,7 +38154,7 @@ var ZodPipeline = class _ZodPipeline extends ZodType2 {
       if (inResult.status === "aborted")
         return INVALID;
       if (inResult.status === "dirty") {
-        status.dirty();
+        status2.dirty();
         return {
           status: "dirty",
           value: inResult.value
@@ -38465,8 +38482,8 @@ function getLiteralValue(schema2) {
 }
 
 // node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/interfaces.js
-function isTerminal(status) {
-  return status === "completed" || status === "failed" || status === "cancelled";
+function isTerminal(status2) {
+  return status2 === "completed" || status2 === "failed" || status2 === "cancelled";
 }
 
 // node_modules/zod-to-json-schema/dist/esm/Options.js
@@ -40685,8 +40702,8 @@ var Protocol = class {
         }
         return task;
       },
-      storeTaskResult: async (taskId, status, result) => {
-        await taskStore.storeTaskResult(taskId, status, result, sessionId);
+      storeTaskResult: async (taskId, status2, result) => {
+        await taskStore.storeTaskResult(taskId, status2, result, sessionId);
         const task = await taskStore.getTask(taskId, sessionId);
         if (task) {
           const notification = TaskStatusNotificationSchema.parse({
@@ -40702,15 +40719,15 @@ var Protocol = class {
       getTaskResult: (taskId) => {
         return taskStore.getTaskResult(taskId, sessionId);
       },
-      updateTaskStatus: async (taskId, status, statusMessage) => {
+      updateTaskStatus: async (taskId, status2, statusMessage) => {
         const task = await taskStore.getTask(taskId, sessionId);
         if (!task) {
           throw new McpError(ErrorCode.InvalidParams, `Task "${taskId}" not found - it may have been cleaned up`);
         }
         if (isTerminal(task.status)) {
-          throw new McpError(ErrorCode.InvalidParams, `Cannot update task "${taskId}" from terminal status "${task.status}" to "${status}". Terminal states (completed, failed, cancelled) cannot transition to other states.`);
+          throw new McpError(ErrorCode.InvalidParams, `Cannot update task "${taskId}" from terminal status "${task.status}" to "${status2}". Terminal states (completed, failed, cancelled) cannot transition to other states.`);
         }
-        await taskStore.updateTaskStatus(taskId, status, statusMessage, sessionId);
+        await taskStore.updateTaskStatus(taskId, status2, statusMessage, sessionId);
         const updatedTask = await taskStore.getTask(taskId, sessionId);
         if (updatedTask) {
           const notification = TaskStatusNotificationSchema.parse({
@@ -42317,9 +42334,9 @@ var EMPTY_COMPLETION_RESULT = {
 
 // plugins/loom-memory/src/memory.ts
 var MemoryApiError = class extends Error {
-  constructor(status, code, detail) {
-    super(`memory ${status} ${code}`);
-    this.status = status;
+  constructor(status2, code, detail) {
+    super(`memory ${status2} ${code}`);
+    this.status = status2;
     this.code = code;
     this.detail = detail;
     this.name = "MemoryApiError";
@@ -42726,7 +42743,7 @@ function expose(store, id, refs) {
   });
 }
 var HEARTBEAT_META = "loom-memory/heartbeat";
-function createAgentServer(source, fetcher = fetch, status, notSignedIn) {
+function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
   const server = new McpServer({ name: "loom-memory", version: "0.4.6" }, { instructions: SERVER_INSTRUCTIONS });
   const getStore = async (scope) => typeof source === "function" ? source(scope) : source;
   registerBugReportTools(server, getStore, fetcher);
@@ -42810,9 +42827,9 @@ function createAgentServer(source, fetcher = fetch, status, notSignedIn) {
     inputSchema: { receipt: receiptArg, cwd: cwdArg },
     annotations: { readOnlyHint: true }
   }, async ({ receipt, cwd }, extra) => {
-    if (!status) return run((store) => store.status());
+    if (!status2) return run((store) => store.status());
     try {
-      return json2(await status({ receipt, cwd }, { startLogin: extra._meta?.[HEARTBEAT_META] !== true }));
+      return json2(await status2({ receipt, cwd }, { startLogin: extra._meta?.[HEARTBEAT_META] !== true }));
     } catch {
       return { ...json2({ error: "Loom status is temporarily unavailable. Existing queues are retained." }), isError: true };
     }
@@ -42873,7 +42890,10 @@ var loginFileSchema = external_exports.object({
   key: external_exports.string().regex(/^[A-Za-z0-9_-]{32,64}$/),
   /** For `cli.js login`'s direct link only; never shown anywhere. */
   cliKey: external_exports.string().regex(/^[A-Za-z0-9_-]{32,64}$/),
-  expiresAt: external_exports.number()
+  expiresAt: external_exports.number(),
+  /** A listener this one took over from that still finishes the flows it started, so
+   * a callback address pasted from one of them still reaches it. */
+  retiring: external_exports.object({ pid: external_exports.number().int().positive(), port: external_exports.number().int().min(1024).max(65535), id: external_exports.string().regex(/^[A-Za-z0-9_-]{22,64}$/) }).strict().optional()
 }).strict();
 var clientSchema = external_exports.object({
   issuer: external_exports.string(),
@@ -42907,17 +42927,21 @@ async function readLogin(home, now = Date.now()) {
     return void 0;
   }
 }
-async function probe(login, touch) {
-  if (!pidAlive(login.pid)) return void 0;
+async function status(listener, touch = false) {
+  if (!pidAlive(listener.pid)) return void 0;
   try {
-    const response = await fetch(`${loopback(login.port, "/status")}${touch ? "?touch=1" : ""}`, { redirect: "error", signal: AbortSignal.timeout(1500) });
+    const response = await fetch(`${loopback(listener.port, "/status")}${touch ? "?touch=1" : ""}`, { redirect: "error", signal: AbortSignal.timeout(1500) });
     const body = external_exports.object({ id: external_exports.string(), expiresAt: external_exports.number(), acceptsUntil: external_exports.number() }).parse(await response.json());
-    const now = Date.now();
-    return body.id === login.id && body.expiresAt <= now + LOGIN_TTL_MS + 6e4 && body.acceptsUntil > now ? { ...login, expiresAt: body.expiresAt } : void 0;
+    return body.id === listener.id && body.expiresAt <= Date.now() + LOGIN_TTL_MS + 6e4 ? body : void 0;
   } catch {
     return void 0;
   }
 }
+async function probe(login, touch) {
+  const body = await status(login, touch);
+  return body && body.acceptsUntil > Date.now() ? { ...login, expiresAt: body.expiresAt } : void 0;
+}
+var isConnected = (config2) => !!config2?.oauth && !config2.oauth.needsReconnect;
 var linkOf = (login) => ({ url: loopback(login.port, `${LOGIN_PATH}/${login.key}`), port: login.port, expiresAt: login.expiresAt });
 function detachedListener(cliPath) {
   return () => {
@@ -42979,13 +43003,14 @@ async function register(issuer, redirectUri, fetcher) {
   return clientSchema.shape.clientId.parse((await response.json()).client_id);
 }
 async function finishLoginFromUrl(home, callbackUrl) {
-  const login = await readLogin(home);
-  const live = login && await probe(login, false);
-  if (!live) throw new LoginError("No Loom login is waiting. Read memory_status for a new login link.");
-  const expected = `${loopback(live.port, CALLBACK_PATH)}?`;
+  const login = await readLogin(home, null);
+  const running = [];
+  for (const listener of [login, login?.retiring]) if (listener && await status(listener)) running.push(listener);
+  if (!running.length) throw new LoginError("No Loom login is waiting. Read memory_status for a new login link.");
   const pasted = callbackUrl.trim();
-  if (!pasted.startsWith(expected) || /[\s#]/.test(pasted)) {
-    throw new LoginError(`callback_url must be the address of this login's callback page, starting with ${expected}`);
+  const live = running.find((listener) => pasted.startsWith(`${loopback(listener.port, CALLBACK_PATH)}?`));
+  if (!live || /[\s#]/.test(pasted)) {
+    throw new LoginError(`callback_url must be the address of this login's callback page, starting with ${loopback(running[0].port, CALLBACK_PATH)}?`);
   }
   const url2 = new URL(pasted);
   if (url2.searchParams.get("error")) throw new LoginError("The sign-in was cancelled or refused. Open the login link again.");
@@ -42999,10 +43024,10 @@ async function finishLoginFromUrl(home, callbackUrl) {
   await response.body?.cancel();
   if (outcome2 !== "signed_in" && outcome2 !== ALREADY_CONNECTED) throw new LoginError(outcome2 || "The sign-in could not be completed. Open the login link again.");
 }
-function page(response, status, title, body, outcome2) {
+function page(response, status2, title, body, outcome2) {
   if (response.headersSent) return;
   const escape2 = (text) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-  response.writeHead(status, {
+  response.writeHead(status2, {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
     "referrer-policy": "no-referrer",
@@ -43030,6 +43055,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
   let exchanging = 0;
   let callbacks = Promise.resolve();
   let signedIn = false;
+  let retiring;
   let resolveEnd;
   const ended = new Promise((resolve3) => {
     resolveEnd = resolve3;
@@ -43037,7 +43063,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
   const ours = async () => (await readLogin(home, null))?.id === id;
   const publish = () => authLock(home, async () => {
     if (!await ours()) return false;
-    await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, key, cliKey, expiresAt });
+    await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, key, cliKey, expiresAt, ...retiring && { retiring } });
     return true;
   });
   const extend2 = async (until) => {
@@ -43067,6 +43093,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
     if (Date.now() >= acceptsUntil) throw new RetiringError();
     const registered = await client();
     const now = Date.now();
+    if (now >= acceptsUntil || now > expiresAt) throw new RetiringError();
     for (const [state2, flow] of flows) if (now - flow.createdAt > flowTtl) flows.delete(state2);
     if (flows.size >= MAX_FLOWS) throw new LoginError("Too many Loom sign-ins are open on this machine. Finish one, or wait 10 minutes.");
     const verifier = randomBytes2(32).toString("base64url");
@@ -43152,9 +43179,14 @@ async function runLoginListener(home = dataHome(), options = {}) {
         return void 0;
       }
     };
+    const done = async () => signedIn || isConnected(await currentEnrollment(home).catch(() => void 0));
     if (url2.pathname.startsWith("/direct/")) {
       if (!sameSecret(url2.pathname.slice("/direct/".length), cliKey) || fromElsewhere()) {
         response.writeHead(404).end();
+        return;
+      }
+      if (await done()) {
+        response.writeHead(409, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }).end(ALREADY_CONNECTED);
         return;
       }
       const authorize = await authorizeOr503();
@@ -43169,7 +43201,11 @@ async function runLoginListener(home = dataHome(), options = {}) {
         return;
       }
       if (fromElsewhere()) {
-        page(response, 403, "Loom sign-in was not started", "Open the login link yourself, from your coding agent or terminal.");
+        page(response, 403, "Loom sign-in was not started", "Another website opened this link, so the sign-in was refused. Copy the login link, paste it into your browser's address bar and press Enter.");
+        return;
+      }
+      if (await done()) {
+        page(response, 200, "Loom is already connected", "Loom is already signed in on this machine; nothing was changed. You can close this tab.", ALREADY_CONNECTED);
         return;
       }
       if (Date.now() > expiresAt) {
@@ -43177,7 +43213,8 @@ async function runLoginListener(home = dataHome(), options = {}) {
         return;
       }
       if (request2.headers["sec-fetch-mode"] !== "navigate" || request2.headers["sec-fetch-site"] !== "none") {
-        page(response, 200, "Open this link in your web browser", "This is the Loom sign-in link. Open it in your web browser (paste it into the address bar) to sign in. If your browser is too old to send Sec-Fetch headers, run the plugin's `cli.js login` in a terminal instead.");
+        const cli = options.cliPath ? `node ${JSON.stringify(options.cliPath)} login` : "the plugin's `node dist/cli.js login`";
+        page(response, 200, "Open this link in your web browser", `This is the Loom sign-in link. Open it in your web browser (paste it into the address bar) to sign in. If your browser is too old to send Sec-Fetch headers, run ${cli} in a terminal on this machine instead.`);
         return;
       }
       const authorize = await authorizeOr503();
@@ -43214,7 +43251,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
       } catch {
       }
       page(response, 200, "Loom is connected", "You can close this tab and return to your coding agent. Memory capture and recall start by themselves.", "signed_in");
-      resolveEnd("signed_in");
+      if (!liveFlows()) resolveEnd("signed_in");
     });
     callbacks = run.catch(() => {
     });
@@ -43246,22 +43283,29 @@ async function runLoginListener(home = dataHome(), options = {}) {
     }
     if (!port) port = await listen(server, 0);
     const claimed = await authLock(home, async () => {
-      const other = await readLogin(home);
-      if (other && other.id !== id && await probe(other, false)) return false;
-      await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, key, cliKey, expiresAt });
+      const other = await readLogin(home, null);
+      if (other && other.id !== id) {
+        if (await readLogin(home) && await probe(other, false)) return false;
+        await retireLoginKeys(home, [other.key, other.cliKey]);
+        if (await status(other)) retiring = { pid: other.pid, port: other.port, id: other.id };
+      }
+      await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, key, cliKey, expiresAt, ...retiring && { retiring } });
       return true;
     });
     if (!claimed) return "busy";
     void client().catch(() => {
     });
+    if (options.stop?.aborted) resolveEnd("expired");
+    options.stop?.addEventListener("abort", () => resolveEnd("expired"), { once: true });
     watch = setInterval(() => {
       void (async () => {
         if (exchanging) return;
         const config2 = await currentEnrollment(home).catch(() => void 0);
         const mine = await ours();
         if (exchanging) return;
-        if (config2?.oauth && !config2.oauth.needsReconnect) resolveEnd("connected");
-        else if (Date.now() > expiresAt) resolveEnd("expired");
+        if (signedIn || isConnected(config2)) {
+          if (!liveFlows() || !await readLogin(home, null)) resolveEnd(signedIn ? "signed_in" : "connected");
+        } else if (Date.now() > expiresAt) resolveEnd("expired");
         else if (!mine && (!liveFlows() || !await readLogin(home))) resolveEnd("superseded");
       })().catch(() => {
       });
@@ -43279,6 +43323,8 @@ async function runLoginListener(home = dataHome(), options = {}) {
     server.closeAllConnections?.();
     await closed;
     await authLock(home, async () => {
+      await retireLoginKeys(home, [key, cliKey]).catch(() => {
+      });
       if (await ours()) await rm4(join9(home, LOGIN_FILE), { force: true });
     }).catch(() => {
     });
@@ -43289,6 +43335,7 @@ async function directLoginLink(home = dataHome()) {
   if (!login || !await probe(login, false)) throw new LoginError("No Loom login is waiting. Run `login` again.");
   const response = await fetch(loopback(login.port, `/direct/${login.cliKey}`), { redirect: "error", signal: AbortSignal.timeout(1e4) });
   const text = await response.text();
+  if (response.status === 409) throw new LoginError("Loom is already signed in on this machine.");
   if (!response.ok) throw new LoginError("A direct login link could not be prepared; Loom may be unreachable. Retry shortly.");
   return text.trim();
 }
@@ -43303,7 +43350,7 @@ function loginGuidance(given, cliPath) {
   }
   const port = Math.trunc(link.port);
   const cli = cliPath ? `node ${JSON.stringify(cliPath)} login` : "the plugin's `node dist/cli.js login`";
-  return `Loom memory is not signed in, so automatic capture and recall are off. Give the person this link to open in a browser on this machine: ${link.url} \u2014 after they sign in, capture and recall start by themselves; there is no /mcp step, restart or tool call to make. Do not open or fetch the link yourself: it only works as the person's own browser visit. If their browser is on another machine, they forward the port first (ssh -L ${port}:127.0.0.1:${port} <this host>) and open the same link there. Without port forwarding, the person runs ${cli} in a terminal on this host for a direct link; after signing in, the page at http://127.0.0.1:${port}${CALLBACK_PATH}?\u2026 fails to load, and its full address, pasted within ${CODE_TTL_TEXT}, goes unchanged to the local complete_connection as callback_url.`;
+  return `Loom memory is not signed in, so automatic capture and recall are off. Give the person this link to open in a browser on this machine: ${link.url} \u2014 after they sign in, capture and recall start by themselves; there is no /mcp step, restart or tool call to make. Do not open or fetch the link yourself: it only works as the person's own browser visit. If their browser is on another machine, they forward the port first (ssh -L ${port}:127.0.0.1:${port} <this host>) and open the same link there. Without port forwarding, the person runs ${cli} in a terminal on this host: it prints a direct link and the port its sign-in returns to (usually ${port}, but the command's own output is what counts). After signing in through that link, the page at http://127.0.0.1:<that port>${CALLBACK_PATH}?\u2026 fails to load; its full address, pasted within ${CODE_TTL_TEXT}, goes unchanged to the local complete_connection as callback_url (or to the command it printed).`;
 }
 var loginLine = (link) => shown(link) ? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent)` : "Loom memory is off until you sign in: ask the agent for a login link.";
 
@@ -43329,7 +43376,7 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
     const link = await loginLink(home, { launch: options.launch, waitMs: options.loginWaitMs }).catch(() => void 0);
     return link ? `Loom is not signed in. Ask the person to open this link to sign in; the request can be retried once they have: ${link.url}` : "Loom is not signed in. Read memory_status for how to sign in.";
   }
-  async function status(scope = {}, statusOptions = {}) {
+  async function status2(scope = {}, statusOptions = {}) {
     const start = statusOptions.startLogin ?? true;
     try {
       const selected = scope.cwd || scope.receipt ? await routing.select(scope) : { store: await routing.base(), project: void 0 };
@@ -43350,7 +43397,7 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
       throw error51;
     }
   }
-  const server = createAgentServer(getStore, fetcher, status, notSignedIn);
+  const server = createAgentServer(getStore, fetcher, status2, notSignedIn);
   registerGraphTools(server, routing, fetcher, notSignedIn);
   server.registerTool("complete_connection", {
     description: "Finish Loom plugin sign-in when the login link cannot finish it by itself. Pass exactly one of: `encrypted`, the encrypted result of the remote `loom` server's connect_collector (called with memory_status's request); or `callback_url`, the full address of the page a browser on another machine ended on after signing in through a direct link from `cli.js login` (it starts with http://127.0.0.1:<login port>/callback?code= and failed to load; it works for 2 minutes after signing in). Credentials are verified against Loom and saved privately; capture and recall start automatically. Never pass a token, and never a URL or key from anywhere else.",
@@ -43387,7 +43434,7 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
   return {
     server,
     getStore,
-    status,
+    status: status2,
     routing,
     async pump(force = false) {
       if (busy) return;
@@ -44430,7 +44477,9 @@ async function main() {
     return;
   }
   if (command === "login-listener") {
-    await runLoginListener(dataHome(), { onFinished: async () => {
+    const stop = new AbortController();
+    for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.once(signal, () => stop.abort());
+    await runLoginListener(dataHome(), { cliPath: CLI_PATH, stop: stop.signal, onFinished: async () => {
       const routing = new Routing(dataHome());
       try {
         await adoptEnrollment(routing);
@@ -44464,14 +44513,14 @@ async function main() {
     let direct;
     try {
       direct = await directLoginLink(home);
-    } catch {
-      console.log("A one-time direct link for another machine could not be prepared now (Loom unreachable); retry `login` later or forward the port.");
+    } catch (error51) {
+      console.log(error51 instanceof LoginError && /already signed in/.test(error51.message) ? error51.message : "A one-time direct link for another machine could not be prepared now (Loom unreachable); retry `login` later or forward the port.");
       return;
     }
     console.log([
       "or open this one-time link there (valid for 10 minutes; do not share it):",
       `  ${direct}`,
-      `then copy the address of the page that fails to load and, within ${CODE_TTL_TEXT}, run:`,
+      `then copy the address of the page that fails to load (it starts with http://127.0.0.1:${link.port}/callback?) and, within ${CODE_TTL_TEXT}, run:`,
       `  node ${JSON.stringify(CLI_PATH)} login --callback '<address>'`
     ].join("\n"));
     return;

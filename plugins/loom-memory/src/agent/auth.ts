@@ -114,7 +114,10 @@ export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>,
 		if (enrollmentUrl(previous) !== url) throw new Error("The Loom configuration changed during sign-in. Open a new login link.");
 		await saveConfig({ ...previous, url, userId, token: tokens.access_token,
 			oauth: { refreshToken: tokens.refresh_token, expiresAt: Date.now() + tokens.expires_in * 1000 } }, home);
-		for (const pending of ["connection.json", "login.json"]) await rm(join(home, pending), { force: true });
+		// The credential is saved: housekeeping that fails now must not turn this into a
+		// reported failure. A pending hand-off request ends here; the browser login's
+		// listener sees the enrollment and winds itself down.
+		await rm(join(home, "connection.json"), { force: true }).catch(() => {});
 	});
 }
 

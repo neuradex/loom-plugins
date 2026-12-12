@@ -7,7 +7,7 @@ import { captureHook, hookLockWaitMs, recallHook, startFinalDrain } from "./hook
 import { sessionOrientation } from "./orientation.js";
 import { readSettings } from "./settings.js";
 import { adoptEnrollment, connectionHook, createRuntime, mergeHookOutput } from "./runtime.js";
-import { CODE_TTL_TEXT, detachedListener, directLoginLink, finishLoginFromUrl, loginLink, runLoginListener } from "./login.js";
+import { CODE_TTL_TEXT, detachedListener, directLoginLink, finishLoginFromUrl, LoginError, loginLink, runLoginListener } from "./login.js";
 import { currentEnrollment } from "./auth.js";
 import { Routing } from "./routing.js";
 import { createSupervisedServer } from "./supervisor.js";
@@ -36,7 +36,9 @@ async function main(): Promise<void> {
 	}
 	if (command === "login-listener") {
 		// Detached; started by a hook, memory_status or `login`. Prints nothing.
-		await runLoginListener(dataHome(), { onFinished: async () => {
+		const stop = new AbortController();
+		for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.once(signal, () => stop.abort());
+		await runLoginListener(dataHome(), { cliPath: CLI_PATH, stop: stop.signal, onFinished: async () => {
 			const routing = new Routing(dataHome());
 			try { await adoptEnrollment(routing); } finally { routing.close(); }
 		} });
@@ -60,10 +62,14 @@ async function main(): Promise<void> {
 			`  ssh -L ${link.port}:127.0.0.1:${link.port} <this host>`].join("\n"));
 		let direct: string;
 		try { direct = await directLoginLink(home); }
-		catch { console.log("A one-time direct link for another machine could not be prepared now (Loom unreachable); retry `login` later or forward the port."); return; }
+		catch (error) {
+			console.log(error instanceof LoginError && /already signed in/.test(error.message) ? error.message
+				: "A one-time direct link for another machine could not be prepared now (Loom unreachable); retry `login` later or forward the port.");
+			return;
+		}
 		console.log([
 			"or open this one-time link there (valid for 10 minutes; do not share it):", `  ${direct}`,
-			`then copy the address of the page that fails to load and, within ${CODE_TTL_TEXT}, run:`,
+			`then copy the address of the page that fails to load (it starts with http://127.0.0.1:${link.port}/callback?) and, within ${CODE_TTL_TEXT}, run:`,
 			`  node ${JSON.stringify(CLI_PATH)} login --callback '<address>'`,
 		].join("\n"));
 		return;
