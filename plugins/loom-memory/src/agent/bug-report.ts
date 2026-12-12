@@ -5,9 +5,10 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { accessToken } from "./auth.js";
 import type { Scope } from "./routing.js";
+import { REDACTED } from "./redact.js";
 import type { Store } from "./store.js";
 
-const VERSION = "0.4.4";
+const VERSION = "0.4.5";
 const MAX_TRANSCRIPT_BYTES = 1536 * 1024;
 const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
 const scopeArgs = {
@@ -19,17 +20,19 @@ interface Draft { payload: string; state: string; result: string | null; expires
 
 // Like the CLI reporter, preserve protocol/tool evidence and redact credentials only.
 function scrub(text: string, store: Store): { text: string; redactions: number } {
-	let redactions = 0;
-	for (const secret of [store.config.token, store.config.oauth?.refreshToken]) {
-		if (secret) text = text.split(secret).map((part, index) => { if (index) redactions++; return part; }).join("[redacted]");
-	}
+	// The capture redactor: current, on-disk and retired credentials in every
+	// encoded form, and OAuth-shaped fields in escaped JSON.
+	const count = (value: string) => value.split(REDACTED).length - 1;
+	const before = count(text);
+	text = store.redactor().text(text);
+	let redactions = count(text) - before;
 	for (const pattern of [
 		/\bloom_sk_[A-Za-z0-9_-]{8,}/g, /\bsk-[A-Za-z0-9_-]{16,}/g,
 		/\bgh[pousr]_[A-Za-z0-9]{16,}/g, /\bxox[abprs]-[A-Za-z0-9-]{10,}/g,
 		/\bAKIA[0-9A-Z]{16}\b/g, /\bAIza[0-9A-Za-z_-]{20,}/g,
 		/\bBearer\s+[A-Za-z0-9._-]{8,}/gi,
 		/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
-	]) text = text.replace(pattern, () => { redactions++; return "[redacted]"; });
+	]) text = text.replace(pattern, () => { redactions++; return REDACTED; });
 	return { text, redactions };
 }
 

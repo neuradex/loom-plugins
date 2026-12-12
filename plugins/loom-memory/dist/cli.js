@@ -15032,80 +15032,1517 @@ var require_cross_spawn = __commonJS({
   }
 });
 
-// plugins/loom-memory/src/agent/capture-lock.ts
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { randomUUID } from "node:crypto";
-var DEFAULT_WAIT_MS = 12e3;
-var STALE_HOLD_MS = 12e4;
-var UNPUBLISHED_GRACE_MS = 3e4;
-function alive(pid) {
+// plugins/loom-memory/src/agent/auth.ts
+import { mkdir as mkdir2, readFile as readFile2, rm as rm2, stat } from "node:fs/promises";
+import { join as join2 } from "node:path";
+import { randomBytes } from "node:crypto";
+
+// node_modules/jose/dist/webapi/lib/buffer_utils.js
+var encoder = new TextEncoder();
+var decoder = new TextDecoder();
+var MAX_INT32 = 2 ** 32;
+function concat(...buffers) {
+  const size = buffers.reduce((acc, { length }) => acc + length, 0);
+  const buf = new Uint8Array(size);
+  let i = 0;
+  for (const buffer of buffers) {
+    buf.set(buffer, i);
+    i += buffer.length;
+  }
+  return buf;
+}
+function writeUInt32BE(buf, value, offset) {
+  if (value < 0 || value >= MAX_INT32) {
+    throw new RangeError(`value must be >= 0 and <= ${MAX_INT32 - 1}. Received ${value}`);
+  }
+  buf.set([value >>> 24, value >>> 16, value >>> 8, value & 255], offset);
+}
+function uint64be(value) {
+  const high = Math.floor(value / MAX_INT32);
+  const low = value % MAX_INT32;
+  const buf = new Uint8Array(8);
+  writeUInt32BE(buf, high, 0);
+  writeUInt32BE(buf, low, 4);
+  return buf;
+}
+function uint32be(value) {
+  const buf = new Uint8Array(4);
+  writeUInt32BE(buf, value);
+  return buf;
+}
+function encode(string4) {
+  const bytes = new Uint8Array(string4.length);
+  for (let i = 0; i < string4.length; i++) {
+    const code = string4.charCodeAt(i);
+    if (code > 127) {
+      throw new TypeError("non-ASCII string encountered in encode()");
+    }
+    bytes[i] = code;
+  }
+  return bytes;
+}
+
+// node_modules/jose/dist/webapi/lib/base64.js
+function encodeBase64(input) {
+  if (Uint8Array.prototype.toBase64) {
+    return input.toBase64();
+  }
+  const CHUNK_SIZE = 32768;
+  const arr = [];
+  for (let i = 0; i < input.length; i += CHUNK_SIZE) {
+    arr.push(String.fromCharCode.apply(null, input.subarray(i, i + CHUNK_SIZE)));
+  }
+  return btoa(arr.join(""));
+}
+function decodeBase64(encoded) {
+  if (Uint8Array.fromBase64) {
+    return Uint8Array.fromBase64(encoded);
+  }
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+// node_modules/jose/dist/webapi/util/base64url.js
+function decode(input) {
+  if (Uint8Array.fromBase64) {
+    return Uint8Array.fromBase64(typeof input === "string" ? input : decoder.decode(input), {
+      alphabet: "base64url"
+    });
+  }
+  let encoded = input;
+  if (encoded instanceof Uint8Array) {
+    encoded = decoder.decode(encoded);
+  }
+  encoded = encoded.replace(/-/g, "+").replace(/_/g, "/");
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error51) {
-    return error51.code !== "ESRCH";
+    return decodeBase64(encoded);
+  } catch {
+    throw new TypeError("The input to be decoded is not correctly encoded.");
   }
 }
-async function evictIfStale(path) {
-  let info;
-  try {
-    info = await stat(path);
-  } catch {
-    return true;
+function encode2(input) {
+  let unencoded = input;
+  if (typeof unencoded === "string") {
+    unencoded = encoder.encode(unencoded);
   }
-  const age = Date.now() - info.mtimeMs;
-  const pid = Number(await readFile(join(path, "pid"), "utf8").catch(() => ""));
-  const published = Number.isInteger(pid) && pid > 0;
-  if (published ? alive(pid) && age <= STALE_HOLD_MS : age <= UNPUBLISHED_GRACE_MS) return false;
-  const again = await stat(path).catch(() => void 0);
-  if (!again || again.ino !== info.ino) return true;
-  const tomb = `${path}.${randomUUID()}.evicted`;
-  try {
-    await rename(path, tomb);
-  } catch {
-    return true;
+  if (Uint8Array.prototype.toBase64) {
+    return unencoded.toBase64({ alphabet: "base64url", omitPadding: true });
   }
-  await rm(tomb, { recursive: true, force: true });
-  return true;
+  return encodeBase64(unencoded).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 }
-async function captureLock(home, fn, options = {}) {
-  const path = join(home, "capture.lock");
-  const owner = randomUUID();
-  const deadline = Date.now() + (options.waitMs ?? DEFAULT_WAIT_MS);
-  await mkdir(home, { recursive: true, mode: 448 });
-  for (; ; ) {
-    try {
-      await mkdir(path, { mode: 448 });
-    } catch (error51) {
-      if (error51.code !== "EEXIST") throw error51;
-      if (await evictIfStale(path)) continue;
-      if (Date.now() >= deadline) throw new Error("Loom capture is busy. Retry shortly; the queue and graph are retained.");
-      await new Promise((done) => setTimeout(done, 25));
+
+// node_modules/jose/dist/webapi/lib/crypto_key.js
+var unusable = (name, prop = "algorithm.name") => new TypeError(`CryptoKey does not support this operation, its ${prop} must be ${name}`);
+var isAlgorithm = (algorithm, name) => algorithm.name === name;
+function getHashLength(hash2) {
+  return parseInt(hash2.name.slice(4), 10);
+}
+function checkHashLength(algorithm, expected) {
+  const actual = getHashLength(algorithm.hash);
+  if (actual !== expected)
+    throw unusable(`SHA-${expected}`, "algorithm.hash");
+}
+function checkUsage(key, usage) {
+  if (usage && !key.usages.includes(usage)) {
+    throw new TypeError(`CryptoKey does not support this operation, its usages must include ${usage}.`);
+  }
+}
+function checkEncCryptoKey(key, alg, usage) {
+  switch (alg) {
+    case "A128GCM":
+    case "A192GCM":
+    case "A256GCM": {
+      if (!isAlgorithm(key.algorithm, "AES-GCM"))
+        throw unusable("AES-GCM");
+      const expected = parseInt(alg.slice(1, 4), 10);
+      const actual = key.algorithm.length;
+      if (actual !== expected)
+        throw unusable(expected, "algorithm.length");
+      break;
+    }
+    case "A128KW":
+    case "A192KW":
+    case "A256KW": {
+      if (!isAlgorithm(key.algorithm, "AES-KW"))
+        throw unusable("AES-KW");
+      const expected = parseInt(alg.slice(1, 4), 10);
+      const actual = key.algorithm.length;
+      if (actual !== expected)
+        throw unusable(expected, "algorithm.length");
+      break;
+    }
+    case "ECDH": {
+      switch (key.algorithm.name) {
+        case "ECDH":
+        case "X25519":
+          break;
+        default:
+          throw unusable("ECDH or X25519");
+      }
+      break;
+    }
+    case "PBES2-HS256+A128KW":
+    case "PBES2-HS384+A192KW":
+    case "PBES2-HS512+A256KW":
+      if (!isAlgorithm(key.algorithm, "PBKDF2"))
+        throw unusable("PBKDF2");
+      break;
+    case "RSA-OAEP":
+    case "RSA-OAEP-256":
+    case "RSA-OAEP-384":
+    case "RSA-OAEP-512": {
+      if (!isAlgorithm(key.algorithm, "RSA-OAEP"))
+        throw unusable("RSA-OAEP");
+      checkHashLength(key.algorithm, parseInt(alg.slice(9), 10) || 1);
+      break;
+    }
+    default:
+      throw new TypeError("CryptoKey does not support this operation");
+  }
+  checkUsage(key, usage);
+}
+
+// node_modules/jose/dist/webapi/lib/invalid_key_input.js
+function message(msg, actual, ...types) {
+  types = types.filter(Boolean);
+  if (types.length > 2) {
+    const last = types.pop();
+    msg += `one of type ${types.join(", ")}, or ${last}.`;
+  } else if (types.length === 2) {
+    msg += `one of type ${types[0]} or ${types[1]}.`;
+  } else {
+    msg += `of type ${types[0]}.`;
+  }
+  if (actual == null) {
+    msg += ` Received ${actual}`;
+  } else if (typeof actual === "function" && actual.name) {
+    msg += ` Received function ${actual.name}`;
+  } else if (typeof actual === "object" && actual != null) {
+    if (actual.constructor?.name) {
+      msg += ` Received an instance of ${actual.constructor.name}`;
+    }
+  }
+  return msg;
+}
+var invalidKeyInput = (actual, ...types) => message("Key must be ", actual, ...types);
+var withAlg = (alg, actual, ...types) => message(`Key for the ${alg} algorithm must be `, actual, ...types);
+
+// node_modules/jose/dist/webapi/util/errors.js
+var JOSEError = class extends Error {
+  static code = "ERR_JOSE_GENERIC";
+  code = "ERR_JOSE_GENERIC";
+  constructor(message2, options) {
+    super(message2, options);
+    this.name = this.constructor.name;
+    Error.captureStackTrace?.(this, this.constructor);
+  }
+};
+var JOSEAlgNotAllowed = class extends JOSEError {
+  static code = "ERR_JOSE_ALG_NOT_ALLOWED";
+  code = "ERR_JOSE_ALG_NOT_ALLOWED";
+};
+var JOSENotSupported = class extends JOSEError {
+  static code = "ERR_JOSE_NOT_SUPPORTED";
+  code = "ERR_JOSE_NOT_SUPPORTED";
+};
+var JWEDecryptionFailed = class extends JOSEError {
+  static code = "ERR_JWE_DECRYPTION_FAILED";
+  code = "ERR_JWE_DECRYPTION_FAILED";
+  constructor(message2 = "decryption operation failed", options) {
+    super(message2, options);
+  }
+};
+var JWEInvalid = class extends JOSEError {
+  static code = "ERR_JWE_INVALID";
+  code = "ERR_JWE_INVALID";
+};
+var JWTInvalid = class extends JOSEError {
+  static code = "ERR_JWT_INVALID";
+  code = "ERR_JWT_INVALID";
+};
+
+// node_modules/jose/dist/webapi/lib/is_key_like.js
+function assertCryptoKey(key) {
+  if (!isCryptoKey(key)) {
+    throw new Error("CryptoKey instance expected");
+  }
+}
+var isCryptoKey = (key) => {
+  if (key?.[Symbol.toStringTag] === "CryptoKey")
+    return true;
+  try {
+    return key instanceof CryptoKey;
+  } catch {
+    return false;
+  }
+};
+var isKeyObject = (key) => key?.[Symbol.toStringTag] === "KeyObject";
+var isKeyLike = (key) => isCryptoKey(key) || isKeyObject(key);
+
+// node_modules/jose/dist/webapi/lib/content_encryption.js
+function cekLength(alg) {
+  switch (alg) {
+    case "A128GCM":
+      return 128;
+    case "A192GCM":
+      return 192;
+    case "A256GCM":
+    case "A128CBC-HS256":
+      return 256;
+    case "A192CBC-HS384":
+      return 384;
+    case "A256CBC-HS512":
+      return 512;
+    default:
+      throw new JOSENotSupported(`Unsupported JWE Algorithm: ${alg}`);
+  }
+}
+var generateCek = (alg) => crypto.getRandomValues(new Uint8Array(cekLength(alg) >> 3));
+function checkCekLength(cek, expected) {
+  const actual = cek.byteLength << 3;
+  if (actual !== expected) {
+    throw new JWEInvalid(`Invalid Content Encryption Key length. Expected ${expected} bits, got ${actual} bits`);
+  }
+}
+function ivBitLength(alg) {
+  switch (alg) {
+    case "A128GCM":
+    case "A128GCMKW":
+    case "A192GCM":
+    case "A192GCMKW":
+    case "A256GCM":
+    case "A256GCMKW":
+      return 96;
+    case "A128CBC-HS256":
+    case "A192CBC-HS384":
+    case "A256CBC-HS512":
+      return 128;
+    default:
+      throw new JOSENotSupported(`Unsupported JWE Algorithm: ${alg}`);
+  }
+}
+function checkIvLength(enc, iv) {
+  if (iv.length << 3 !== ivBitLength(enc)) {
+    throw new JWEInvalid("Invalid Initialization Vector length");
+  }
+}
+async function cbcKeySetup(enc, cek, usage) {
+  if (!(cek instanceof Uint8Array)) {
+    throw new TypeError(invalidKeyInput(cek, "Uint8Array"));
+  }
+  const keySize = parseInt(enc.slice(1, 4), 10);
+  const encKey = await crypto.subtle.importKey("raw", cek.subarray(keySize >> 3), "AES-CBC", false, [usage]);
+  const macKey = await crypto.subtle.importKey("raw", cek.subarray(0, keySize >> 3), {
+    hash: `SHA-${keySize << 1}`,
+    name: "HMAC"
+  }, false, ["sign"]);
+  return { encKey, macKey, keySize };
+}
+async function cbcHmacTag(macKey, macData, keySize) {
+  return new Uint8Array((await crypto.subtle.sign("HMAC", macKey, macData)).slice(0, keySize >> 3));
+}
+async function timingSafeEqual(a, b) {
+  if (!(a instanceof Uint8Array)) {
+    throw new TypeError("First argument must be a buffer");
+  }
+  if (!(b instanceof Uint8Array)) {
+    throw new TypeError("Second argument must be a buffer");
+  }
+  const algorithm = { name: "HMAC", hash: "SHA-256" };
+  const key = await crypto.subtle.generateKey(algorithm, false, ["sign"]);
+  const aHmac = new Uint8Array(await crypto.subtle.sign(algorithm, key, a));
+  const bHmac = new Uint8Array(await crypto.subtle.sign(algorithm, key, b));
+  let out = 0;
+  let i = -1;
+  while (++i < 32) {
+    out |= aHmac[i] ^ bHmac[i];
+  }
+  return out === 0;
+}
+async function cbcDecrypt(enc, cek, ciphertext, iv, tag2, aad) {
+  const { encKey, macKey, keySize } = await cbcKeySetup(enc, cek, "decrypt");
+  const macData = concat(aad, iv, ciphertext, uint64be(aad.length << 3));
+  const expectedTag = await cbcHmacTag(macKey, macData, keySize);
+  let macCheckPassed;
+  try {
+    macCheckPassed = await timingSafeEqual(tag2, expectedTag);
+  } catch {
+  }
+  if (!macCheckPassed) {
+    throw new JWEDecryptionFailed();
+  }
+  let plaintext;
+  try {
+    plaintext = new Uint8Array(await crypto.subtle.decrypt({ iv, name: "AES-CBC" }, encKey, ciphertext));
+  } catch {
+  }
+  if (!plaintext) {
+    throw new JWEDecryptionFailed();
+  }
+  return plaintext;
+}
+async function gcmDecrypt(enc, cek, ciphertext, iv, tag2, aad) {
+  let encKey;
+  if (cek instanceof Uint8Array) {
+    encKey = await crypto.subtle.importKey("raw", cek, "AES-GCM", false, ["decrypt"]);
+  } else {
+    checkEncCryptoKey(cek, enc, "decrypt");
+    encKey = cek;
+  }
+  try {
+    return new Uint8Array(await crypto.subtle.decrypt({
+      additionalData: aad,
+      iv,
+      name: "AES-GCM",
+      tagLength: 128
+    }, encKey, concat(ciphertext, tag2)));
+  } catch {
+    throw new JWEDecryptionFailed();
+  }
+}
+var unsupportedEnc = "Unsupported JWE Content Encryption Algorithm";
+async function decrypt(enc, cek, ciphertext, iv, tag2, aad) {
+  if (!isCryptoKey(cek) && !(cek instanceof Uint8Array)) {
+    throw new TypeError(invalidKeyInput(cek, "CryptoKey", "KeyObject", "Uint8Array", "JSON Web Key"));
+  }
+  if (!iv) {
+    throw new JWEInvalid("JWE Initialization Vector missing");
+  }
+  if (!tag2) {
+    throw new JWEInvalid("JWE Authentication Tag missing");
+  }
+  checkIvLength(enc, iv);
+  switch (enc) {
+    case "A128CBC-HS256":
+    case "A192CBC-HS384":
+    case "A256CBC-HS512":
+      if (cek instanceof Uint8Array)
+        checkCekLength(cek, parseInt(enc.slice(-3), 10));
+      return cbcDecrypt(enc, cek, ciphertext, iv, tag2, aad);
+    case "A128GCM":
+    case "A192GCM":
+    case "A256GCM":
+      if (cek instanceof Uint8Array)
+        checkCekLength(cek, parseInt(enc.slice(1, 4), 10));
+      return gcmDecrypt(enc, cek, ciphertext, iv, tag2, aad);
+    default:
+      throw new JOSENotSupported(unsupportedEnc);
+  }
+}
+
+// node_modules/jose/dist/webapi/lib/helpers.js
+function decodeBase64url(value, label, ErrorClass) {
+  try {
+    return decode(value);
+  } catch {
+    throw new ErrorClass(`Failed to base64url decode the ${label}`);
+  }
+}
+async function digest(algorithm, data) {
+  const subtleDigest = `SHA-${algorithm.slice(-3)}`;
+  return new Uint8Array(await crypto.subtle.digest(subtleDigest, data));
+}
+
+// node_modules/jose/dist/webapi/lib/type_checks.js
+var isObjectLike = (value) => typeof value === "object" && value !== null;
+function isObject(input) {
+  if (!isObjectLike(input) || Object.prototype.toString.call(input) !== "[object Object]") {
+    return false;
+  }
+  if (Object.getPrototypeOf(input) === null) {
+    return true;
+  }
+  let proto = input;
+  while (Object.getPrototypeOf(proto) !== null) {
+    proto = Object.getPrototypeOf(proto);
+  }
+  return Object.getPrototypeOf(input) === proto;
+}
+function isDisjoint(...headers) {
+  const sources = headers.filter(Boolean);
+  if (sources.length === 0 || sources.length === 1) {
+    return true;
+  }
+  let acc;
+  for (const header of sources) {
+    const parameters = Object.keys(header);
+    if (!acc || acc.size === 0) {
+      acc = new Set(parameters);
       continue;
     }
-    try {
-      await writeFile(join(path, "pid"), String(process.pid));
-      await writeFile(join(path, "owner"), owner);
-    } catch (error51) {
-      await rm(path, { recursive: true, force: true });
-      throw error51;
+    for (const parameter of parameters) {
+      if (acc.has(parameter)) {
+        return false;
+      }
+      acc.add(parameter);
     }
-    break;
   }
-  try {
-    return await fn();
-  } finally {
-    const current = await readFile(join(path, "owner"), "utf8").catch(() => void 0);
-    if (current === owner) await rm(path, { recursive: true, force: true });
+  return true;
+}
+var isJWK = (key) => isObject(key) && typeof key.kty === "string";
+var isPrivateJWK = (key) => key.kty !== "oct" && (key.kty === "AKP" && typeof key.priv === "string" || typeof key.d === "string");
+var isPublicJWK = (key) => key.kty !== "oct" && key.d === void 0 && key.priv === void 0;
+var isSecretJWK = (key) => key.kty === "oct" && typeof key.k === "string";
+
+// node_modules/jose/dist/webapi/lib/aeskw.js
+function checkKeySize(key, alg) {
+  if (key.algorithm.length !== parseInt(alg.slice(1, 4), 10)) {
+    throw new TypeError(`Invalid key size for alg: ${alg}`);
+  }
+}
+function getCryptoKey(key, alg, usage) {
+  if (key instanceof Uint8Array) {
+    return crypto.subtle.importKey("raw", key, "AES-KW", true, [usage]);
+  }
+  checkEncCryptoKey(key, alg, usage);
+  return key;
+}
+async function unwrap(alg, key, encryptedKey) {
+  const cryptoKey = await getCryptoKey(key, alg, "unwrapKey");
+  checkKeySize(cryptoKey, alg);
+  const cryptoKeyCek = await crypto.subtle.unwrapKey("raw", encryptedKey, cryptoKey, "AES-KW", { hash: "SHA-256", name: "HMAC" }, true, ["sign"]);
+  return new Uint8Array(await crypto.subtle.exportKey("raw", cryptoKeyCek));
+}
+
+// node_modules/jose/dist/webapi/lib/ecdhes.js
+function lengthAndInput(input) {
+  return concat(uint32be(input.length), input);
+}
+async function concatKdf(Z, L, OtherInfo) {
+  const dkLen = L >> 3;
+  const hashLen = 32;
+  const reps = Math.ceil(dkLen / hashLen);
+  const dk = new Uint8Array(reps * hashLen);
+  for (let i = 1; i <= reps; i++) {
+    const hashInput = new Uint8Array(4 + Z.length + OtherInfo.length);
+    hashInput.set(uint32be(i), 0);
+    hashInput.set(Z, 4);
+    hashInput.set(OtherInfo, 4 + Z.length);
+    const hashResult = await digest("sha256", hashInput);
+    dk.set(hashResult, (i - 1) * hashLen);
+  }
+  return dk.slice(0, dkLen);
+}
+async function deriveKey(publicKey, privateKey, algorithm, keyLength, apu = new Uint8Array(), apv = new Uint8Array()) {
+  checkEncCryptoKey(publicKey, "ECDH");
+  checkEncCryptoKey(privateKey, "ECDH", "deriveBits");
+  const algorithmID = lengthAndInput(encode(algorithm));
+  const partyUInfo = lengthAndInput(apu);
+  const partyVInfo = lengthAndInput(apv);
+  const suppPubInfo = uint32be(keyLength);
+  const suppPrivInfo = new Uint8Array();
+  const otherInfo = concat(algorithmID, partyUInfo, partyVInfo, suppPubInfo, suppPrivInfo);
+  const Z = new Uint8Array(await crypto.subtle.deriveBits({
+    name: publicKey.algorithm.name,
+    public: publicKey
+  }, privateKey, getEcdhBitLength(publicKey)));
+  return concatKdf(Z, keyLength, otherInfo);
+}
+function getEcdhBitLength(publicKey) {
+  if (publicKey.algorithm.name === "X25519") {
+    return 256;
+  }
+  return Math.ceil(parseInt(publicKey.algorithm.namedCurve.slice(-3), 10) / 8) << 3;
+}
+function allowed(key) {
+  switch (key.algorithm.namedCurve) {
+    case "P-256":
+    case "P-384":
+    case "P-521":
+      return true;
+    default:
+      return key.algorithm.name === "X25519";
   }
 }
 
-// plugins/loom-memory/src/agent/cli.ts
-import { fileURLToPath } from "node:url";
+// node_modules/jose/dist/webapi/lib/pbes2kw.js
+function getCryptoKey2(key, alg) {
+  if (key instanceof Uint8Array) {
+    return crypto.subtle.importKey("raw", key, "PBKDF2", false, [
+      "deriveBits"
+    ]);
+  }
+  checkEncCryptoKey(key, alg, "deriveBits");
+  return key;
+}
+var concatSalt = (alg, p2sInput) => concat(encode(alg), Uint8Array.of(0), p2sInput);
+async function deriveKey2(p2s, alg, p2c, key) {
+  if (!(p2s instanceof Uint8Array) || p2s.length < 8) {
+    throw new JWEInvalid("PBES2 Salt Input must be 8 or more octets");
+  }
+  if (!Number.isSafeInteger(p2c) || Math.sign(p2c) !== 1) {
+    throw new JWEInvalid("PBES2 Count Input must be a positive integer");
+  }
+  const salt = concatSalt(alg, p2s);
+  const keylen = parseInt(alg.slice(13, 16), 10);
+  const subtleAlg = {
+    hash: `SHA-${alg.slice(8, 11)}`,
+    iterations: p2c,
+    name: "PBKDF2",
+    salt
+  };
+  const cryptoKey = await getCryptoKey2(key, alg);
+  return new Uint8Array(await crypto.subtle.deriveBits(subtleAlg, cryptoKey, keylen));
+}
+async function unwrap2(alg, key, encryptedKey, p2c, p2s) {
+  const derived = await deriveKey2(p2s, alg, p2c, key);
+  return unwrap(alg.slice(-6), derived, encryptedKey);
+}
 
-// node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js
-import process3 from "node:process";
+// node_modules/jose/dist/webapi/lib/signing.js
+function checkKeyLength(alg, key) {
+  if (alg.startsWith("RS") || alg.startsWith("PS")) {
+    const { modulusLength } = key.algorithm;
+    if (typeof modulusLength !== "number" || modulusLength < 2048) {
+      throw new TypeError(`${alg} requires key modulusLength to be 2048 bits or larger`);
+    }
+  }
+}
+
+// node_modules/jose/dist/webapi/lib/rsaes.js
+var subtleAlgorithm = (alg) => {
+  switch (alg) {
+    case "RSA-OAEP":
+    case "RSA-OAEP-256":
+    case "RSA-OAEP-384":
+    case "RSA-OAEP-512":
+      return "RSA-OAEP";
+    default:
+      throw new JOSENotSupported(`alg ${alg} is not supported either by JOSE or your javascript runtime`);
+  }
+};
+async function decrypt2(alg, key, encryptedKey) {
+  checkEncCryptoKey(key, alg, "decrypt");
+  checkKeyLength(alg, key);
+  return new Uint8Array(await crypto.subtle.decrypt(subtleAlgorithm(alg), key, encryptedKey));
+}
+
+// node_modules/jose/dist/webapi/lib/jwk_to_key.js
+var unsupportedAlg = 'Invalid or unsupported JWK "alg" (Algorithm) Parameter value';
+function subtleMapping(jwk) {
+  let algorithm;
+  let keyUsages;
+  switch (jwk.kty) {
+    case "AKP": {
+      switch (jwk.alg) {
+        case "ML-DSA-44":
+        case "ML-DSA-65":
+        case "ML-DSA-87":
+          algorithm = { name: jwk.alg };
+          keyUsages = jwk.priv ? ["sign"] : ["verify"];
+          break;
+        default:
+          throw new JOSENotSupported(unsupportedAlg);
+      }
+      break;
+    }
+    case "RSA": {
+      switch (jwk.alg) {
+        case "PS256":
+        case "PS384":
+        case "PS512":
+          algorithm = { name: "RSA-PSS", hash: `SHA-${jwk.alg.slice(-3)}` };
+          keyUsages = jwk.d ? ["sign"] : ["verify"];
+          break;
+        case "RS256":
+        case "RS384":
+        case "RS512":
+          algorithm = { name: "RSASSA-PKCS1-v1_5", hash: `SHA-${jwk.alg.slice(-3)}` };
+          keyUsages = jwk.d ? ["sign"] : ["verify"];
+          break;
+        case "RSA-OAEP":
+        case "RSA-OAEP-256":
+        case "RSA-OAEP-384":
+        case "RSA-OAEP-512":
+          algorithm = {
+            name: "RSA-OAEP",
+            hash: `SHA-${parseInt(jwk.alg.slice(-3), 10) || 1}`
+          };
+          keyUsages = jwk.d ? ["decrypt", "unwrapKey"] : ["encrypt", "wrapKey"];
+          break;
+        default:
+          throw new JOSENotSupported(unsupportedAlg);
+      }
+      break;
+    }
+    case "EC": {
+      switch (jwk.alg) {
+        case "ES256":
+        case "ES384":
+        case "ES512":
+          algorithm = {
+            name: "ECDSA",
+            namedCurve: { ES256: "P-256", ES384: "P-384", ES512: "P-521" }[jwk.alg]
+          };
+          keyUsages = jwk.d ? ["sign"] : ["verify"];
+          break;
+        case "ECDH-ES":
+        case "ECDH-ES+A128KW":
+        case "ECDH-ES+A192KW":
+        case "ECDH-ES+A256KW":
+          algorithm = { name: "ECDH", namedCurve: jwk.crv };
+          keyUsages = jwk.d ? ["deriveBits"] : [];
+          break;
+        default:
+          throw new JOSENotSupported(unsupportedAlg);
+      }
+      break;
+    }
+    case "OKP": {
+      switch (jwk.alg) {
+        case "Ed25519":
+        case "EdDSA":
+          algorithm = { name: "Ed25519" };
+          keyUsages = jwk.d ? ["sign"] : ["verify"];
+          break;
+        case "ECDH-ES":
+        case "ECDH-ES+A128KW":
+        case "ECDH-ES+A192KW":
+        case "ECDH-ES+A256KW":
+          algorithm = { name: jwk.crv };
+          keyUsages = jwk.d ? ["deriveBits"] : [];
+          break;
+        default:
+          throw new JOSENotSupported(unsupportedAlg);
+      }
+      break;
+    }
+    default:
+      throw new JOSENotSupported('Invalid or unsupported JWK "kty" (Key Type) Parameter value');
+  }
+  return { algorithm, keyUsages };
+}
+async function jwkToKey(jwk) {
+  if (!jwk.alg) {
+    throw new TypeError('"alg" argument is required when "jwk.alg" is not present');
+  }
+  const { algorithm, keyUsages } = subtleMapping(jwk);
+  const keyData = { ...jwk };
+  if (keyData.kty !== "AKP") {
+    delete keyData.alg;
+  }
+  delete keyData.use;
+  return crypto.subtle.importKey("jwk", keyData, algorithm, jwk.ext ?? (jwk.d || jwk.priv ? false : true), jwk.key_ops ?? keyUsages);
+}
+
+// node_modules/jose/dist/webapi/lib/normalize_key.js
+var unusableForAlg = "given KeyObject instance cannot be used for this algorithm";
+var cache;
+var handleJWK = async (key, jwk, alg, freeze = false) => {
+  cache ||= /* @__PURE__ */ new WeakMap();
+  let cached2 = cache.get(key);
+  if (cached2?.[alg]) {
+    return cached2[alg];
+  }
+  const cryptoKey = await jwkToKey({ ...jwk, alg });
+  if (freeze)
+    Object.freeze(key);
+  if (!cached2) {
+    cache.set(key, { [alg]: cryptoKey });
+  } else {
+    cached2[alg] = cryptoKey;
+  }
+  return cryptoKey;
+};
+var handleKeyObject = (keyObject, alg) => {
+  cache ||= /* @__PURE__ */ new WeakMap();
+  let cached2 = cache.get(keyObject);
+  if (cached2?.[alg]) {
+    return cached2[alg];
+  }
+  const isPublic = keyObject.type === "public";
+  const extractable = isPublic ? true : false;
+  let cryptoKey;
+  if (keyObject.asymmetricKeyType === "x25519") {
+    switch (alg) {
+      case "ECDH-ES":
+      case "ECDH-ES+A128KW":
+      case "ECDH-ES+A192KW":
+      case "ECDH-ES+A256KW":
+        break;
+      default:
+        throw new TypeError(unusableForAlg);
+    }
+    cryptoKey = keyObject.toCryptoKey(keyObject.asymmetricKeyType, extractable, isPublic ? [] : ["deriveBits"]);
+  }
+  if (keyObject.asymmetricKeyType === "ed25519") {
+    if (alg !== "EdDSA" && alg !== "Ed25519") {
+      throw new TypeError(unusableForAlg);
+    }
+    cryptoKey = keyObject.toCryptoKey(keyObject.asymmetricKeyType, extractable, [
+      isPublic ? "verify" : "sign"
+    ]);
+  }
+  switch (keyObject.asymmetricKeyType) {
+    case "ml-dsa-44":
+    case "ml-dsa-65":
+    case "ml-dsa-87": {
+      if (alg !== keyObject.asymmetricKeyType.toUpperCase()) {
+        throw new TypeError(unusableForAlg);
+      }
+      cryptoKey = keyObject.toCryptoKey(keyObject.asymmetricKeyType, extractable, [
+        isPublic ? "verify" : "sign"
+      ]);
+    }
+  }
+  if (keyObject.asymmetricKeyType === "rsa") {
+    let hash2;
+    switch (alg) {
+      case "RSA-OAEP":
+        hash2 = "SHA-1";
+        break;
+      case "RS256":
+      case "PS256":
+      case "RSA-OAEP-256":
+        hash2 = "SHA-256";
+        break;
+      case "RS384":
+      case "PS384":
+      case "RSA-OAEP-384":
+        hash2 = "SHA-384";
+        break;
+      case "RS512":
+      case "PS512":
+      case "RSA-OAEP-512":
+        hash2 = "SHA-512";
+        break;
+      default:
+        throw new TypeError(unusableForAlg);
+    }
+    if (alg.startsWith("RSA-OAEP")) {
+      return keyObject.toCryptoKey({
+        name: "RSA-OAEP",
+        hash: hash2
+      }, extractable, isPublic ? ["encrypt"] : ["decrypt"]);
+    }
+    cryptoKey = keyObject.toCryptoKey({
+      name: alg.startsWith("PS") ? "RSA-PSS" : "RSASSA-PKCS1-v1_5",
+      hash: hash2
+    }, extractable, [isPublic ? "verify" : "sign"]);
+  }
+  if (keyObject.asymmetricKeyType === "ec") {
+    const nist = /* @__PURE__ */ new Map([
+      ["prime256v1", "P-256"],
+      ["secp384r1", "P-384"],
+      ["secp521r1", "P-521"]
+    ]);
+    const namedCurve = nist.get(keyObject.asymmetricKeyDetails?.namedCurve);
+    if (!namedCurve) {
+      throw new TypeError(unusableForAlg);
+    }
+    const expectedCurve = { ES256: "P-256", ES384: "P-384", ES512: "P-521" };
+    if (expectedCurve[alg] && namedCurve === expectedCurve[alg]) {
+      cryptoKey = keyObject.toCryptoKey({
+        name: "ECDSA",
+        namedCurve
+      }, extractable, [isPublic ? "verify" : "sign"]);
+    }
+    if (alg.startsWith("ECDH-ES")) {
+      cryptoKey = keyObject.toCryptoKey({
+        name: "ECDH",
+        namedCurve
+      }, extractable, isPublic ? [] : ["deriveBits"]);
+    }
+  }
+  if (!cryptoKey) {
+    throw new TypeError(unusableForAlg);
+  }
+  if (!cached2) {
+    cache.set(keyObject, { [alg]: cryptoKey });
+  } else {
+    cached2[alg] = cryptoKey;
+  }
+  return cryptoKey;
+};
+async function normalizeKey(key, alg) {
+  if (key instanceof Uint8Array) {
+    return key;
+  }
+  if (isCryptoKey(key)) {
+    return key;
+  }
+  if (isKeyObject(key)) {
+    if (key.type === "secret") {
+      return key.export();
+    }
+    if ("toCryptoKey" in key && typeof key.toCryptoKey === "function") {
+      try {
+        return handleKeyObject(key, alg);
+      } catch (err) {
+        if (err instanceof TypeError) {
+          throw err;
+        }
+      }
+    }
+    let jwk = key.export({ format: "jwk" });
+    return handleJWK(key, jwk, alg);
+  }
+  if (isJWK(key)) {
+    if (key.k) {
+      return decode(key.k);
+    }
+    return handleJWK(key, key, alg, true);
+  }
+  throw new Error("unreachable");
+}
+
+// node_modules/jose/dist/webapi/key/import.js
+async function importJWK(jwk, alg, options) {
+  if (!isObject(jwk)) {
+    throw new TypeError("JWK must be an object");
+  }
+  let ext;
+  alg ??= jwk.alg;
+  ext ??= options?.extractable ?? jwk.ext;
+  switch (jwk.kty) {
+    case "oct":
+      if (typeof jwk.k !== "string" || !jwk.k) {
+        throw new TypeError('missing "k" (Key Value) Parameter value');
+      }
+      return decode(jwk.k);
+    case "RSA":
+      if ("oth" in jwk && jwk.oth !== void 0) {
+        throw new JOSENotSupported('RSA JWK "oth" (Other Primes Info) Parameter value is not supported');
+      }
+      return jwkToKey({ ...jwk, alg, ext });
+    case "AKP": {
+      if (typeof jwk.alg !== "string" || !jwk.alg) {
+        throw new TypeError('missing "alg" (Algorithm) Parameter value');
+      }
+      if (alg !== void 0 && alg !== jwk.alg) {
+        throw new TypeError("JWK alg and alg option value mismatch");
+      }
+      return jwkToKey({ ...jwk, ext });
+    }
+    case "EC":
+    case "OKP":
+      return jwkToKey({ ...jwk, alg, ext });
+    default:
+      throw new JOSENotSupported('Unsupported "kty" (Key Type) Parameter value');
+  }
+}
+
+// node_modules/jose/dist/webapi/lib/key_to_jwk.js
+async function keyToJWK(key) {
+  if (isKeyObject(key)) {
+    if (key.type === "secret") {
+      key = key.export();
+    } else {
+      return key.export({ format: "jwk" });
+    }
+  }
+  if (key instanceof Uint8Array) {
+    return {
+      kty: "oct",
+      k: encode2(key)
+    };
+  }
+  if (!isCryptoKey(key)) {
+    throw new TypeError(invalidKeyInput(key, "CryptoKey", "KeyObject", "Uint8Array"));
+  }
+  if (!key.extractable) {
+    throw new TypeError("non-extractable CryptoKey cannot be exported as a JWK");
+  }
+  const { ext, key_ops, alg, use, ...jwk } = await crypto.subtle.exportKey("jwk", key);
+  if (jwk.kty === "AKP") {
+    ;
+    jwk.alg = alg;
+  }
+  return jwk;
+}
+
+// node_modules/jose/dist/webapi/key/export.js
+async function exportJWK(key) {
+  return keyToJWK(key);
+}
+
+// node_modules/jose/dist/webapi/lib/aesgcmkw.js
+async function unwrap3(alg, key, encryptedKey, iv, tag2) {
+  const jweAlgorithm = alg.slice(0, 7);
+  return decrypt(jweAlgorithm, key, encryptedKey, iv, tag2, new Uint8Array());
+}
+
+// node_modules/jose/dist/webapi/lib/key_management.js
+var unsupportedAlgHeader = 'Invalid or unsupported "alg" (JWE Algorithm) header value';
+function assertEncryptedKey(encryptedKey) {
+  if (encryptedKey === void 0)
+    throw new JWEInvalid("JWE Encrypted Key missing");
+}
+async function decryptKeyManagement(alg, key, encryptedKey, joseHeader, options) {
+  switch (alg) {
+    case "dir": {
+      if (encryptedKey !== void 0)
+        throw new JWEInvalid("Encountered unexpected JWE Encrypted Key");
+      return key;
+    }
+    case "ECDH-ES":
+      if (encryptedKey !== void 0)
+        throw new JWEInvalid("Encountered unexpected JWE Encrypted Key");
+    case "ECDH-ES+A128KW":
+    case "ECDH-ES+A192KW":
+    case "ECDH-ES+A256KW": {
+      if (!isObject(joseHeader.epk))
+        throw new JWEInvalid(`JOSE Header "epk" (Ephemeral Public Key) missing or invalid`);
+      assertCryptoKey(key);
+      if (!allowed(key))
+        throw new JOSENotSupported("ECDH with the provided key is not allowed or not supported by your javascript runtime");
+      const epk = await importJWK(joseHeader.epk, alg);
+      assertCryptoKey(epk);
+      let partyUInfo;
+      let partyVInfo;
+      if (joseHeader.apu !== void 0) {
+        if (typeof joseHeader.apu !== "string")
+          throw new JWEInvalid(`JOSE Header "apu" (Agreement PartyUInfo) invalid`);
+        partyUInfo = decodeBase64url(joseHeader.apu, "apu", JWEInvalid);
+      }
+      if (joseHeader.apv !== void 0) {
+        if (typeof joseHeader.apv !== "string")
+          throw new JWEInvalid(`JOSE Header "apv" (Agreement PartyVInfo) invalid`);
+        partyVInfo = decodeBase64url(joseHeader.apv, "apv", JWEInvalid);
+      }
+      const sharedSecret = await deriveKey(epk, key, alg === "ECDH-ES" ? joseHeader.enc : alg, alg === "ECDH-ES" ? cekLength(joseHeader.enc) : parseInt(alg.slice(-5, -2), 10), partyUInfo, partyVInfo);
+      if (alg === "ECDH-ES")
+        return sharedSecret;
+      assertEncryptedKey(encryptedKey);
+      return unwrap(alg.slice(-6), sharedSecret, encryptedKey);
+    }
+    case "RSA-OAEP":
+    case "RSA-OAEP-256":
+    case "RSA-OAEP-384":
+    case "RSA-OAEP-512": {
+      assertEncryptedKey(encryptedKey);
+      assertCryptoKey(key);
+      return decrypt2(alg, key, encryptedKey);
+    }
+    case "PBES2-HS256+A128KW":
+    case "PBES2-HS384+A192KW":
+    case "PBES2-HS512+A256KW": {
+      assertEncryptedKey(encryptedKey);
+      if (typeof joseHeader.p2c !== "number")
+        throw new JWEInvalid(`JOSE Header "p2c" (PBES2 Count) missing or invalid`);
+      const p2cLimit = options?.maxPBES2Count || 1e4;
+      if (joseHeader.p2c > p2cLimit)
+        throw new JWEInvalid(`JOSE Header "p2c" (PBES2 Count) out is of acceptable bounds`);
+      if (typeof joseHeader.p2s !== "string")
+        throw new JWEInvalid(`JOSE Header "p2s" (PBES2 Salt) missing or invalid`);
+      let p2s;
+      p2s = decodeBase64url(joseHeader.p2s, "p2s", JWEInvalid);
+      return unwrap2(alg, key, encryptedKey, joseHeader.p2c, p2s);
+    }
+    case "A128KW":
+    case "A192KW":
+    case "A256KW": {
+      assertEncryptedKey(encryptedKey);
+      return unwrap(alg, key, encryptedKey);
+    }
+    case "A128GCMKW":
+    case "A192GCMKW":
+    case "A256GCMKW": {
+      assertEncryptedKey(encryptedKey);
+      if (typeof joseHeader.iv !== "string")
+        throw new JWEInvalid(`JOSE Header "iv" (Initialization Vector) missing or invalid`);
+      if (typeof joseHeader.tag !== "string")
+        throw new JWEInvalid(`JOSE Header "tag" (Authentication Tag) missing or invalid`);
+      let iv;
+      iv = decodeBase64url(joseHeader.iv, "iv", JWEInvalid);
+      let tag2;
+      tag2 = decodeBase64url(joseHeader.tag, "tag", JWEInvalid);
+      return unwrap3(alg, key, encryptedKey, iv, tag2);
+    }
+    default: {
+      throw new JOSENotSupported(unsupportedAlgHeader);
+    }
+  }
+}
+
+// node_modules/jose/dist/webapi/lib/validate_crit.js
+function validateCrit(Err, recognizedDefault, recognizedOption, protectedHeader, joseHeader) {
+  if (joseHeader.crit !== void 0 && protectedHeader?.crit === void 0) {
+    throw new Err('"crit" (Critical) Header Parameter MUST be integrity protected');
+  }
+  if (!protectedHeader || protectedHeader.crit === void 0) {
+    return /* @__PURE__ */ new Set();
+  }
+  if (!Array.isArray(protectedHeader.crit) || protectedHeader.crit.length === 0 || protectedHeader.crit.some((input) => typeof input !== "string" || input.length === 0)) {
+    throw new Err('"crit" (Critical) Header Parameter MUST be an array of non-empty strings when present');
+  }
+  let recognized;
+  if (recognizedOption !== void 0) {
+    recognized = new Map([...Object.entries(recognizedOption), ...recognizedDefault.entries()]);
+  } else {
+    recognized = recognizedDefault;
+  }
+  for (const parameter of protectedHeader.crit) {
+    if (!recognized.has(parameter)) {
+      throw new JOSENotSupported(`Extension Header Parameter "${parameter}" is not recognized`);
+    }
+    if (joseHeader[parameter] === void 0) {
+      throw new Err(`Extension Header Parameter "${parameter}" is missing`);
+    }
+    if (recognized.get(parameter) && protectedHeader[parameter] === void 0) {
+      throw new Err(`Extension Header Parameter "${parameter}" MUST be integrity protected`);
+    }
+  }
+  return new Set(protectedHeader.crit);
+}
+
+// node_modules/jose/dist/webapi/lib/validate_algorithms.js
+function validateAlgorithms(option, algorithms) {
+  if (algorithms !== void 0 && (!Array.isArray(algorithms) || algorithms.some((s) => typeof s !== "string"))) {
+    throw new TypeError(`"${option}" option must be an array of strings`);
+  }
+  if (!algorithms) {
+    return void 0;
+  }
+  return new Set(algorithms);
+}
+
+// node_modules/jose/dist/webapi/lib/check_key_type.js
+var tag = (key) => key?.[Symbol.toStringTag];
+var jwkMatchesOp = (alg, key, usage) => {
+  if (key.use !== void 0) {
+    let expected;
+    switch (usage) {
+      case "sign":
+      case "verify":
+        expected = "sig";
+        break;
+      case "encrypt":
+      case "decrypt":
+        expected = "enc";
+        break;
+    }
+    if (key.use !== expected) {
+      throw new TypeError(`Invalid key for this operation, its "use" must be "${expected}" when present`);
+    }
+  }
+  if (key.alg !== void 0 && key.alg !== alg) {
+    throw new TypeError(`Invalid key for this operation, its "alg" must be "${alg}" when present`);
+  }
+  if (Array.isArray(key.key_ops)) {
+    let expectedKeyOp;
+    switch (true) {
+      case (usage === "sign" || usage === "verify"):
+      case alg === "dir":
+      case alg.includes("CBC-HS"):
+        expectedKeyOp = usage;
+        break;
+      case alg.startsWith("PBES2"):
+        expectedKeyOp = "deriveBits";
+        break;
+      case /^A\d{3}(?:GCM)?(?:KW)?$/.test(alg):
+        if (!alg.includes("GCM") && alg.endsWith("KW")) {
+          expectedKeyOp = usage === "encrypt" ? "wrapKey" : "unwrapKey";
+        } else {
+          expectedKeyOp = usage;
+        }
+        break;
+      case (usage === "encrypt" && alg.startsWith("RSA")):
+        expectedKeyOp = "wrapKey";
+        break;
+      case usage === "decrypt":
+        expectedKeyOp = alg.startsWith("RSA") ? "unwrapKey" : "deriveBits";
+        break;
+    }
+    if (expectedKeyOp && key.key_ops?.includes?.(expectedKeyOp) === false) {
+      throw new TypeError(`Invalid key for this operation, its "key_ops" must include "${expectedKeyOp}" when present`);
+    }
+  }
+  return true;
+};
+var symmetricTypeCheck = (alg, key, usage) => {
+  if (key instanceof Uint8Array)
+    return;
+  if (isJWK(key)) {
+    if (isSecretJWK(key) && jwkMatchesOp(alg, key, usage))
+      return;
+    throw new TypeError(`JSON Web Key for symmetric algorithms must have JWK "kty" (Key Type) equal to "oct" and the JWK "k" (Key Value) present`);
+  }
+  if (!isKeyLike(key)) {
+    throw new TypeError(withAlg(alg, key, "CryptoKey", "KeyObject", "JSON Web Key", "Uint8Array"));
+  }
+  if (key.type !== "secret") {
+    throw new TypeError(`${tag(key)} instances for symmetric algorithms must be of type "secret"`);
+  }
+};
+var asymmetricTypeCheck = (alg, key, usage) => {
+  if (isJWK(key)) {
+    switch (usage) {
+      case "decrypt":
+      case "sign":
+        if (isPrivateJWK(key) && jwkMatchesOp(alg, key, usage))
+          return;
+        throw new TypeError(`JSON Web Key for this operation must be a private JWK`);
+      case "encrypt":
+      case "verify":
+        if (isPublicJWK(key) && jwkMatchesOp(alg, key, usage))
+          return;
+        throw new TypeError(`JSON Web Key for this operation must be a public JWK`);
+    }
+  }
+  if (!isKeyLike(key)) {
+    throw new TypeError(withAlg(alg, key, "CryptoKey", "KeyObject", "JSON Web Key"));
+  }
+  if (key.type === "secret") {
+    throw new TypeError(`${tag(key)} instances for asymmetric algorithms must not be of type "secret"`);
+  }
+  if (key.type === "public") {
+    switch (usage) {
+      case "sign":
+        throw new TypeError(`${tag(key)} instances for asymmetric algorithm signing must be of type "private"`);
+      case "decrypt":
+        throw new TypeError(`${tag(key)} instances for asymmetric algorithm decryption must be of type "private"`);
+    }
+  }
+  if (key.type === "private") {
+    switch (usage) {
+      case "verify":
+        throw new TypeError(`${tag(key)} instances for asymmetric algorithm verifying must be of type "public"`);
+      case "encrypt":
+        throw new TypeError(`${tag(key)} instances for asymmetric algorithm encryption must be of type "public"`);
+    }
+  }
+};
+function checkKeyType(alg, key, usage) {
+  switch (alg.substring(0, 2)) {
+    case "A1":
+    case "A2":
+    case "di":
+    case "HS":
+    case "PB":
+      symmetricTypeCheck(alg, key, usage);
+      break;
+    default:
+      asymmetricTypeCheck(alg, key, usage);
+  }
+}
+
+// node_modules/jose/dist/webapi/lib/deflate.js
+function supported(name) {
+  if (typeof globalThis[name] === "undefined") {
+    throw new JOSENotSupported(`JWE "zip" (Compression Algorithm) Header Parameter requires the ${name} API.`);
+  }
+}
+async function decompress(input, maxLength) {
+  supported("DecompressionStream");
+  const ds = new DecompressionStream("deflate-raw");
+  const writer = ds.writable.getWriter();
+  writer.write(input).catch(() => {
+  });
+  writer.close().catch(() => {
+  });
+  const chunks = [];
+  let length = 0;
+  const reader = ds.readable.getReader();
+  for (; ; ) {
+    const { value, done } = await reader.read();
+    if (done)
+      break;
+    chunks.push(value);
+    length += value.byteLength;
+    if (maxLength !== Infinity && length > maxLength) {
+      throw new JWEInvalid("Decompressed plaintext exceeded the configured limit");
+    }
+  }
+  return concat(...chunks);
+}
+
+// node_modules/jose/dist/webapi/jwe/flattened/decrypt.js
+async function flattenedDecrypt(jwe, key, options) {
+  if (!isObject(jwe)) {
+    throw new JWEInvalid("Flattened JWE must be an object");
+  }
+  if (jwe.protected === void 0 && jwe.header === void 0 && jwe.unprotected === void 0) {
+    throw new JWEInvalid("JOSE Header missing");
+  }
+  if (jwe.iv !== void 0 && typeof jwe.iv !== "string") {
+    throw new JWEInvalid("JWE Initialization Vector incorrect type");
+  }
+  if (typeof jwe.ciphertext !== "string") {
+    throw new JWEInvalid("JWE Ciphertext missing or incorrect type");
+  }
+  if (jwe.tag !== void 0 && typeof jwe.tag !== "string") {
+    throw new JWEInvalid("JWE Authentication Tag incorrect type");
+  }
+  if (jwe.protected !== void 0 && typeof jwe.protected !== "string") {
+    throw new JWEInvalid("JWE Protected Header incorrect type");
+  }
+  if (jwe.encrypted_key !== void 0 && typeof jwe.encrypted_key !== "string") {
+    throw new JWEInvalid("JWE Encrypted Key incorrect type");
+  }
+  if (jwe.aad !== void 0 && typeof jwe.aad !== "string") {
+    throw new JWEInvalid("JWE AAD incorrect type");
+  }
+  if (jwe.header !== void 0 && !isObject(jwe.header)) {
+    throw new JWEInvalid("JWE Shared Unprotected Header incorrect type");
+  }
+  if (jwe.unprotected !== void 0 && !isObject(jwe.unprotected)) {
+    throw new JWEInvalid("JWE Per-Recipient Unprotected Header incorrect type");
+  }
+  let parsedProt;
+  if (jwe.protected) {
+    try {
+      const protectedHeader2 = decode(jwe.protected);
+      parsedProt = JSON.parse(decoder.decode(protectedHeader2));
+    } catch {
+      throw new JWEInvalid("JWE Protected Header is invalid");
+    }
+  }
+  if (!isDisjoint(parsedProt, jwe.header, jwe.unprotected)) {
+    throw new JWEInvalid("JWE Protected, JWE Unprotected Header, and JWE Per-Recipient Unprotected Header Parameter names must be disjoint");
+  }
+  const joseHeader = {
+    ...parsedProt,
+    ...jwe.header,
+    ...jwe.unprotected
+  };
+  validateCrit(JWEInvalid, /* @__PURE__ */ new Map(), options?.crit, parsedProt, joseHeader);
+  if (joseHeader.zip !== void 0 && joseHeader.zip !== "DEF") {
+    throw new JOSENotSupported('Unsupported JWE "zip" (Compression Algorithm) Header Parameter value.');
+  }
+  if (joseHeader.zip !== void 0 && !parsedProt?.zip) {
+    throw new JWEInvalid('JWE "zip" (Compression Algorithm) Header Parameter MUST be in a protected header.');
+  }
+  const { alg, enc } = joseHeader;
+  if (typeof alg !== "string" || !alg) {
+    throw new JWEInvalid("missing JWE Algorithm (alg) in JWE Header");
+  }
+  if (typeof enc !== "string" || !enc) {
+    throw new JWEInvalid("missing JWE Encryption Algorithm (enc) in JWE Header");
+  }
+  const keyManagementAlgorithms = options && validateAlgorithms("keyManagementAlgorithms", options.keyManagementAlgorithms);
+  const contentEncryptionAlgorithms = options && validateAlgorithms("contentEncryptionAlgorithms", options.contentEncryptionAlgorithms);
+  if (keyManagementAlgorithms && !keyManagementAlgorithms.has(alg) || !keyManagementAlgorithms && alg.startsWith("PBES2")) {
+    throw new JOSEAlgNotAllowed('"alg" (Algorithm) Header Parameter value not allowed');
+  }
+  if (contentEncryptionAlgorithms && !contentEncryptionAlgorithms.has(enc)) {
+    throw new JOSEAlgNotAllowed('"enc" (Encryption Algorithm) Header Parameter value not allowed');
+  }
+  let encryptedKey;
+  if (jwe.encrypted_key !== void 0) {
+    encryptedKey = decodeBase64url(jwe.encrypted_key, "encrypted_key", JWEInvalid);
+  }
+  let resolvedKey = false;
+  if (typeof key === "function") {
+    key = await key(parsedProt, jwe);
+    resolvedKey = true;
+  }
+  checkKeyType(alg === "dir" ? enc : alg, key, "decrypt");
+  const k = await normalizeKey(key, alg);
+  let cek;
+  try {
+    cek = await decryptKeyManagement(alg, k, encryptedKey, joseHeader, options);
+  } catch (err) {
+    if (err instanceof TypeError || err instanceof JWEInvalid || err instanceof JOSENotSupported) {
+      throw err;
+    }
+    cek = generateCek(enc);
+  }
+  let iv;
+  let tag2;
+  if (jwe.iv !== void 0) {
+    iv = decodeBase64url(jwe.iv, "iv", JWEInvalid);
+  }
+  if (jwe.tag !== void 0) {
+    tag2 = decodeBase64url(jwe.tag, "tag", JWEInvalid);
+  }
+  const protectedHeader = jwe.protected !== void 0 ? encode(jwe.protected) : new Uint8Array();
+  let additionalData;
+  if (jwe.aad !== void 0) {
+    additionalData = concat(protectedHeader, encode("."), encode(jwe.aad));
+  } else {
+    additionalData = protectedHeader;
+  }
+  const ciphertext = decodeBase64url(jwe.ciphertext, "ciphertext", JWEInvalid);
+  const plaintext = await decrypt(enc, cek, ciphertext, iv, tag2, additionalData);
+  const result = { plaintext };
+  if (joseHeader.zip === "DEF") {
+    const maxDecompressedLength = options?.maxDecompressedLength ?? 25e4;
+    if (maxDecompressedLength === 0) {
+      throw new JOSENotSupported('JWE "zip" (Compression Algorithm) Header Parameter is not supported.');
+    }
+    if (maxDecompressedLength !== Infinity && (!Number.isSafeInteger(maxDecompressedLength) || maxDecompressedLength < 1)) {
+      throw new TypeError("maxDecompressedLength must be 0, a positive safe integer, or Infinity");
+    }
+    result.plaintext = await decompress(plaintext, maxDecompressedLength).catch((cause) => {
+      if (cause instanceof JWEInvalid)
+        throw cause;
+      throw new JWEInvalid("Failed to decompress plaintext", { cause });
+    });
+  }
+  if (jwe.protected !== void 0) {
+    result.protectedHeader = parsedProt;
+  }
+  if (jwe.aad !== void 0) {
+    result.additionalAuthenticatedData = decodeBase64url(jwe.aad, "aad", JWEInvalid);
+  }
+  if (jwe.unprotected !== void 0) {
+    result.sharedUnprotectedHeader = jwe.unprotected;
+  }
+  if (jwe.header !== void 0) {
+    result.unprotectedHeader = jwe.header;
+  }
+  if (resolvedKey) {
+    return { ...result, key: k };
+  }
+  return result;
+}
+
+// node_modules/jose/dist/webapi/jwe/compact/decrypt.js
+async function compactDecrypt(jwe, key, options) {
+  if (jwe instanceof Uint8Array) {
+    jwe = decoder.decode(jwe);
+  }
+  if (typeof jwe !== "string") {
+    throw new JWEInvalid("Compact JWE must be a string or Uint8Array");
+  }
+  const { 0: protectedHeader, 1: encryptedKey, 2: iv, 3: ciphertext, 4: tag2, length } = jwe.split(".");
+  if (length !== 5) {
+    throw new JWEInvalid("Invalid Compact JWE");
+  }
+  const decrypted = await flattenedDecrypt({
+    ciphertext,
+    iv: iv || void 0,
+    protected: protectedHeader,
+    tag: tag2 || void 0,
+    encrypted_key: encryptedKey || void 0
+  }, key, options);
+  const result = { plaintext: decrypted.plaintext, protectedHeader: decrypted.protectedHeader };
+  if (typeof key === "function") {
+    return { ...result, key: decrypted.key };
+  }
+  return result;
+}
+
+// node_modules/jose/dist/webapi/util/decode_jwt.js
+function decodeJwt(jwt2) {
+  if (typeof jwt2 !== "string")
+    throw new JWTInvalid("JWTs must use Compact JWS serialization, JWT must be a string");
+  const { 1: payload, length } = jwt2.split(".");
+  if (length === 5)
+    throw new JWTInvalid("Only JWTs using Compact JWS serialization can be decoded");
+  if (length !== 3)
+    throw new JWTInvalid("Invalid JWT");
+  if (!payload)
+    throw new JWTInvalid("JWTs must contain a payload");
+  let decoded;
+  try {
+    decoded = decode(payload);
+  } catch {
+    throw new JWTInvalid("Failed to base64url decode the payload");
+  }
+  let result;
+  try {
+    result = JSON.parse(decoder.decode(decoded));
+  } catch {
+    throw new JWTInvalid("Failed to parse the decoded payload as JSON");
+  }
+  if (!isObject(result))
+    throw new JWTInvalid("Invalid JWT Claims Set");
+  return result;
+}
+
+// node_modules/jose/dist/webapi/key/generate_key_pair.js
+function getModulusLengthOption(options) {
+  const modulusLength = options?.modulusLength ?? 2048;
+  if (typeof modulusLength !== "number" || modulusLength < 2048) {
+    throw new JOSENotSupported("Invalid or unsupported modulusLength option provided, 2048 bits or larger keys must be used");
+  }
+  return modulusLength;
+}
+async function generateKeyPair(alg, options) {
+  let algorithm;
+  let keyUsages;
+  switch (alg) {
+    case "PS256":
+    case "PS384":
+    case "PS512":
+      algorithm = {
+        name: "RSA-PSS",
+        hash: `SHA-${alg.slice(-3)}`,
+        publicExponent: Uint8Array.of(1, 0, 1),
+        modulusLength: getModulusLengthOption(options)
+      };
+      keyUsages = ["sign", "verify"];
+      break;
+    case "RS256":
+    case "RS384":
+    case "RS512":
+      algorithm = {
+        name: "RSASSA-PKCS1-v1_5",
+        hash: `SHA-${alg.slice(-3)}`,
+        publicExponent: Uint8Array.of(1, 0, 1),
+        modulusLength: getModulusLengthOption(options)
+      };
+      keyUsages = ["sign", "verify"];
+      break;
+    case "RSA-OAEP":
+    case "RSA-OAEP-256":
+    case "RSA-OAEP-384":
+    case "RSA-OAEP-512":
+      algorithm = {
+        name: "RSA-OAEP",
+        hash: `SHA-${parseInt(alg.slice(-3), 10) || 1}`,
+        publicExponent: Uint8Array.of(1, 0, 1),
+        modulusLength: getModulusLengthOption(options)
+      };
+      keyUsages = ["decrypt", "unwrapKey", "encrypt", "wrapKey"];
+      break;
+    case "ES256":
+      algorithm = { name: "ECDSA", namedCurve: "P-256" };
+      keyUsages = ["sign", "verify"];
+      break;
+    case "ES384":
+      algorithm = { name: "ECDSA", namedCurve: "P-384" };
+      keyUsages = ["sign", "verify"];
+      break;
+    case "ES512":
+      algorithm = { name: "ECDSA", namedCurve: "P-521" };
+      keyUsages = ["sign", "verify"];
+      break;
+    case "Ed25519":
+    case "EdDSA": {
+      keyUsages = ["sign", "verify"];
+      algorithm = { name: "Ed25519" };
+      break;
+    }
+    case "ML-DSA-44":
+    case "ML-DSA-65":
+    case "ML-DSA-87": {
+      keyUsages = ["sign", "verify"];
+      algorithm = { name: alg };
+      break;
+    }
+    case "ECDH-ES":
+    case "ECDH-ES+A128KW":
+    case "ECDH-ES+A192KW":
+    case "ECDH-ES+A256KW": {
+      keyUsages = ["deriveBits"];
+      const crv = options?.crv ?? "P-256";
+      switch (crv) {
+        case "P-256":
+        case "P-384":
+        case "P-521": {
+          algorithm = { name: "ECDH", namedCurve: crv };
+          break;
+        }
+        case "X25519":
+          algorithm = { name: "X25519" };
+          break;
+        default:
+          throw new JOSENotSupported("Invalid or unsupported crv option provided, supported values are P-256, P-384, P-521, and X25519");
+      }
+      break;
+    }
+    default:
+      throw new JOSENotSupported('Invalid or unsupported JWK "alg" (Algorithm) Parameter value');
+  }
+  return crypto.subtle.generateKey(algorithm, options?.extractable ?? false, keyUsages);
+}
 
 // node_modules/zod/v4/classic/external.js
 var external_exports = {};
@@ -15214,14 +16651,14 @@ __export(external_exports, {
   cuid2: () => cuid22,
   custom: () => custom,
   date: () => date3,
-  decode: () => decode2,
+  decode: () => decode3,
   decodeAsync: () => decodeAsync2,
   describe: () => describe2,
   discriminatedUnion: () => discriminatedUnion,
   e164: () => e1642,
   email: () => email2,
   emoji: () => emoji2,
-  encode: () => encode2,
+  encode: () => encode4,
   encodeAsync: () => encodeAsync2,
   endsWith: () => _endsWith,
   enum: () => _enum2,
@@ -15593,10 +17030,10 @@ __export(core_exports2, {
   config: () => config,
   createStandardJSONSchemaMethod: () => createStandardJSONSchemaMethod,
   createToJSONSchemaMethod: () => createToJSONSchemaMethod,
-  decode: () => decode,
+  decode: () => decode2,
   decodeAsync: () => decodeAsync,
   describe: () => describe,
-  encode: () => encode,
+  encode: () => encode3,
   encodeAsync: () => encodeAsync,
   extractDefs: () => extractDefs,
   finalize: () => finalize,
@@ -15742,7 +17179,7 @@ __export(util_exports, {
   getParsedType: () => getParsedType,
   getSizableOrigin: () => getSizableOrigin,
   hexToUint8Array: () => hexToUint8Array,
-  isObject: () => isObject,
+  isObject: () => isObject2,
   isPlainObject: () => isPlainObject,
   issue: () => issue,
   joinValues: () => joinValues,
@@ -15905,7 +17342,7 @@ function slugify(input) {
 }
 var captureStackTrace = "captureStackTrace" in Error ? Error.captureStackTrace : (..._args) => {
 };
-function isObject(data) {
+function isObject2(data) {
   return typeof data === "object" && data !== null && !Array.isArray(data);
 }
 var allowsEval = /* @__PURE__ */ cached(() => {
@@ -15924,7 +17361,7 @@ var allowsEval = /* @__PURE__ */ cached(() => {
   }
 });
 function isPlainObject(o) {
-  if (isObject(o) === false)
+  if (isObject2(o) === false)
     return false;
   const ctor = o.constructor;
   if (ctor === void 0)
@@ -15932,7 +17369,7 @@ function isPlainObject(o) {
   if (typeof ctor !== "function")
     return true;
   const prot = ctor.prototype;
-  if (isObject(prot) === false)
+  if (isObject2(prot) === false)
     return false;
   if (Object.prototype.hasOwnProperty.call(prot, "isPrototypeOf") === false) {
     return false;
@@ -16596,11 +18033,11 @@ var _encode = (_Err) => (schema2, value, _ctx) => {
   const ctx = _ctx ? { ..._ctx, direction: "backward" } : { direction: "backward" };
   return _parse(_Err)(schema2, value, ctx);
 };
-var encode = /* @__PURE__ */ _encode($ZodRealError);
+var encode3 = /* @__PURE__ */ _encode($ZodRealError);
 var _decode = (_Err) => (schema2, value, _ctx) => {
   return _parse(_Err)(schema2, value, _ctx);
 };
-var decode = /* @__PURE__ */ _decode($ZodRealError);
+var decode2 = /* @__PURE__ */ _decode($ZodRealError);
 var _encodeAsync = (_Err) => async (schema2, value, _ctx) => {
   const ctx = _ctx ? { ..._ctx, direction: "backward" } : { direction: "backward" };
   return _parseAsync(_Err)(schema2, value, ctx);
@@ -18145,7 +19582,7 @@ var $ZodObject = /* @__PURE__ */ $constructor("$ZodObject", (inst, def) => {
     }
     return propValues;
   });
-  const isObject3 = isObject;
+  const isObject3 = isObject2;
   const catchall = def.catchall;
   let value;
   inst._zod.parse = (payload, ctx) => {
@@ -18278,7 +19715,7 @@ var $ZodObjectJIT = /* @__PURE__ */ $constructor("$ZodObjectJIT", (inst, def) =>
     return (payload, ctx) => fn(shape, payload, ctx);
   };
   let fastpass;
-  const isObject3 = isObject;
+  const isObject3 = isObject2;
   const jit = !globalConfig.jitless;
   const allowsEval2 = allowsEval;
   const fastEnabled = jit && allowsEval2.value;
@@ -18463,7 +19900,7 @@ var $ZodDiscriminatedUnion = /* @__PURE__ */ $constructor("$ZodDiscriminatedUnio
   });
   inst._zod.parse = (payload, ctx) => {
     const input = payload.value;
-    if (!isObject(input)) {
+    if (!isObject2(input)) {
       payload.issues.push({
         code: "invalid_type",
         expected: "object",
@@ -27788,8 +29225,8 @@ var parse2 = /* @__PURE__ */ _parse(ZodRealError);
 var parseAsync2 = /* @__PURE__ */ _parseAsync(ZodRealError);
 var safeParse2 = /* @__PURE__ */ _safeParse(ZodRealError);
 var safeParseAsync2 = /* @__PURE__ */ _safeParseAsync(ZodRealError);
-var encode2 = /* @__PURE__ */ _encode(ZodRealError);
-var decode2 = /* @__PURE__ */ _decode(ZodRealError);
+var encode4 = /* @__PURE__ */ _encode(ZodRealError);
+var decode3 = /* @__PURE__ */ _decode(ZodRealError);
 var encodeAsync2 = /* @__PURE__ */ _encodeAsync(ZodRealError);
 var decodeAsync2 = /* @__PURE__ */ _decodeAsync(ZodRealError);
 var safeEncode2 = /* @__PURE__ */ _safeEncode(ZodRealError);
@@ -27852,8 +29289,8 @@ var ZodType = /* @__PURE__ */ $constructor("ZodType", (inst, def) => {
   inst.parseAsync = async (data, params) => parseAsync2(inst, data, params, { callee: inst.parseAsync });
   inst.safeParseAsync = async (data, params) => safeParseAsync2(inst, data, params);
   inst.spa = inst.safeParseAsync;
-  inst.encode = (data, params) => encode2(inst, data, params);
-  inst.decode = (data, params) => decode2(inst, data, params);
+  inst.encode = (data, params) => encode4(inst, data, params);
+  inst.decode = (data, params) => decode3(inst, data, params);
   inst.encodeAsync = async (data, params) => encodeAsync2(inst, data, params);
   inst.decodeAsync = async (data, params) => decodeAsync2(inst, data, params);
   inst.safeEncode = (data, params) => safeEncode2(inst, data, params);
@@ -29621,6 +31058,446 @@ function date4(params) {
 // node_modules/zod/v4/classic/external.js
 config(en_default());
 
+// plugins/loom-memory/src/agent/config.ts
+import { mkdir, readFile, writeFile, chmod, rename, rm } from "node:fs/promises";
+import { readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+
+// plugins/loom-memory/src/agent/redact.ts
+var REDACTED = "[REDACTED]";
+var MIN_SECRET_LENGTH = 12;
+var VALUE = "[A-Za-z0-9_.~+/%-]";
+var END = String.raw`(?=$|[\s&"'\\,;)\]}#\x60:|<>!])`;
+var CLOSE = String.raw`(?=\\*["'])`;
+var FIELD_SPACE = 64;
+var QUOTED_FIELD = new RegExp(String.raw`((?:refresh|access)_?token|client_?secret)(\\*["'][ \t]{0,${FIELD_SPACE}}:[ \t]{0,${FIELD_SPACE}}\\*["'])((?:bearer[ \t]{1,8})?)${VALUE}{8,}=*${CLOSE}`, "gi");
+var FORM_FIELD = new RegExp(String.raw`((?:refresh|access)_token|client_secret)=(?!=)(${VALUE}{16,}=*)${END}`, "gi");
+var BEARER = new RegExp(String.raw`(authorization\\*["']?[ \t]{0,8}[:=][ \t]{0,8}(?:\\*["'][ \t]{0,8})?bearer[ \t]{1,8})${VALUE}{8,}=*${END}`, "gi");
+var HINT = /(?:refresh|access)_?token|client_?secret|authorization/i;
+function generated(value) {
+  return value.length >= 32 || /[0-9+/~%-]/.test(value);
+}
+function forms(secret) {
+  const bytes = Buffer.from(secret, "utf8");
+  const whole = bytes.subarray(0, bytes.length - bytes.length % 3);
+  const found = /* @__PURE__ */ new Set([
+    secret,
+    JSON.stringify(secret).slice(1, -1),
+    encodeURIComponent(secret),
+    whole.toString("base64"),
+    whole.toString("base64url")
+  ]);
+  return [...found].filter((form) => form.length >= MIN_SECRET_LENGTH).sort((a, b) => b.length - a.length);
+}
+var Redactor = class {
+  needles;
+  constructor(secrets) {
+    const needles = /* @__PURE__ */ new Set();
+    for (const secret of secrets) {
+      if (typeof secret !== "string" || secret.length < MIN_SECRET_LENGTH) continue;
+      for (const form of forms(secret)) needles.add(form);
+    }
+    this.needles = [...needles].sort((a, b) => b.length - a.length);
+  }
+  /** Replaces known credentials and OAuth-shaped values. Returns the same string
+   * when nothing matched. */
+  text(value) {
+    let result = value;
+    for (const needle of this.needles) {
+      if (result.includes(needle)) result = result.replaceAll(needle, REDACTED);
+    }
+    if (!HINT.test(result)) return result;
+    return result.replace(QUOTED_FIELD, (_, key, separator, bearer) => `${key}${separator}${bearer}${REDACTED}`).replace(FORM_FIELD, (match, key, value2) => generated(value2) ? `${key}=${REDACTED}` : match).replace(BEARER, (_, prefix) => `${prefix}${REDACTED}`);
+  }
+  /** text() for a JSON document: the result is valid JSON whenever the input is.
+   * A known credential containing quotes or backslashes could otherwise cut an
+   * escape sequence in half; that rare case is scrubbed value by value instead. */
+  json(document) {
+    const result = this.text(document);
+    if (result === document) return result;
+    try {
+      JSON.parse(result);
+      return result;
+    } catch {
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(document);
+    } catch {
+      return result;
+    }
+    return JSON.stringify(this.value(parsed));
+  }
+  value(input) {
+    if (typeof input === "string") return this.text(input);
+    if (Array.isArray(input)) return input.map((item) => this.value(item));
+    if (input && typeof input === "object") {
+      return Object.fromEntries(Object.entries(input).map(([key, item]) => [this.text(key), this.value(item)]));
+    }
+    return input;
+  }
+};
+
+// plugins/loom-memory/src/agent/config.ts
+var configSchema = external_exports.object({
+  token: external_exports.string().min(1),
+  userId: external_exports.string().uuid().optional(),
+  oauth: external_exports.object({ refreshToken: external_exports.string().min(1), expiresAt: external_exports.number().positive(), needsReconnect: external_exports.boolean().optional() }).strict().optional(),
+  url: external_exports.string().url().default("https://api.neuradex.ai"),
+  graph: external_exports.string().min(1).optional(),
+  // One enrollment enables full capture. This is not a per-event importance filter.
+  capture: external_exports.boolean().default(true),
+  recall: external_exports.boolean().default(true),
+  batchEvents: external_exports.number().int().min(1).max(500).default(100),
+  batchBytes: external_exports.number().int().min(16384).max(2097152).default(524288),
+  flushMs: external_exports.number().int().min(1e3).max(6e4).default(1e4),
+  maxQueueBytes: external_exports.number().int().min(1048576).default(1073741824),
+  segmentIdleMs: external_exports.number().int().min(1e4).default(6e4),
+  segmentMaxMs: external_exports.number().int().min(6e4).default(3e5)
+}).strict();
+var NotConnectedError = class extends Error {
+  constructor() {
+    super("Connect Loom in the host's MCP authentication UI to enable automatic memory.");
+  }
+};
+var digest2 = (value) => createHash("sha256").update(value).digest("hex");
+function dataHome() {
+  return resolve(process.env.LOOM_MEMORY_HOME ?? join(homedir(), ".loom", "agent-memory"));
+}
+function validateConfig(value) {
+  const config2 = configSchema.parse(value);
+  if (config2.oauth && !config2.userId) throw new Error("OAuth configuration requires an account identity.");
+  const url2 = new URL(config2.url);
+  if (url2.username || url2.password || url2.search || url2.hash || url2.protocol !== "https:" && !(url2.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url2.hostname))) {
+    throw new Error("Memory URL must use HTTPS (HTTP is allowed only on loopback), without credentials, query or fragment.");
+  }
+  config2.url = config2.url.replace(/\/+$/, "");
+  return config2;
+}
+async function readConfig(home = dataHome()) {
+  let value;
+  try {
+    value = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
+  } catch (error51) {
+    if (error51.code === "ENOENT") {
+      throw new NotConnectedError();
+    }
+    throw new Error("Loom Memory config.json cannot be read or parsed. Repair it with the configure command.");
+  }
+  return validateConfig(value);
+}
+async function saveConfig(value, home = dataHome()) {
+  const config2 = validateConfig(value);
+  await mkdir(home, { recursive: true, mode: 448 });
+  await retireCredentials(home, config2);
+  await atomicJson(join(home, "config.json"), config2);
+}
+var RETIRED_CREDENTIALS = "retired-credentials.json";
+var RETIRED_LIMIT = 16;
+var RETIRED_MAX_AGE_MS = 7 * 864e5;
+function credentialsIn(value) {
+  const config2 = value && typeof value === "object" ? value : {};
+  return [config2.token, config2.oauth?.refreshToken].filter((item) => typeof item === "string" && item.length > 0);
+}
+function readRetired(home, now = Date.now()) {
+  try {
+    const entries = JSON.parse(readFileSync(join(home, RETIRED_CREDENTIALS), "utf8"));
+    if (!Array.isArray(entries)) return [];
+    return entries.filter((entry) => typeof entry?.value === "string" && entry.value.length > 0 && typeof entry.retiredAt === "number" && now - entry.retiredAt < RETIRED_MAX_AGE_MS);
+  } catch {
+    return [];
+  }
+}
+async function retireCredentials(home, next) {
+  let previous;
+  try {
+    previous = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
+  } catch {
+    return;
+  }
+  const kept = new Set(credentialsIn(next));
+  const retired = credentialsIn(previous).filter((value) => !kept.has(value));
+  if (!retired.length) return;
+  const now = Date.now();
+  const entries = [
+    ...retired.map((value) => ({ value, retiredAt: now })),
+    ...readRetired(home, now).filter((entry) => !retired.includes(entry.value) && !kept.has(entry.value))
+  ].slice(0, RETIRED_LIMIT);
+  await atomicJson(join(home, RETIRED_CREDENTIALS), entries);
+}
+var REDACTOR_RECHECK_MS = 1e3;
+var redactors = /* @__PURE__ */ new Map();
+var fileStamp = (path) => {
+  try {
+    const stat3 = statSync(path);
+    return `${stat3.ino}:${stat3.mtimeMs}:${stat3.size}`;
+  } catch {
+    return "-";
+  }
+};
+function credentialRedactor(home, config2, now = Date.now()) {
+  const own = credentialsIn(config2);
+  const key = `${home}\0${digest2(own.join("\0"))}`;
+  const cached2 = redactors.get(key);
+  if (cached2 && now - cached2.checkedAt < REDACTOR_RECHECK_MS) return cached2.redactor;
+  const stamp = `${fileStamp(join(home, "config.json"))}|${fileStamp(join(home, RETIRED_CREDENTIALS))}`;
+  if (cached2 && cached2.stamp === stamp) {
+    cached2.checkedAt = now;
+    return cached2.redactor;
+  }
+  let stored;
+  try {
+    stored = JSON.parse(readFileSync(join(home, "config.json"), "utf8"));
+  } catch {
+  }
+  const redactor = new Redactor([...own, ...credentialsIn(stored), ...readRetired(home, now).map((entry) => entry.value)]);
+  if (redactors.size > 32) redactors.clear();
+  redactors.set(key, { checkedAt: now, stamp, redactor });
+  return redactor;
+}
+async function atomicJson(path, value) {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, JSON.stringify(value, null, 2) + "\n", { mode: 384, flag: "wx" });
+    await chmod(temporary, 384);
+    await rename(temporary, path);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+function accountKey(config2) {
+  return digest2(JSON.stringify([config2.url, config2.graph ?? "", config2.userId ? `user:${config2.userId}` : config2.token]));
+}
+function credentialKey(config2) {
+  return accountKey({ ...config2, graph: void 0 });
+}
+
+// plugins/loom-memory/src/agent/auth.ts
+var API_URL = "https://api.neuradex.ai";
+async function authLock(home, fn) {
+  await mkdir2(home, { recursive: true, mode: 448 });
+  const path = join2(home, "auth.lock");
+  const deadline = Date.now() + 1e4;
+  while (true) {
+    try {
+      await mkdir2(path, { mode: 448 });
+      break;
+    } catch (error51) {
+      if (error51.code !== "EEXIST") throw error51;
+      const age = await stat(path).then((s) => Date.now() - s.mtimeMs).catch(() => 0);
+      if (age > 3e4) {
+        await rm2(path, { recursive: true, force: true });
+        continue;
+      }
+      if (Date.now() >= deadline) throw new Error("Loom authentication is busy; retry shortly.");
+      await new Promise((resolve3) => setTimeout(resolve3, 50));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await rm2(path, { recursive: true, force: true });
+  }
+}
+async function connectionRequest(home = dataHome()) {
+  return authLock(home, async () => {
+    let pending;
+    try {
+      pending = JSON.parse(await readFile2(join2(home, "connection.json"), "utf8"));
+    } catch {
+    }
+    if (!pending || pending.expiresAt < Date.now()) {
+      const keys = await generateKeyPair("ECDH-ES", { extractable: true });
+      pending = {
+        nonce: randomBytes(32).toString("base64url"),
+        public_key: await exportJWK(keys.publicKey),
+        private_key: await exportJWK(keys.privateKey),
+        expiresAt: Date.now() + 6e5
+      };
+      await atomicJson(join2(home, "connection.json"), pending);
+    }
+    return { nonce: pending.nonce, public_key: pending.public_key };
+  });
+}
+var tokensSchema = external_exports.object({
+  access_token: external_exports.string().min(1),
+  refresh_token: external_exports.string().min(1),
+  expires_in: external_exports.number().positive().max(86400),
+  scope: external_exports.string()
+});
+function checkIdentity(token, userId) {
+  const claims = decodeJwt(token);
+  const scope = Array.isArray(claims.scope) ? claims.scope : typeof claims.scope === "string" ? claims.scope.split(" ") : [];
+  if (claims.sub !== userId || claims.aud !== "mcp" || !scope.includes("memory:read") || !scope.includes("memory:write")) {
+    throw new Error("Loom returned a credential for a different identity or permission scope.");
+  }
+}
+async function completeConnection(encrypted, home = dataHome(), fetcher = fetch) {
+  await authLock(home, async () => {
+    let pending;
+    try {
+      pending = JSON.parse(await readFile2(join2(home, "connection.json"), "utf8"));
+    } catch {
+      throw new Error("No pending Loom connection. Read memory_status to start one.");
+    }
+    if (pending.expiresAt < Date.now()) throw new Error("Loom connection request expired. Read memory_status and connect again.");
+    const key = await importJWK(pending.private_key, "ECDH-ES");
+    const { plaintext } = await compactDecrypt(encrypted, key, { keyManagementAlgorithms: ["ECDH-ES"], contentEncryptionAlgorithms: ["A256GCM"] });
+    const payload = external_exports.object({ nonce: external_exports.literal(pending.nonce), user_id: external_exports.string().uuid(), expires_at: external_exports.number() }).and(tokensSchema).parse(JSON.parse(new TextDecoder().decode(plaintext)));
+    if (payload.expires_at < Date.now() || payload.expires_at > Date.now() + 18e4) throw new Error("Loom connection response expired.");
+    checkIdentity(payload.access_token, payload.user_id);
+    let previous;
+    try {
+      previous = await readConfig(home);
+    } catch (error51) {
+      if (!(error51 instanceof NotConnectedError)) throw error51;
+    }
+    if (previous && (!previous.userId || previous.userId !== payload.user_id)) {
+      throw new Error("This collector already belongs to another enrollment. Disconnect it before switching accounts; its queue is retained.");
+    }
+    const url2 = validateConfig({ token: "url-validation", url: previous?.url ?? process.env.LOOM_MEMORY_API_URL ?? API_URL }).url;
+    const response = await fetcher(`${url2}/mcp`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${payload.access_token}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream"
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_graphs", arguments: {} } }),
+      redirect: "error",
+      signal: AbortSignal.timeout(8e3)
+    });
+    if (!response.ok) throw new Error("Loom could not verify the collector account. Reconnect Loom and retry.");
+    const rpc = await response.json();
+    const text = rpc.result?.content?.find((item) => item.type === "text")?.text;
+    if (rpc.result?.isError || !text) throw new Error("Loom account verification failed.");
+    const result = JSON.parse(text);
+    if (!result.graphs?.some((g) => g.kind === "personal" && g.id === payload.user_id)) throw new Error("Loom account verification did not match.");
+    await saveConfig({
+      ...previous,
+      url: url2,
+      userId: payload.user_id,
+      token: payload.access_token,
+      oauth: { refreshToken: payload.refresh_token, expiresAt: Date.now() + payload.expires_in * 1e3 }
+    }, home);
+    await rm2(join2(home, "connection.json"), { force: true });
+  });
+}
+async function accessToken(home, current, fetcher = fetch, rejectedToken) {
+  if (!current.oauth) return current.token;
+  return authLock(home, async () => {
+    const latest = await readConfig(home);
+    if (credentialKey(latest) !== credentialKey(current) || !latest.oauth) throw new Error("Loom account changed; the old queue remains isolated.");
+    if (latest.oauth.needsReconnect) throw new NotConnectedError();
+    if (latest.oauth.expiresAt > Date.now() + 6e4 && (!rejectedToken || latest.token !== rejectedToken)) {
+      Object.assign(current, { ...latest, graph: current.graph });
+      return latest.token;
+    }
+    const response = await fetcher(`${latest.url}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: latest.oauth.refreshToken }),
+      redirect: "error",
+      signal: AbortSignal.timeout(8e3)
+    });
+    if (!response.ok) {
+      if (response.status === 400 || response.status === 401) {
+        latest.oauth.needsReconnect = true;
+        await saveConfig(latest, home);
+        throw new NotConnectedError();
+      }
+      throw new Error("Loom token refresh is temporarily unavailable; captured experiences remain queued.");
+    }
+    const tokens = tokensSchema.parse(await response.json());
+    checkIdentity(tokens.access_token, latest.userId);
+    const updated = {
+      ...latest,
+      token: tokens.access_token,
+      oauth: { refreshToken: tokens.refresh_token, expiresAt: Date.now() + tokens.expires_in * 1e3 }
+    };
+    await saveConfig(updated, home);
+    Object.assign(current, { ...updated, graph: current.graph });
+    return updated.token;
+  });
+}
+
+// plugins/loom-memory/src/agent/capture-lock.ts
+import { mkdir as mkdir3, readFile as readFile3, rename as rename2, rm as rm3, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
+import { join as join3 } from "node:path";
+import { randomUUID as randomUUID2 } from "node:crypto";
+var DEFAULT_WAIT_MS = 12e3;
+var STALE_HOLD_MS = 12e4;
+var UNPUBLISHED_GRACE_MS = 3e4;
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error51) {
+    return error51.code !== "ESRCH";
+  }
+}
+async function evictIfStale(path) {
+  let info;
+  try {
+    info = await stat2(path);
+  } catch {
+    return true;
+  }
+  const age = Date.now() - info.mtimeMs;
+  const pid = Number(await readFile3(join3(path, "pid"), "utf8").catch(() => ""));
+  const published = Number.isInteger(pid) && pid > 0;
+  if (published ? alive(pid) && age <= STALE_HOLD_MS : age <= UNPUBLISHED_GRACE_MS) return false;
+  const again = await stat2(path).catch(() => void 0);
+  if (!again || again.ino !== info.ino) return true;
+  const tomb = `${path}.${randomUUID2()}.evicted`;
+  try {
+    await rename2(path, tomb);
+  } catch {
+    return true;
+  }
+  await rm3(tomb, { recursive: true, force: true });
+  return true;
+}
+async function captureLock(home, fn, options = {}) {
+  const path = join3(home, "capture.lock");
+  const owner = randomUUID2();
+  const deadline = Date.now() + (options.waitMs ?? DEFAULT_WAIT_MS);
+  await mkdir3(home, { recursive: true, mode: 448 });
+  for (; ; ) {
+    try {
+      await mkdir3(path, { mode: 448 });
+    } catch (error51) {
+      if (error51.code !== "EEXIST") throw error51;
+      if (await evictIfStale(path)) continue;
+      if (Date.now() >= deadline) throw new Error("Loom capture is busy. Retry shortly; the queue and graph are retained.");
+      await new Promise((done) => setTimeout(done, 25));
+      continue;
+    }
+    try {
+      await writeFile2(join3(path, "pid"), String(process.pid));
+      await writeFile2(join3(path, "owner"), owner);
+    } catch (error51) {
+      await rm3(path, { recursive: true, force: true });
+      throw error51;
+    }
+    break;
+  }
+  try {
+    return await fn();
+  } finally {
+    const current = await readFile3(join3(path, "owner"), "utf8").catch(() => void 0);
+    if (current === owner) await rm3(path, { recursive: true, force: true });
+  }
+}
+
+// plugins/loom-memory/src/agent/cli.ts
+import { fileURLToPath } from "node:url";
+
+// node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js
+import process3 from "node:process";
+
 // node_modules/@modelcontextprotocol/sdk/dist/esm/types.js
 var LATEST_PROTOCOL_VERSION = "2025-11-25";
 var SUPPORTED_PROTOCOL_VERSIONS = [LATEST_PROTOCOL_VERSION, "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"];
@@ -31256,80 +33133,6 @@ var StdioServerTransport = class {
   }
 };
 
-// plugins/loom-memory/src/agent/config.ts
-import { mkdir as mkdir2, readFile as readFile2, writeFile as writeFile2, chmod, rename as rename2, rm as rm2 } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join as join2, resolve } from "node:path";
-import { createHash, randomUUID as randomUUID2 } from "node:crypto";
-var configSchema = external_exports.object({
-  token: external_exports.string().min(1),
-  userId: external_exports.string().uuid().optional(),
-  oauth: external_exports.object({ refreshToken: external_exports.string().min(1), expiresAt: external_exports.number().positive(), needsReconnect: external_exports.boolean().optional() }).strict().optional(),
-  url: external_exports.string().url().default("https://api.neuradex.ai"),
-  graph: external_exports.string().min(1).optional(),
-  // One enrollment enables full capture. This is not a per-event importance filter.
-  capture: external_exports.boolean().default(true),
-  recall: external_exports.boolean().default(true),
-  batchEvents: external_exports.number().int().min(1).max(500).default(100),
-  batchBytes: external_exports.number().int().min(16384).max(2097152).default(524288),
-  flushMs: external_exports.number().int().min(1e3).max(6e4).default(1e4),
-  maxQueueBytes: external_exports.number().int().min(1048576).default(1073741824),
-  segmentIdleMs: external_exports.number().int().min(1e4).default(6e4),
-  segmentMaxMs: external_exports.number().int().min(6e4).default(3e5)
-}).strict();
-var NotConnectedError = class extends Error {
-  constructor() {
-    super("Connect Loom in the host's MCP authentication UI to enable automatic memory.");
-  }
-};
-var digest = (value) => createHash("sha256").update(value).digest("hex");
-function dataHome() {
-  return resolve(process.env.LOOM_MEMORY_HOME ?? join2(homedir(), ".loom", "agent-memory"));
-}
-function validateConfig(value) {
-  const config2 = configSchema.parse(value);
-  if (config2.oauth && !config2.userId) throw new Error("OAuth configuration requires an account identity.");
-  const url2 = new URL(config2.url);
-  if (url2.username || url2.password || url2.search || url2.hash || url2.protocol !== "https:" && !(url2.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url2.hostname))) {
-    throw new Error("Memory URL must use HTTPS (HTTP is allowed only on loopback), without credentials, query or fragment.");
-  }
-  config2.url = config2.url.replace(/\/+$/, "");
-  return config2;
-}
-async function readConfig(home = dataHome()) {
-  let value;
-  try {
-    value = JSON.parse(await readFile2(join2(home, "config.json"), "utf8"));
-  } catch (error51) {
-    if (error51.code === "ENOENT") {
-      throw new NotConnectedError();
-    }
-    throw new Error("Loom Memory config.json cannot be read or parsed. Repair it with the configure command.");
-  }
-  return validateConfig(value);
-}
-async function saveConfig(value, home = dataHome()) {
-  const config2 = validateConfig(value);
-  await mkdir2(home, { recursive: true, mode: 448 });
-  await atomicJson(join2(home, "config.json"), config2);
-}
-async function atomicJson(path, value) {
-  const temporary = `${path}.${randomUUID2()}.tmp`;
-  try {
-    await writeFile2(temporary, JSON.stringify(value, null, 2) + "\n", { mode: 384, flag: "wx" });
-    await chmod(temporary, 384);
-    await rename2(temporary, path);
-  } finally {
-    await rm2(temporary, { force: true });
-  }
-}
-function accountKey(config2) {
-  return digest(JSON.stringify([config2.url, config2.graph ?? "", config2.userId ? `user:${config2.userId}` : config2.token]));
-}
-function credentialKey(config2) {
-  return accountKey({ ...config2, graph: void 0 });
-}
-
 // plugins/loom-memory/src/agent/hooks.ts
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID as randomUUID6 } from "node:crypto";
@@ -31340,24 +33143,24 @@ import { openSync as openSync2, closeSync as closeSync2, fstatSync, readSync as 
 
 // plugins/loom-memory/src/agent/store.ts
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, chmodSync, statSync as statSync3, openSync, closeSync, readSync } from "node:fs";
-import { join as join5 } from "node:path";
+import { mkdirSync, chmodSync, statSync as statSync4, openSync, closeSync, readSync } from "node:fs";
+import { join as join6 } from "node:path";
 import { randomUUID as randomUUID4 } from "node:crypto";
 
 // plugins/loom-memory/src/agent/settings.ts
 var import_yaml2 = __toESM(require_dist(), 1);
-import { readFileSync as readFileSync2, statSync as statSync2 } from "node:fs";
-import { join as join4 } from "node:path";
+import { readFileSync as readFileSync3, statSync as statSync3 } from "node:fs";
+import { join as join5 } from "node:path";
 
 // plugins/loom-memory/src/agent/project.ts
 var import_yaml = __toESM(require_dist(), 1);
-import { existsSync, readFileSync, statSync, writeFileSync, renameSync, rmSync } from "node:fs";
-import { dirname, isAbsolute, join as join3, resolve as resolve2 } from "node:path";
+import { existsSync, readFileSync as readFileSync2, statSync as statSync2, writeFileSync, renameSync, rmSync } from "node:fs";
+import { dirname, isAbsolute, join as join4, resolve as resolve2 } from "node:path";
 import { randomUUID as randomUUID3 } from "node:crypto";
 function readProjectFile(file2) {
   try {
-    if (statSync(file2).size > 65536) throw new Error();
-    const value = (0, import_yaml.parse)(readFileSync(file2, "utf8"), { maxAliasCount: 20 }) ?? {};
+    if (statSync2(file2).size > 65536) throw new Error();
+    const value = (0, import_yaml.parse)(readFileSync2(file2, "utf8"), { maxAliasCount: 20 }) ?? {};
     if (typeof value !== "object" || Array.isArray(value)) throw new Error();
     return value;
   } catch {
@@ -31368,7 +33171,7 @@ function resolveProject(cwd) {
   if (!isAbsolute(cwd)) throw new Error("Loom needs an absolute project cwd.");
   const start = resolve2(cwd);
   for (let dir = start; ; dir = dirname(dir)) {
-    const file2 = join3(dir, ".loom.yml");
+    const file2 = join4(dir, ".loom.yml");
     if (existsSync(file2)) {
       const doc = readProjectFile(file2);
       if (doc.graph != null && typeof doc.graph !== "string") throw new Error("Loom .loom.yml graph must be a string. Capture is paused until it is repaired.");
@@ -31379,13 +33182,13 @@ function resolveProject(cwd) {
 }
 function writeProjectGraph(file2, graph) {
   if (existsSync(file2)) readProjectFile(file2);
-  const source = existsSync(file2) ? readFileSync(file2, "utf8") : "";
+  const source = existsSync(file2) ? readFileSync2(file2, "utf8") : "";
   const doc = (0, import_yaml.parseDocument)(source);
   if (doc.errors.length) throw new Error("Repair .loom.yml before switching graphs.");
   doc.set("graph", graph ?? "");
   const temporary = `${file2}.${randomUUID3()}.tmp`;
   try {
-    writeFileSync(temporary, doc.toString(), { flag: "wx", mode: existsSync(file2) ? statSync(file2).mode & 511 : 420 });
+    writeFileSync(temporary, doc.toString(), { flag: "wx", mode: existsSync(file2) ? statSync2(file2).mode & 511 : 420 });
     renameSync(temporary, file2);
   } finally {
     rmSync(temporary, { force: true });
@@ -31414,9 +33217,9 @@ function readSettings(home, projectFile) {
   }
   let source;
   try {
-    const path = join4(home, "settings.yaml");
-    if (statSync2(path).size > 65536) return { ...defaults, settingsError: "too_large" };
-    source = readFileSync2(path, "utf8");
+    const path = join5(home, "settings.yaml");
+    if (statSync3(path).size > 65536) return { ...defaults, settingsError: "too_large" };
+    source = readFileSync3(path, "utf8");
   } catch (error51) {
     return { ...defaults, ...error51.code === "ENOENT" ? {} : { settingsError: "unreadable" } };
   }
@@ -31431,9 +33234,24 @@ function readSettings(home, projectFile) {
 }
 
 // plugins/loom-memory/src/agent/store.ts
+function resplit(text, lengths) {
+  const total = lengths.reduce((sum, length) => sum + length, 0) || 1;
+  const parts = [];
+  let start = 0;
+  let covered = 0;
+  for (const [index, length] of lengths.entries()) {
+    covered += length;
+    let end = index === lengths.length - 1 ? text.length : Math.min(text.length, Math.round(covered * text.length / total));
+    if (end > start && end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+    end = Math.max(end, start);
+    parts.push(text.slice(start, end));
+    start = end;
+  }
+  return parts;
+}
 function fileStat(path) {
   try {
-    const stat3 = statSync3(path, { bigint: true });
+    const stat3 = statSync4(path, { bigint: true });
     if (stat3.ino === 0n) return void 0;
     const safe = BigInt(Number.MAX_SAFE_INTEGER);
     return {
@@ -31449,7 +33267,7 @@ function fileStat(path) {
 function tailHash(fd, position) {
   const tail = Buffer.alloc(Math.min(64, position));
   readSync(fd, tail, 0, tail.length, position - tail.length);
-  return digest(tail.toString("base64"));
+  return digest2(tail.toString("base64"));
 }
 function cursorHolds(source, file2) {
   if (source.identity !== file2.recorded || source.offset > file2.size) return false;
@@ -31469,10 +33287,10 @@ var Store = class {
   constructor(home, config2) {
     this.home = home;
     this.config = config2;
-    const dir = join5(home, "accounts", accountKey(config2));
+    const dir = join6(home, "accounts", accountKey(config2));
     mkdirSync(dir, { recursive: true, mode: 448 });
-    this.db = new DatabaseSync(join5(dir, "capture.sqlite"));
-    chmodSync(join5(dir, "capture.sqlite"), 384);
+    this.db = new DatabaseSync(join6(dir, "capture.sqlite"));
+    chmodSync(join6(dir, "capture.sqlite"), 384);
     this.db.exec(`
 			PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
 			CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, session TEXT NOT NULL,
@@ -31512,6 +33330,10 @@ var Store = class {
   close() {
     this.db.close();
   }
+  /** Scrubs this plugin's own credentials and OAuth-shaped values from captured text. */
+  redactor() {
+    return credentialRedactor(this.home, this.config);
+  }
   transaction(fn) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -31536,7 +33358,7 @@ var Store = class {
    * instead of re-reading the file from byte 0. The id scheme is unchanged so that
    * existing sources keep their cursors. */
   source(session, path, context) {
-    const id = digest(JSON.stringify([session, path]));
+    const id = digest2(JSON.stringify([session, path]));
     return this.transaction(() => {
       const existing = this.db.prepare("SELECT * FROM sources WHERE id=?").get(id);
       if (existing && !existing.sealed) return this.tag(existing, context);
@@ -31637,15 +33459,73 @@ var Store = class {
 		 OR (source.checkpoint=1 AND segment.created_at<?)))`).run(now - this.config.segmentIdleMs, now - this.config.segmentMaxMs);
   }
   batch() {
-    const rows = this.db.prepare("SELECT id,body,bytes,segment FROM outbox ORDER BY seq LIMIT ?").all(this.config.batchEvents);
+    const select = () => this.db.prepare("SELECT seq,id,body,bytes,segment FROM outbox ORDER BY seq LIMIT ?").all(this.config.batchEvents);
+    let rows = select();
+    if (this.scrubQueued(rows)) rows = select();
     const batch = [];
     let bytes = Buffer.byteLength('{"episodes":[]}');
-    for (const row of rows) {
+    for (const { seq: _, ...row } of rows) {
       if (bytes + row.bytes + 1 > this.config.batchBytes) break;
       batch.push(row);
       bytes += row.bytes + 1;
     }
     return batch;
+  }
+  /** Rows queued before 0.4.5, or before a credential was known, are scrubbed when
+   * they reach the head of the upload queue, and the stored copy is replaced so the
+   * outbox stops holding it. The parts of a split record are scrubbed together, so
+   * a credential that straddles two parts is found too. Returns whether any row changed. */
+  scrubQueued(rows) {
+    const redactor = this.redactor();
+    const done = /* @__PURE__ */ new Set();
+    let changed = false;
+    for (const row of rows) {
+      if (done.has(row.id)) continue;
+      const group = this.recordParts(row);
+      for (const part of group) done.add(part.row.id);
+      const contents = group.map((part) => part.episode.content);
+      const joined = contents.join("");
+      const clean = group.length > 1 ? redactor.text(joined) : joined;
+      const pieces = clean === joined ? contents : resplit(clean, contents.map((content) => content.length));
+      for (const [index, { row: queued, episode }] of group.entries()) {
+        const body = redactor.json(pieces[index] === episode.content ? queued.body : JSON.stringify({ ...episode, content: pieces[index] }));
+        if (body !== queued.body) {
+          this.replaceQueued(queued, body);
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+  /** The queued parts of the record `row` belongs to, in part order: appendRecord
+   * queues them in one transaction, so they sit at consecutive sequence numbers. */
+  recordParts(row) {
+    let episode;
+    try {
+      episode = JSON.parse(row.body);
+    } catch {
+      return [{ row, episode: { content: "" } }];
+    }
+    const { record_id: record2, part, parts } = episode.metadata ?? {};
+    if (typeof episode.content !== "string" || typeof record2 !== "string" || typeof part !== "number" || typeof parts !== "number" || parts < 2) {
+      return [{ row, episode: typeof episode.content === "string" ? episode : { ...episode, content: "" } }];
+    }
+    const siblings = this.db.prepare("SELECT seq,id,body,bytes,segment FROM outbox WHERE segment=? AND seq BETWEEN ? AND ? ORDER BY seq").all(row.segment, row.seq - (part - 1), row.seq + (parts - part));
+    return siblings.flatMap((sibling) => {
+      try {
+        const parsed = JSON.parse(sibling.body);
+        return parsed.metadata?.record_id === record2 && typeof parsed.content === "string" ? [{ row: sibling, episode: parsed }] : [];
+      } catch {
+        return [];
+      }
+    }).sort((a, b) => Number(a.episode.metadata.part) - Number(b.episode.metadata.part));
+  }
+  replaceQueued(row, body) {
+    const bytes = Buffer.byteLength(body);
+    this.transaction(() => {
+      const result = this.db.prepare("UPDATE outbox SET body=?,bytes=? WHERE id=? AND body=?").run(body, bytes, row.id, row.body);
+      if (result.changes) this.set("queueBytes", this.get("queueBytes", 0) - row.bytes + bytes);
+    });
   }
   ack(rows) {
     this.transaction(() => {
@@ -31743,15 +33623,17 @@ function shapeOf(record2) {
   }
   return { type: actorOf(record2) === "system" ? "capture_record" : "message", metadata: {} };
 }
-function appendRecord(store, source, raw, offset, origin = "transcript") {
+function appendRecord(store, source, original, offset, origin = "transcript") {
   let record2;
   try {
-    record2 = object2(JSON.parse(raw));
+    record2 = object2(JSON.parse(original));
   } catch {
     throw new Error(`Invalid JSONL at byte ${offset}; cursor retained for recovery.`);
   }
   const sourceEvent = typeof record2.uuid === "string" ? record2.uuid : record2.ordinal ?? offset;
-  const id = digest(JSON.stringify([source.id, origin, sourceEvent, raw]));
+  const id = digest2(JSON.stringify([source.id, origin, sourceEvent, original]));
+  const raw = store.redactor().json(original);
+  if (raw !== original) record2 = object2(JSON.parse(raw));
   const shape = shapeOf(record2);
   const width = Math.max(128, Math.floor((store.config.batchBytes - 8192) / 12));
   const parts = [];
@@ -31860,1669 +33742,6 @@ function collectAll(store) {
 
 // plugins/loom-memory/src/agent/delivery.ts
 import { randomUUID as randomUUID5 } from "node:crypto";
-
-// plugins/loom-memory/src/agent/auth.ts
-import { mkdir as mkdir3, readFile as readFile3, rm as rm3, stat as stat2 } from "node:fs/promises";
-import { join as join6 } from "node:path";
-import { randomBytes } from "node:crypto";
-
-// node_modules/jose/dist/webapi/lib/buffer_utils.js
-var encoder = new TextEncoder();
-var decoder = new TextDecoder();
-var MAX_INT32 = 2 ** 32;
-function concat(...buffers) {
-  const size = buffers.reduce((acc, { length }) => acc + length, 0);
-  const buf = new Uint8Array(size);
-  let i = 0;
-  for (const buffer of buffers) {
-    buf.set(buffer, i);
-    i += buffer.length;
-  }
-  return buf;
-}
-function writeUInt32BE(buf, value, offset) {
-  if (value < 0 || value >= MAX_INT32) {
-    throw new RangeError(`value must be >= 0 and <= ${MAX_INT32 - 1}. Received ${value}`);
-  }
-  buf.set([value >>> 24, value >>> 16, value >>> 8, value & 255], offset);
-}
-function uint64be(value) {
-  const high = Math.floor(value / MAX_INT32);
-  const low = value % MAX_INT32;
-  const buf = new Uint8Array(8);
-  writeUInt32BE(buf, high, 0);
-  writeUInt32BE(buf, low, 4);
-  return buf;
-}
-function uint32be(value) {
-  const buf = new Uint8Array(4);
-  writeUInt32BE(buf, value);
-  return buf;
-}
-function encode3(string4) {
-  const bytes = new Uint8Array(string4.length);
-  for (let i = 0; i < string4.length; i++) {
-    const code = string4.charCodeAt(i);
-    if (code > 127) {
-      throw new TypeError("non-ASCII string encountered in encode()");
-    }
-    bytes[i] = code;
-  }
-  return bytes;
-}
-
-// node_modules/jose/dist/webapi/lib/base64.js
-function encodeBase64(input) {
-  if (Uint8Array.prototype.toBase64) {
-    return input.toBase64();
-  }
-  const CHUNK_SIZE = 32768;
-  const arr = [];
-  for (let i = 0; i < input.length; i += CHUNK_SIZE) {
-    arr.push(String.fromCharCode.apply(null, input.subarray(i, i + CHUNK_SIZE)));
-  }
-  return btoa(arr.join(""));
-}
-function decodeBase64(encoded) {
-  if (Uint8Array.fromBase64) {
-    return Uint8Array.fromBase64(encoded);
-  }
-  const binary = atob(encoded);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
-// node_modules/jose/dist/webapi/util/base64url.js
-function decode3(input) {
-  if (Uint8Array.fromBase64) {
-    return Uint8Array.fromBase64(typeof input === "string" ? input : decoder.decode(input), {
-      alphabet: "base64url"
-    });
-  }
-  let encoded = input;
-  if (encoded instanceof Uint8Array) {
-    encoded = decoder.decode(encoded);
-  }
-  encoded = encoded.replace(/-/g, "+").replace(/_/g, "/");
-  try {
-    return decodeBase64(encoded);
-  } catch {
-    throw new TypeError("The input to be decoded is not correctly encoded.");
-  }
-}
-function encode4(input) {
-  let unencoded = input;
-  if (typeof unencoded === "string") {
-    unencoded = encoder.encode(unencoded);
-  }
-  if (Uint8Array.prototype.toBase64) {
-    return unencoded.toBase64({ alphabet: "base64url", omitPadding: true });
-  }
-  return encodeBase64(unencoded).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
-}
-
-// node_modules/jose/dist/webapi/lib/crypto_key.js
-var unusable = (name, prop = "algorithm.name") => new TypeError(`CryptoKey does not support this operation, its ${prop} must be ${name}`);
-var isAlgorithm = (algorithm, name) => algorithm.name === name;
-function getHashLength(hash2) {
-  return parseInt(hash2.name.slice(4), 10);
-}
-function checkHashLength(algorithm, expected) {
-  const actual = getHashLength(algorithm.hash);
-  if (actual !== expected)
-    throw unusable(`SHA-${expected}`, "algorithm.hash");
-}
-function checkUsage(key, usage) {
-  if (usage && !key.usages.includes(usage)) {
-    throw new TypeError(`CryptoKey does not support this operation, its usages must include ${usage}.`);
-  }
-}
-function checkEncCryptoKey(key, alg, usage) {
-  switch (alg) {
-    case "A128GCM":
-    case "A192GCM":
-    case "A256GCM": {
-      if (!isAlgorithm(key.algorithm, "AES-GCM"))
-        throw unusable("AES-GCM");
-      const expected = parseInt(alg.slice(1, 4), 10);
-      const actual = key.algorithm.length;
-      if (actual !== expected)
-        throw unusable(expected, "algorithm.length");
-      break;
-    }
-    case "A128KW":
-    case "A192KW":
-    case "A256KW": {
-      if (!isAlgorithm(key.algorithm, "AES-KW"))
-        throw unusable("AES-KW");
-      const expected = parseInt(alg.slice(1, 4), 10);
-      const actual = key.algorithm.length;
-      if (actual !== expected)
-        throw unusable(expected, "algorithm.length");
-      break;
-    }
-    case "ECDH": {
-      switch (key.algorithm.name) {
-        case "ECDH":
-        case "X25519":
-          break;
-        default:
-          throw unusable("ECDH or X25519");
-      }
-      break;
-    }
-    case "PBES2-HS256+A128KW":
-    case "PBES2-HS384+A192KW":
-    case "PBES2-HS512+A256KW":
-      if (!isAlgorithm(key.algorithm, "PBKDF2"))
-        throw unusable("PBKDF2");
-      break;
-    case "RSA-OAEP":
-    case "RSA-OAEP-256":
-    case "RSA-OAEP-384":
-    case "RSA-OAEP-512": {
-      if (!isAlgorithm(key.algorithm, "RSA-OAEP"))
-        throw unusable("RSA-OAEP");
-      checkHashLength(key.algorithm, parseInt(alg.slice(9), 10) || 1);
-      break;
-    }
-    default:
-      throw new TypeError("CryptoKey does not support this operation");
-  }
-  checkUsage(key, usage);
-}
-
-// node_modules/jose/dist/webapi/lib/invalid_key_input.js
-function message(msg, actual, ...types) {
-  types = types.filter(Boolean);
-  if (types.length > 2) {
-    const last = types.pop();
-    msg += `one of type ${types.join(", ")}, or ${last}.`;
-  } else if (types.length === 2) {
-    msg += `one of type ${types[0]} or ${types[1]}.`;
-  } else {
-    msg += `of type ${types[0]}.`;
-  }
-  if (actual == null) {
-    msg += ` Received ${actual}`;
-  } else if (typeof actual === "function" && actual.name) {
-    msg += ` Received function ${actual.name}`;
-  } else if (typeof actual === "object" && actual != null) {
-    if (actual.constructor?.name) {
-      msg += ` Received an instance of ${actual.constructor.name}`;
-    }
-  }
-  return msg;
-}
-var invalidKeyInput = (actual, ...types) => message("Key must be ", actual, ...types);
-var withAlg = (alg, actual, ...types) => message(`Key for the ${alg} algorithm must be `, actual, ...types);
-
-// node_modules/jose/dist/webapi/util/errors.js
-var JOSEError = class extends Error {
-  static code = "ERR_JOSE_GENERIC";
-  code = "ERR_JOSE_GENERIC";
-  constructor(message2, options) {
-    super(message2, options);
-    this.name = this.constructor.name;
-    Error.captureStackTrace?.(this, this.constructor);
-  }
-};
-var JOSEAlgNotAllowed = class extends JOSEError {
-  static code = "ERR_JOSE_ALG_NOT_ALLOWED";
-  code = "ERR_JOSE_ALG_NOT_ALLOWED";
-};
-var JOSENotSupported = class extends JOSEError {
-  static code = "ERR_JOSE_NOT_SUPPORTED";
-  code = "ERR_JOSE_NOT_SUPPORTED";
-};
-var JWEDecryptionFailed = class extends JOSEError {
-  static code = "ERR_JWE_DECRYPTION_FAILED";
-  code = "ERR_JWE_DECRYPTION_FAILED";
-  constructor(message2 = "decryption operation failed", options) {
-    super(message2, options);
-  }
-};
-var JWEInvalid = class extends JOSEError {
-  static code = "ERR_JWE_INVALID";
-  code = "ERR_JWE_INVALID";
-};
-var JWTInvalid = class extends JOSEError {
-  static code = "ERR_JWT_INVALID";
-  code = "ERR_JWT_INVALID";
-};
-
-// node_modules/jose/dist/webapi/lib/is_key_like.js
-function assertCryptoKey(key) {
-  if (!isCryptoKey(key)) {
-    throw new Error("CryptoKey instance expected");
-  }
-}
-var isCryptoKey = (key) => {
-  if (key?.[Symbol.toStringTag] === "CryptoKey")
-    return true;
-  try {
-    return key instanceof CryptoKey;
-  } catch {
-    return false;
-  }
-};
-var isKeyObject = (key) => key?.[Symbol.toStringTag] === "KeyObject";
-var isKeyLike = (key) => isCryptoKey(key) || isKeyObject(key);
-
-// node_modules/jose/dist/webapi/lib/content_encryption.js
-function cekLength(alg) {
-  switch (alg) {
-    case "A128GCM":
-      return 128;
-    case "A192GCM":
-      return 192;
-    case "A256GCM":
-    case "A128CBC-HS256":
-      return 256;
-    case "A192CBC-HS384":
-      return 384;
-    case "A256CBC-HS512":
-      return 512;
-    default:
-      throw new JOSENotSupported(`Unsupported JWE Algorithm: ${alg}`);
-  }
-}
-var generateCek = (alg) => crypto.getRandomValues(new Uint8Array(cekLength(alg) >> 3));
-function checkCekLength(cek, expected) {
-  const actual = cek.byteLength << 3;
-  if (actual !== expected) {
-    throw new JWEInvalid(`Invalid Content Encryption Key length. Expected ${expected} bits, got ${actual} bits`);
-  }
-}
-function ivBitLength(alg) {
-  switch (alg) {
-    case "A128GCM":
-    case "A128GCMKW":
-    case "A192GCM":
-    case "A192GCMKW":
-    case "A256GCM":
-    case "A256GCMKW":
-      return 96;
-    case "A128CBC-HS256":
-    case "A192CBC-HS384":
-    case "A256CBC-HS512":
-      return 128;
-    default:
-      throw new JOSENotSupported(`Unsupported JWE Algorithm: ${alg}`);
-  }
-}
-function checkIvLength(enc, iv) {
-  if (iv.length << 3 !== ivBitLength(enc)) {
-    throw new JWEInvalid("Invalid Initialization Vector length");
-  }
-}
-async function cbcKeySetup(enc, cek, usage) {
-  if (!(cek instanceof Uint8Array)) {
-    throw new TypeError(invalidKeyInput(cek, "Uint8Array"));
-  }
-  const keySize = parseInt(enc.slice(1, 4), 10);
-  const encKey = await crypto.subtle.importKey("raw", cek.subarray(keySize >> 3), "AES-CBC", false, [usage]);
-  const macKey = await crypto.subtle.importKey("raw", cek.subarray(0, keySize >> 3), {
-    hash: `SHA-${keySize << 1}`,
-    name: "HMAC"
-  }, false, ["sign"]);
-  return { encKey, macKey, keySize };
-}
-async function cbcHmacTag(macKey, macData, keySize) {
-  return new Uint8Array((await crypto.subtle.sign("HMAC", macKey, macData)).slice(0, keySize >> 3));
-}
-async function timingSafeEqual(a, b) {
-  if (!(a instanceof Uint8Array)) {
-    throw new TypeError("First argument must be a buffer");
-  }
-  if (!(b instanceof Uint8Array)) {
-    throw new TypeError("Second argument must be a buffer");
-  }
-  const algorithm = { name: "HMAC", hash: "SHA-256" };
-  const key = await crypto.subtle.generateKey(algorithm, false, ["sign"]);
-  const aHmac = new Uint8Array(await crypto.subtle.sign(algorithm, key, a));
-  const bHmac = new Uint8Array(await crypto.subtle.sign(algorithm, key, b));
-  let out = 0;
-  let i = -1;
-  while (++i < 32) {
-    out |= aHmac[i] ^ bHmac[i];
-  }
-  return out === 0;
-}
-async function cbcDecrypt(enc, cek, ciphertext, iv, tag2, aad) {
-  const { encKey, macKey, keySize } = await cbcKeySetup(enc, cek, "decrypt");
-  const macData = concat(aad, iv, ciphertext, uint64be(aad.length << 3));
-  const expectedTag = await cbcHmacTag(macKey, macData, keySize);
-  let macCheckPassed;
-  try {
-    macCheckPassed = await timingSafeEqual(tag2, expectedTag);
-  } catch {
-  }
-  if (!macCheckPassed) {
-    throw new JWEDecryptionFailed();
-  }
-  let plaintext;
-  try {
-    plaintext = new Uint8Array(await crypto.subtle.decrypt({ iv, name: "AES-CBC" }, encKey, ciphertext));
-  } catch {
-  }
-  if (!plaintext) {
-    throw new JWEDecryptionFailed();
-  }
-  return plaintext;
-}
-async function gcmDecrypt(enc, cek, ciphertext, iv, tag2, aad) {
-  let encKey;
-  if (cek instanceof Uint8Array) {
-    encKey = await crypto.subtle.importKey("raw", cek, "AES-GCM", false, ["decrypt"]);
-  } else {
-    checkEncCryptoKey(cek, enc, "decrypt");
-    encKey = cek;
-  }
-  try {
-    return new Uint8Array(await crypto.subtle.decrypt({
-      additionalData: aad,
-      iv,
-      name: "AES-GCM",
-      tagLength: 128
-    }, encKey, concat(ciphertext, tag2)));
-  } catch {
-    throw new JWEDecryptionFailed();
-  }
-}
-var unsupportedEnc = "Unsupported JWE Content Encryption Algorithm";
-async function decrypt(enc, cek, ciphertext, iv, tag2, aad) {
-  if (!isCryptoKey(cek) && !(cek instanceof Uint8Array)) {
-    throw new TypeError(invalidKeyInput(cek, "CryptoKey", "KeyObject", "Uint8Array", "JSON Web Key"));
-  }
-  if (!iv) {
-    throw new JWEInvalid("JWE Initialization Vector missing");
-  }
-  if (!tag2) {
-    throw new JWEInvalid("JWE Authentication Tag missing");
-  }
-  checkIvLength(enc, iv);
-  switch (enc) {
-    case "A128CBC-HS256":
-    case "A192CBC-HS384":
-    case "A256CBC-HS512":
-      if (cek instanceof Uint8Array)
-        checkCekLength(cek, parseInt(enc.slice(-3), 10));
-      return cbcDecrypt(enc, cek, ciphertext, iv, tag2, aad);
-    case "A128GCM":
-    case "A192GCM":
-    case "A256GCM":
-      if (cek instanceof Uint8Array)
-        checkCekLength(cek, parseInt(enc.slice(1, 4), 10));
-      return gcmDecrypt(enc, cek, ciphertext, iv, tag2, aad);
-    default:
-      throw new JOSENotSupported(unsupportedEnc);
-  }
-}
-
-// node_modules/jose/dist/webapi/lib/helpers.js
-function decodeBase64url(value, label, ErrorClass) {
-  try {
-    return decode3(value);
-  } catch {
-    throw new ErrorClass(`Failed to base64url decode the ${label}`);
-  }
-}
-async function digest2(algorithm, data) {
-  const subtleDigest = `SHA-${algorithm.slice(-3)}`;
-  return new Uint8Array(await crypto.subtle.digest(subtleDigest, data));
-}
-
-// node_modules/jose/dist/webapi/lib/type_checks.js
-var isObjectLike = (value) => typeof value === "object" && value !== null;
-function isObject2(input) {
-  if (!isObjectLike(input) || Object.prototype.toString.call(input) !== "[object Object]") {
-    return false;
-  }
-  if (Object.getPrototypeOf(input) === null) {
-    return true;
-  }
-  let proto = input;
-  while (Object.getPrototypeOf(proto) !== null) {
-    proto = Object.getPrototypeOf(proto);
-  }
-  return Object.getPrototypeOf(input) === proto;
-}
-function isDisjoint(...headers) {
-  const sources = headers.filter(Boolean);
-  if (sources.length === 0 || sources.length === 1) {
-    return true;
-  }
-  let acc;
-  for (const header of sources) {
-    const parameters = Object.keys(header);
-    if (!acc || acc.size === 0) {
-      acc = new Set(parameters);
-      continue;
-    }
-    for (const parameter of parameters) {
-      if (acc.has(parameter)) {
-        return false;
-      }
-      acc.add(parameter);
-    }
-  }
-  return true;
-}
-var isJWK = (key) => isObject2(key) && typeof key.kty === "string";
-var isPrivateJWK = (key) => key.kty !== "oct" && (key.kty === "AKP" && typeof key.priv === "string" || typeof key.d === "string");
-var isPublicJWK = (key) => key.kty !== "oct" && key.d === void 0 && key.priv === void 0;
-var isSecretJWK = (key) => key.kty === "oct" && typeof key.k === "string";
-
-// node_modules/jose/dist/webapi/lib/aeskw.js
-function checkKeySize(key, alg) {
-  if (key.algorithm.length !== parseInt(alg.slice(1, 4), 10)) {
-    throw new TypeError(`Invalid key size for alg: ${alg}`);
-  }
-}
-function getCryptoKey(key, alg, usage) {
-  if (key instanceof Uint8Array) {
-    return crypto.subtle.importKey("raw", key, "AES-KW", true, [usage]);
-  }
-  checkEncCryptoKey(key, alg, usage);
-  return key;
-}
-async function unwrap(alg, key, encryptedKey) {
-  const cryptoKey = await getCryptoKey(key, alg, "unwrapKey");
-  checkKeySize(cryptoKey, alg);
-  const cryptoKeyCek = await crypto.subtle.unwrapKey("raw", encryptedKey, cryptoKey, "AES-KW", { hash: "SHA-256", name: "HMAC" }, true, ["sign"]);
-  return new Uint8Array(await crypto.subtle.exportKey("raw", cryptoKeyCek));
-}
-
-// node_modules/jose/dist/webapi/lib/ecdhes.js
-function lengthAndInput(input) {
-  return concat(uint32be(input.length), input);
-}
-async function concatKdf(Z, L, OtherInfo) {
-  const dkLen = L >> 3;
-  const hashLen = 32;
-  const reps = Math.ceil(dkLen / hashLen);
-  const dk = new Uint8Array(reps * hashLen);
-  for (let i = 1; i <= reps; i++) {
-    const hashInput = new Uint8Array(4 + Z.length + OtherInfo.length);
-    hashInput.set(uint32be(i), 0);
-    hashInput.set(Z, 4);
-    hashInput.set(OtherInfo, 4 + Z.length);
-    const hashResult = await digest2("sha256", hashInput);
-    dk.set(hashResult, (i - 1) * hashLen);
-  }
-  return dk.slice(0, dkLen);
-}
-async function deriveKey(publicKey, privateKey, algorithm, keyLength, apu = new Uint8Array(), apv = new Uint8Array()) {
-  checkEncCryptoKey(publicKey, "ECDH");
-  checkEncCryptoKey(privateKey, "ECDH", "deriveBits");
-  const algorithmID = lengthAndInput(encode3(algorithm));
-  const partyUInfo = lengthAndInput(apu);
-  const partyVInfo = lengthAndInput(apv);
-  const suppPubInfo = uint32be(keyLength);
-  const suppPrivInfo = new Uint8Array();
-  const otherInfo = concat(algorithmID, partyUInfo, partyVInfo, suppPubInfo, suppPrivInfo);
-  const Z = new Uint8Array(await crypto.subtle.deriveBits({
-    name: publicKey.algorithm.name,
-    public: publicKey
-  }, privateKey, getEcdhBitLength(publicKey)));
-  return concatKdf(Z, keyLength, otherInfo);
-}
-function getEcdhBitLength(publicKey) {
-  if (publicKey.algorithm.name === "X25519") {
-    return 256;
-  }
-  return Math.ceil(parseInt(publicKey.algorithm.namedCurve.slice(-3), 10) / 8) << 3;
-}
-function allowed(key) {
-  switch (key.algorithm.namedCurve) {
-    case "P-256":
-    case "P-384":
-    case "P-521":
-      return true;
-    default:
-      return key.algorithm.name === "X25519";
-  }
-}
-
-// node_modules/jose/dist/webapi/lib/pbes2kw.js
-function getCryptoKey2(key, alg) {
-  if (key instanceof Uint8Array) {
-    return crypto.subtle.importKey("raw", key, "PBKDF2", false, [
-      "deriveBits"
-    ]);
-  }
-  checkEncCryptoKey(key, alg, "deriveBits");
-  return key;
-}
-var concatSalt = (alg, p2sInput) => concat(encode3(alg), Uint8Array.of(0), p2sInput);
-async function deriveKey2(p2s, alg, p2c, key) {
-  if (!(p2s instanceof Uint8Array) || p2s.length < 8) {
-    throw new JWEInvalid("PBES2 Salt Input must be 8 or more octets");
-  }
-  if (!Number.isSafeInteger(p2c) || Math.sign(p2c) !== 1) {
-    throw new JWEInvalid("PBES2 Count Input must be a positive integer");
-  }
-  const salt = concatSalt(alg, p2s);
-  const keylen = parseInt(alg.slice(13, 16), 10);
-  const subtleAlg = {
-    hash: `SHA-${alg.slice(8, 11)}`,
-    iterations: p2c,
-    name: "PBKDF2",
-    salt
-  };
-  const cryptoKey = await getCryptoKey2(key, alg);
-  return new Uint8Array(await crypto.subtle.deriveBits(subtleAlg, cryptoKey, keylen));
-}
-async function unwrap2(alg, key, encryptedKey, p2c, p2s) {
-  const derived = await deriveKey2(p2s, alg, p2c, key);
-  return unwrap(alg.slice(-6), derived, encryptedKey);
-}
-
-// node_modules/jose/dist/webapi/lib/signing.js
-function checkKeyLength(alg, key) {
-  if (alg.startsWith("RS") || alg.startsWith("PS")) {
-    const { modulusLength } = key.algorithm;
-    if (typeof modulusLength !== "number" || modulusLength < 2048) {
-      throw new TypeError(`${alg} requires key modulusLength to be 2048 bits or larger`);
-    }
-  }
-}
-
-// node_modules/jose/dist/webapi/lib/rsaes.js
-var subtleAlgorithm = (alg) => {
-  switch (alg) {
-    case "RSA-OAEP":
-    case "RSA-OAEP-256":
-    case "RSA-OAEP-384":
-    case "RSA-OAEP-512":
-      return "RSA-OAEP";
-    default:
-      throw new JOSENotSupported(`alg ${alg} is not supported either by JOSE or your javascript runtime`);
-  }
-};
-async function decrypt2(alg, key, encryptedKey) {
-  checkEncCryptoKey(key, alg, "decrypt");
-  checkKeyLength(alg, key);
-  return new Uint8Array(await crypto.subtle.decrypt(subtleAlgorithm(alg), key, encryptedKey));
-}
-
-// node_modules/jose/dist/webapi/lib/jwk_to_key.js
-var unsupportedAlg = 'Invalid or unsupported JWK "alg" (Algorithm) Parameter value';
-function subtleMapping(jwk) {
-  let algorithm;
-  let keyUsages;
-  switch (jwk.kty) {
-    case "AKP": {
-      switch (jwk.alg) {
-        case "ML-DSA-44":
-        case "ML-DSA-65":
-        case "ML-DSA-87":
-          algorithm = { name: jwk.alg };
-          keyUsages = jwk.priv ? ["sign"] : ["verify"];
-          break;
-        default:
-          throw new JOSENotSupported(unsupportedAlg);
-      }
-      break;
-    }
-    case "RSA": {
-      switch (jwk.alg) {
-        case "PS256":
-        case "PS384":
-        case "PS512":
-          algorithm = { name: "RSA-PSS", hash: `SHA-${jwk.alg.slice(-3)}` };
-          keyUsages = jwk.d ? ["sign"] : ["verify"];
-          break;
-        case "RS256":
-        case "RS384":
-        case "RS512":
-          algorithm = { name: "RSASSA-PKCS1-v1_5", hash: `SHA-${jwk.alg.slice(-3)}` };
-          keyUsages = jwk.d ? ["sign"] : ["verify"];
-          break;
-        case "RSA-OAEP":
-        case "RSA-OAEP-256":
-        case "RSA-OAEP-384":
-        case "RSA-OAEP-512":
-          algorithm = {
-            name: "RSA-OAEP",
-            hash: `SHA-${parseInt(jwk.alg.slice(-3), 10) || 1}`
-          };
-          keyUsages = jwk.d ? ["decrypt", "unwrapKey"] : ["encrypt", "wrapKey"];
-          break;
-        default:
-          throw new JOSENotSupported(unsupportedAlg);
-      }
-      break;
-    }
-    case "EC": {
-      switch (jwk.alg) {
-        case "ES256":
-        case "ES384":
-        case "ES512":
-          algorithm = {
-            name: "ECDSA",
-            namedCurve: { ES256: "P-256", ES384: "P-384", ES512: "P-521" }[jwk.alg]
-          };
-          keyUsages = jwk.d ? ["sign"] : ["verify"];
-          break;
-        case "ECDH-ES":
-        case "ECDH-ES+A128KW":
-        case "ECDH-ES+A192KW":
-        case "ECDH-ES+A256KW":
-          algorithm = { name: "ECDH", namedCurve: jwk.crv };
-          keyUsages = jwk.d ? ["deriveBits"] : [];
-          break;
-        default:
-          throw new JOSENotSupported(unsupportedAlg);
-      }
-      break;
-    }
-    case "OKP": {
-      switch (jwk.alg) {
-        case "Ed25519":
-        case "EdDSA":
-          algorithm = { name: "Ed25519" };
-          keyUsages = jwk.d ? ["sign"] : ["verify"];
-          break;
-        case "ECDH-ES":
-        case "ECDH-ES+A128KW":
-        case "ECDH-ES+A192KW":
-        case "ECDH-ES+A256KW":
-          algorithm = { name: jwk.crv };
-          keyUsages = jwk.d ? ["deriveBits"] : [];
-          break;
-        default:
-          throw new JOSENotSupported(unsupportedAlg);
-      }
-      break;
-    }
-    default:
-      throw new JOSENotSupported('Invalid or unsupported JWK "kty" (Key Type) Parameter value');
-  }
-  return { algorithm, keyUsages };
-}
-async function jwkToKey(jwk) {
-  if (!jwk.alg) {
-    throw new TypeError('"alg" argument is required when "jwk.alg" is not present');
-  }
-  const { algorithm, keyUsages } = subtleMapping(jwk);
-  const keyData = { ...jwk };
-  if (keyData.kty !== "AKP") {
-    delete keyData.alg;
-  }
-  delete keyData.use;
-  return crypto.subtle.importKey("jwk", keyData, algorithm, jwk.ext ?? (jwk.d || jwk.priv ? false : true), jwk.key_ops ?? keyUsages);
-}
-
-// node_modules/jose/dist/webapi/lib/normalize_key.js
-var unusableForAlg = "given KeyObject instance cannot be used for this algorithm";
-var cache;
-var handleJWK = async (key, jwk, alg, freeze = false) => {
-  cache ||= /* @__PURE__ */ new WeakMap();
-  let cached2 = cache.get(key);
-  if (cached2?.[alg]) {
-    return cached2[alg];
-  }
-  const cryptoKey = await jwkToKey({ ...jwk, alg });
-  if (freeze)
-    Object.freeze(key);
-  if (!cached2) {
-    cache.set(key, { [alg]: cryptoKey });
-  } else {
-    cached2[alg] = cryptoKey;
-  }
-  return cryptoKey;
-};
-var handleKeyObject = (keyObject, alg) => {
-  cache ||= /* @__PURE__ */ new WeakMap();
-  let cached2 = cache.get(keyObject);
-  if (cached2?.[alg]) {
-    return cached2[alg];
-  }
-  const isPublic = keyObject.type === "public";
-  const extractable = isPublic ? true : false;
-  let cryptoKey;
-  if (keyObject.asymmetricKeyType === "x25519") {
-    switch (alg) {
-      case "ECDH-ES":
-      case "ECDH-ES+A128KW":
-      case "ECDH-ES+A192KW":
-      case "ECDH-ES+A256KW":
-        break;
-      default:
-        throw new TypeError(unusableForAlg);
-    }
-    cryptoKey = keyObject.toCryptoKey(keyObject.asymmetricKeyType, extractable, isPublic ? [] : ["deriveBits"]);
-  }
-  if (keyObject.asymmetricKeyType === "ed25519") {
-    if (alg !== "EdDSA" && alg !== "Ed25519") {
-      throw new TypeError(unusableForAlg);
-    }
-    cryptoKey = keyObject.toCryptoKey(keyObject.asymmetricKeyType, extractable, [
-      isPublic ? "verify" : "sign"
-    ]);
-  }
-  switch (keyObject.asymmetricKeyType) {
-    case "ml-dsa-44":
-    case "ml-dsa-65":
-    case "ml-dsa-87": {
-      if (alg !== keyObject.asymmetricKeyType.toUpperCase()) {
-        throw new TypeError(unusableForAlg);
-      }
-      cryptoKey = keyObject.toCryptoKey(keyObject.asymmetricKeyType, extractable, [
-        isPublic ? "verify" : "sign"
-      ]);
-    }
-  }
-  if (keyObject.asymmetricKeyType === "rsa") {
-    let hash2;
-    switch (alg) {
-      case "RSA-OAEP":
-        hash2 = "SHA-1";
-        break;
-      case "RS256":
-      case "PS256":
-      case "RSA-OAEP-256":
-        hash2 = "SHA-256";
-        break;
-      case "RS384":
-      case "PS384":
-      case "RSA-OAEP-384":
-        hash2 = "SHA-384";
-        break;
-      case "RS512":
-      case "PS512":
-      case "RSA-OAEP-512":
-        hash2 = "SHA-512";
-        break;
-      default:
-        throw new TypeError(unusableForAlg);
-    }
-    if (alg.startsWith("RSA-OAEP")) {
-      return keyObject.toCryptoKey({
-        name: "RSA-OAEP",
-        hash: hash2
-      }, extractable, isPublic ? ["encrypt"] : ["decrypt"]);
-    }
-    cryptoKey = keyObject.toCryptoKey({
-      name: alg.startsWith("PS") ? "RSA-PSS" : "RSASSA-PKCS1-v1_5",
-      hash: hash2
-    }, extractable, [isPublic ? "verify" : "sign"]);
-  }
-  if (keyObject.asymmetricKeyType === "ec") {
-    const nist = /* @__PURE__ */ new Map([
-      ["prime256v1", "P-256"],
-      ["secp384r1", "P-384"],
-      ["secp521r1", "P-521"]
-    ]);
-    const namedCurve = nist.get(keyObject.asymmetricKeyDetails?.namedCurve);
-    if (!namedCurve) {
-      throw new TypeError(unusableForAlg);
-    }
-    const expectedCurve = { ES256: "P-256", ES384: "P-384", ES512: "P-521" };
-    if (expectedCurve[alg] && namedCurve === expectedCurve[alg]) {
-      cryptoKey = keyObject.toCryptoKey({
-        name: "ECDSA",
-        namedCurve
-      }, extractable, [isPublic ? "verify" : "sign"]);
-    }
-    if (alg.startsWith("ECDH-ES")) {
-      cryptoKey = keyObject.toCryptoKey({
-        name: "ECDH",
-        namedCurve
-      }, extractable, isPublic ? [] : ["deriveBits"]);
-    }
-  }
-  if (!cryptoKey) {
-    throw new TypeError(unusableForAlg);
-  }
-  if (!cached2) {
-    cache.set(keyObject, { [alg]: cryptoKey });
-  } else {
-    cached2[alg] = cryptoKey;
-  }
-  return cryptoKey;
-};
-async function normalizeKey(key, alg) {
-  if (key instanceof Uint8Array) {
-    return key;
-  }
-  if (isCryptoKey(key)) {
-    return key;
-  }
-  if (isKeyObject(key)) {
-    if (key.type === "secret") {
-      return key.export();
-    }
-    if ("toCryptoKey" in key && typeof key.toCryptoKey === "function") {
-      try {
-        return handleKeyObject(key, alg);
-      } catch (err) {
-        if (err instanceof TypeError) {
-          throw err;
-        }
-      }
-    }
-    let jwk = key.export({ format: "jwk" });
-    return handleJWK(key, jwk, alg);
-  }
-  if (isJWK(key)) {
-    if (key.k) {
-      return decode3(key.k);
-    }
-    return handleJWK(key, key, alg, true);
-  }
-  throw new Error("unreachable");
-}
-
-// node_modules/jose/dist/webapi/key/import.js
-async function importJWK(jwk, alg, options) {
-  if (!isObject2(jwk)) {
-    throw new TypeError("JWK must be an object");
-  }
-  let ext;
-  alg ??= jwk.alg;
-  ext ??= options?.extractable ?? jwk.ext;
-  switch (jwk.kty) {
-    case "oct":
-      if (typeof jwk.k !== "string" || !jwk.k) {
-        throw new TypeError('missing "k" (Key Value) Parameter value');
-      }
-      return decode3(jwk.k);
-    case "RSA":
-      if ("oth" in jwk && jwk.oth !== void 0) {
-        throw new JOSENotSupported('RSA JWK "oth" (Other Primes Info) Parameter value is not supported');
-      }
-      return jwkToKey({ ...jwk, alg, ext });
-    case "AKP": {
-      if (typeof jwk.alg !== "string" || !jwk.alg) {
-        throw new TypeError('missing "alg" (Algorithm) Parameter value');
-      }
-      if (alg !== void 0 && alg !== jwk.alg) {
-        throw new TypeError("JWK alg and alg option value mismatch");
-      }
-      return jwkToKey({ ...jwk, ext });
-    }
-    case "EC":
-    case "OKP":
-      return jwkToKey({ ...jwk, alg, ext });
-    default:
-      throw new JOSENotSupported('Unsupported "kty" (Key Type) Parameter value');
-  }
-}
-
-// node_modules/jose/dist/webapi/lib/key_to_jwk.js
-async function keyToJWK(key) {
-  if (isKeyObject(key)) {
-    if (key.type === "secret") {
-      key = key.export();
-    } else {
-      return key.export({ format: "jwk" });
-    }
-  }
-  if (key instanceof Uint8Array) {
-    return {
-      kty: "oct",
-      k: encode4(key)
-    };
-  }
-  if (!isCryptoKey(key)) {
-    throw new TypeError(invalidKeyInput(key, "CryptoKey", "KeyObject", "Uint8Array"));
-  }
-  if (!key.extractable) {
-    throw new TypeError("non-extractable CryptoKey cannot be exported as a JWK");
-  }
-  const { ext, key_ops, alg, use, ...jwk } = await crypto.subtle.exportKey("jwk", key);
-  if (jwk.kty === "AKP") {
-    ;
-    jwk.alg = alg;
-  }
-  return jwk;
-}
-
-// node_modules/jose/dist/webapi/key/export.js
-async function exportJWK(key) {
-  return keyToJWK(key);
-}
-
-// node_modules/jose/dist/webapi/lib/aesgcmkw.js
-async function unwrap3(alg, key, encryptedKey, iv, tag2) {
-  const jweAlgorithm = alg.slice(0, 7);
-  return decrypt(jweAlgorithm, key, encryptedKey, iv, tag2, new Uint8Array());
-}
-
-// node_modules/jose/dist/webapi/lib/key_management.js
-var unsupportedAlgHeader = 'Invalid or unsupported "alg" (JWE Algorithm) header value';
-function assertEncryptedKey(encryptedKey) {
-  if (encryptedKey === void 0)
-    throw new JWEInvalid("JWE Encrypted Key missing");
-}
-async function decryptKeyManagement(alg, key, encryptedKey, joseHeader, options) {
-  switch (alg) {
-    case "dir": {
-      if (encryptedKey !== void 0)
-        throw new JWEInvalid("Encountered unexpected JWE Encrypted Key");
-      return key;
-    }
-    case "ECDH-ES":
-      if (encryptedKey !== void 0)
-        throw new JWEInvalid("Encountered unexpected JWE Encrypted Key");
-    case "ECDH-ES+A128KW":
-    case "ECDH-ES+A192KW":
-    case "ECDH-ES+A256KW": {
-      if (!isObject2(joseHeader.epk))
-        throw new JWEInvalid(`JOSE Header "epk" (Ephemeral Public Key) missing or invalid`);
-      assertCryptoKey(key);
-      if (!allowed(key))
-        throw new JOSENotSupported("ECDH with the provided key is not allowed or not supported by your javascript runtime");
-      const epk = await importJWK(joseHeader.epk, alg);
-      assertCryptoKey(epk);
-      let partyUInfo;
-      let partyVInfo;
-      if (joseHeader.apu !== void 0) {
-        if (typeof joseHeader.apu !== "string")
-          throw new JWEInvalid(`JOSE Header "apu" (Agreement PartyUInfo) invalid`);
-        partyUInfo = decodeBase64url(joseHeader.apu, "apu", JWEInvalid);
-      }
-      if (joseHeader.apv !== void 0) {
-        if (typeof joseHeader.apv !== "string")
-          throw new JWEInvalid(`JOSE Header "apv" (Agreement PartyVInfo) invalid`);
-        partyVInfo = decodeBase64url(joseHeader.apv, "apv", JWEInvalid);
-      }
-      const sharedSecret = await deriveKey(epk, key, alg === "ECDH-ES" ? joseHeader.enc : alg, alg === "ECDH-ES" ? cekLength(joseHeader.enc) : parseInt(alg.slice(-5, -2), 10), partyUInfo, partyVInfo);
-      if (alg === "ECDH-ES")
-        return sharedSecret;
-      assertEncryptedKey(encryptedKey);
-      return unwrap(alg.slice(-6), sharedSecret, encryptedKey);
-    }
-    case "RSA-OAEP":
-    case "RSA-OAEP-256":
-    case "RSA-OAEP-384":
-    case "RSA-OAEP-512": {
-      assertEncryptedKey(encryptedKey);
-      assertCryptoKey(key);
-      return decrypt2(alg, key, encryptedKey);
-    }
-    case "PBES2-HS256+A128KW":
-    case "PBES2-HS384+A192KW":
-    case "PBES2-HS512+A256KW": {
-      assertEncryptedKey(encryptedKey);
-      if (typeof joseHeader.p2c !== "number")
-        throw new JWEInvalid(`JOSE Header "p2c" (PBES2 Count) missing or invalid`);
-      const p2cLimit = options?.maxPBES2Count || 1e4;
-      if (joseHeader.p2c > p2cLimit)
-        throw new JWEInvalid(`JOSE Header "p2c" (PBES2 Count) out is of acceptable bounds`);
-      if (typeof joseHeader.p2s !== "string")
-        throw new JWEInvalid(`JOSE Header "p2s" (PBES2 Salt) missing or invalid`);
-      let p2s;
-      p2s = decodeBase64url(joseHeader.p2s, "p2s", JWEInvalid);
-      return unwrap2(alg, key, encryptedKey, joseHeader.p2c, p2s);
-    }
-    case "A128KW":
-    case "A192KW":
-    case "A256KW": {
-      assertEncryptedKey(encryptedKey);
-      return unwrap(alg, key, encryptedKey);
-    }
-    case "A128GCMKW":
-    case "A192GCMKW":
-    case "A256GCMKW": {
-      assertEncryptedKey(encryptedKey);
-      if (typeof joseHeader.iv !== "string")
-        throw new JWEInvalid(`JOSE Header "iv" (Initialization Vector) missing or invalid`);
-      if (typeof joseHeader.tag !== "string")
-        throw new JWEInvalid(`JOSE Header "tag" (Authentication Tag) missing or invalid`);
-      let iv;
-      iv = decodeBase64url(joseHeader.iv, "iv", JWEInvalid);
-      let tag2;
-      tag2 = decodeBase64url(joseHeader.tag, "tag", JWEInvalid);
-      return unwrap3(alg, key, encryptedKey, iv, tag2);
-    }
-    default: {
-      throw new JOSENotSupported(unsupportedAlgHeader);
-    }
-  }
-}
-
-// node_modules/jose/dist/webapi/lib/validate_crit.js
-function validateCrit(Err, recognizedDefault, recognizedOption, protectedHeader, joseHeader) {
-  if (joseHeader.crit !== void 0 && protectedHeader?.crit === void 0) {
-    throw new Err('"crit" (Critical) Header Parameter MUST be integrity protected');
-  }
-  if (!protectedHeader || protectedHeader.crit === void 0) {
-    return /* @__PURE__ */ new Set();
-  }
-  if (!Array.isArray(protectedHeader.crit) || protectedHeader.crit.length === 0 || protectedHeader.crit.some((input) => typeof input !== "string" || input.length === 0)) {
-    throw new Err('"crit" (Critical) Header Parameter MUST be an array of non-empty strings when present');
-  }
-  let recognized;
-  if (recognizedOption !== void 0) {
-    recognized = new Map([...Object.entries(recognizedOption), ...recognizedDefault.entries()]);
-  } else {
-    recognized = recognizedDefault;
-  }
-  for (const parameter of protectedHeader.crit) {
-    if (!recognized.has(parameter)) {
-      throw new JOSENotSupported(`Extension Header Parameter "${parameter}" is not recognized`);
-    }
-    if (joseHeader[parameter] === void 0) {
-      throw new Err(`Extension Header Parameter "${parameter}" is missing`);
-    }
-    if (recognized.get(parameter) && protectedHeader[parameter] === void 0) {
-      throw new Err(`Extension Header Parameter "${parameter}" MUST be integrity protected`);
-    }
-  }
-  return new Set(protectedHeader.crit);
-}
-
-// node_modules/jose/dist/webapi/lib/validate_algorithms.js
-function validateAlgorithms(option, algorithms) {
-  if (algorithms !== void 0 && (!Array.isArray(algorithms) || algorithms.some((s) => typeof s !== "string"))) {
-    throw new TypeError(`"${option}" option must be an array of strings`);
-  }
-  if (!algorithms) {
-    return void 0;
-  }
-  return new Set(algorithms);
-}
-
-// node_modules/jose/dist/webapi/lib/check_key_type.js
-var tag = (key) => key?.[Symbol.toStringTag];
-var jwkMatchesOp = (alg, key, usage) => {
-  if (key.use !== void 0) {
-    let expected;
-    switch (usage) {
-      case "sign":
-      case "verify":
-        expected = "sig";
-        break;
-      case "encrypt":
-      case "decrypt":
-        expected = "enc";
-        break;
-    }
-    if (key.use !== expected) {
-      throw new TypeError(`Invalid key for this operation, its "use" must be "${expected}" when present`);
-    }
-  }
-  if (key.alg !== void 0 && key.alg !== alg) {
-    throw new TypeError(`Invalid key for this operation, its "alg" must be "${alg}" when present`);
-  }
-  if (Array.isArray(key.key_ops)) {
-    let expectedKeyOp;
-    switch (true) {
-      case (usage === "sign" || usage === "verify"):
-      case alg === "dir":
-      case alg.includes("CBC-HS"):
-        expectedKeyOp = usage;
-        break;
-      case alg.startsWith("PBES2"):
-        expectedKeyOp = "deriveBits";
-        break;
-      case /^A\d{3}(?:GCM)?(?:KW)?$/.test(alg):
-        if (!alg.includes("GCM") && alg.endsWith("KW")) {
-          expectedKeyOp = usage === "encrypt" ? "wrapKey" : "unwrapKey";
-        } else {
-          expectedKeyOp = usage;
-        }
-        break;
-      case (usage === "encrypt" && alg.startsWith("RSA")):
-        expectedKeyOp = "wrapKey";
-        break;
-      case usage === "decrypt":
-        expectedKeyOp = alg.startsWith("RSA") ? "unwrapKey" : "deriveBits";
-        break;
-    }
-    if (expectedKeyOp && key.key_ops?.includes?.(expectedKeyOp) === false) {
-      throw new TypeError(`Invalid key for this operation, its "key_ops" must include "${expectedKeyOp}" when present`);
-    }
-  }
-  return true;
-};
-var symmetricTypeCheck = (alg, key, usage) => {
-  if (key instanceof Uint8Array)
-    return;
-  if (isJWK(key)) {
-    if (isSecretJWK(key) && jwkMatchesOp(alg, key, usage))
-      return;
-    throw new TypeError(`JSON Web Key for symmetric algorithms must have JWK "kty" (Key Type) equal to "oct" and the JWK "k" (Key Value) present`);
-  }
-  if (!isKeyLike(key)) {
-    throw new TypeError(withAlg(alg, key, "CryptoKey", "KeyObject", "JSON Web Key", "Uint8Array"));
-  }
-  if (key.type !== "secret") {
-    throw new TypeError(`${tag(key)} instances for symmetric algorithms must be of type "secret"`);
-  }
-};
-var asymmetricTypeCheck = (alg, key, usage) => {
-  if (isJWK(key)) {
-    switch (usage) {
-      case "decrypt":
-      case "sign":
-        if (isPrivateJWK(key) && jwkMatchesOp(alg, key, usage))
-          return;
-        throw new TypeError(`JSON Web Key for this operation must be a private JWK`);
-      case "encrypt":
-      case "verify":
-        if (isPublicJWK(key) && jwkMatchesOp(alg, key, usage))
-          return;
-        throw new TypeError(`JSON Web Key for this operation must be a public JWK`);
-    }
-  }
-  if (!isKeyLike(key)) {
-    throw new TypeError(withAlg(alg, key, "CryptoKey", "KeyObject", "JSON Web Key"));
-  }
-  if (key.type === "secret") {
-    throw new TypeError(`${tag(key)} instances for asymmetric algorithms must not be of type "secret"`);
-  }
-  if (key.type === "public") {
-    switch (usage) {
-      case "sign":
-        throw new TypeError(`${tag(key)} instances for asymmetric algorithm signing must be of type "private"`);
-      case "decrypt":
-        throw new TypeError(`${tag(key)} instances for asymmetric algorithm decryption must be of type "private"`);
-    }
-  }
-  if (key.type === "private") {
-    switch (usage) {
-      case "verify":
-        throw new TypeError(`${tag(key)} instances for asymmetric algorithm verifying must be of type "public"`);
-      case "encrypt":
-        throw new TypeError(`${tag(key)} instances for asymmetric algorithm encryption must be of type "public"`);
-    }
-  }
-};
-function checkKeyType(alg, key, usage) {
-  switch (alg.substring(0, 2)) {
-    case "A1":
-    case "A2":
-    case "di":
-    case "HS":
-    case "PB":
-      symmetricTypeCheck(alg, key, usage);
-      break;
-    default:
-      asymmetricTypeCheck(alg, key, usage);
-  }
-}
-
-// node_modules/jose/dist/webapi/lib/deflate.js
-function supported(name) {
-  if (typeof globalThis[name] === "undefined") {
-    throw new JOSENotSupported(`JWE "zip" (Compression Algorithm) Header Parameter requires the ${name} API.`);
-  }
-}
-async function decompress(input, maxLength) {
-  supported("DecompressionStream");
-  const ds = new DecompressionStream("deflate-raw");
-  const writer = ds.writable.getWriter();
-  writer.write(input).catch(() => {
-  });
-  writer.close().catch(() => {
-  });
-  const chunks = [];
-  let length = 0;
-  const reader = ds.readable.getReader();
-  for (; ; ) {
-    const { value, done } = await reader.read();
-    if (done)
-      break;
-    chunks.push(value);
-    length += value.byteLength;
-    if (maxLength !== Infinity && length > maxLength) {
-      throw new JWEInvalid("Decompressed plaintext exceeded the configured limit");
-    }
-  }
-  return concat(...chunks);
-}
-
-// node_modules/jose/dist/webapi/jwe/flattened/decrypt.js
-async function flattenedDecrypt(jwe, key, options) {
-  if (!isObject2(jwe)) {
-    throw new JWEInvalid("Flattened JWE must be an object");
-  }
-  if (jwe.protected === void 0 && jwe.header === void 0 && jwe.unprotected === void 0) {
-    throw new JWEInvalid("JOSE Header missing");
-  }
-  if (jwe.iv !== void 0 && typeof jwe.iv !== "string") {
-    throw new JWEInvalid("JWE Initialization Vector incorrect type");
-  }
-  if (typeof jwe.ciphertext !== "string") {
-    throw new JWEInvalid("JWE Ciphertext missing or incorrect type");
-  }
-  if (jwe.tag !== void 0 && typeof jwe.tag !== "string") {
-    throw new JWEInvalid("JWE Authentication Tag incorrect type");
-  }
-  if (jwe.protected !== void 0 && typeof jwe.protected !== "string") {
-    throw new JWEInvalid("JWE Protected Header incorrect type");
-  }
-  if (jwe.encrypted_key !== void 0 && typeof jwe.encrypted_key !== "string") {
-    throw new JWEInvalid("JWE Encrypted Key incorrect type");
-  }
-  if (jwe.aad !== void 0 && typeof jwe.aad !== "string") {
-    throw new JWEInvalid("JWE AAD incorrect type");
-  }
-  if (jwe.header !== void 0 && !isObject2(jwe.header)) {
-    throw new JWEInvalid("JWE Shared Unprotected Header incorrect type");
-  }
-  if (jwe.unprotected !== void 0 && !isObject2(jwe.unprotected)) {
-    throw new JWEInvalid("JWE Per-Recipient Unprotected Header incorrect type");
-  }
-  let parsedProt;
-  if (jwe.protected) {
-    try {
-      const protectedHeader2 = decode3(jwe.protected);
-      parsedProt = JSON.parse(decoder.decode(protectedHeader2));
-    } catch {
-      throw new JWEInvalid("JWE Protected Header is invalid");
-    }
-  }
-  if (!isDisjoint(parsedProt, jwe.header, jwe.unprotected)) {
-    throw new JWEInvalid("JWE Protected, JWE Unprotected Header, and JWE Per-Recipient Unprotected Header Parameter names must be disjoint");
-  }
-  const joseHeader = {
-    ...parsedProt,
-    ...jwe.header,
-    ...jwe.unprotected
-  };
-  validateCrit(JWEInvalid, /* @__PURE__ */ new Map(), options?.crit, parsedProt, joseHeader);
-  if (joseHeader.zip !== void 0 && joseHeader.zip !== "DEF") {
-    throw new JOSENotSupported('Unsupported JWE "zip" (Compression Algorithm) Header Parameter value.');
-  }
-  if (joseHeader.zip !== void 0 && !parsedProt?.zip) {
-    throw new JWEInvalid('JWE "zip" (Compression Algorithm) Header Parameter MUST be in a protected header.');
-  }
-  const { alg, enc } = joseHeader;
-  if (typeof alg !== "string" || !alg) {
-    throw new JWEInvalid("missing JWE Algorithm (alg) in JWE Header");
-  }
-  if (typeof enc !== "string" || !enc) {
-    throw new JWEInvalid("missing JWE Encryption Algorithm (enc) in JWE Header");
-  }
-  const keyManagementAlgorithms = options && validateAlgorithms("keyManagementAlgorithms", options.keyManagementAlgorithms);
-  const contentEncryptionAlgorithms = options && validateAlgorithms("contentEncryptionAlgorithms", options.contentEncryptionAlgorithms);
-  if (keyManagementAlgorithms && !keyManagementAlgorithms.has(alg) || !keyManagementAlgorithms && alg.startsWith("PBES2")) {
-    throw new JOSEAlgNotAllowed('"alg" (Algorithm) Header Parameter value not allowed');
-  }
-  if (contentEncryptionAlgorithms && !contentEncryptionAlgorithms.has(enc)) {
-    throw new JOSEAlgNotAllowed('"enc" (Encryption Algorithm) Header Parameter value not allowed');
-  }
-  let encryptedKey;
-  if (jwe.encrypted_key !== void 0) {
-    encryptedKey = decodeBase64url(jwe.encrypted_key, "encrypted_key", JWEInvalid);
-  }
-  let resolvedKey = false;
-  if (typeof key === "function") {
-    key = await key(parsedProt, jwe);
-    resolvedKey = true;
-  }
-  checkKeyType(alg === "dir" ? enc : alg, key, "decrypt");
-  const k = await normalizeKey(key, alg);
-  let cek;
-  try {
-    cek = await decryptKeyManagement(alg, k, encryptedKey, joseHeader, options);
-  } catch (err) {
-    if (err instanceof TypeError || err instanceof JWEInvalid || err instanceof JOSENotSupported) {
-      throw err;
-    }
-    cek = generateCek(enc);
-  }
-  let iv;
-  let tag2;
-  if (jwe.iv !== void 0) {
-    iv = decodeBase64url(jwe.iv, "iv", JWEInvalid);
-  }
-  if (jwe.tag !== void 0) {
-    tag2 = decodeBase64url(jwe.tag, "tag", JWEInvalid);
-  }
-  const protectedHeader = jwe.protected !== void 0 ? encode3(jwe.protected) : new Uint8Array();
-  let additionalData;
-  if (jwe.aad !== void 0) {
-    additionalData = concat(protectedHeader, encode3("."), encode3(jwe.aad));
-  } else {
-    additionalData = protectedHeader;
-  }
-  const ciphertext = decodeBase64url(jwe.ciphertext, "ciphertext", JWEInvalid);
-  const plaintext = await decrypt(enc, cek, ciphertext, iv, tag2, additionalData);
-  const result = { plaintext };
-  if (joseHeader.zip === "DEF") {
-    const maxDecompressedLength = options?.maxDecompressedLength ?? 25e4;
-    if (maxDecompressedLength === 0) {
-      throw new JOSENotSupported('JWE "zip" (Compression Algorithm) Header Parameter is not supported.');
-    }
-    if (maxDecompressedLength !== Infinity && (!Number.isSafeInteger(maxDecompressedLength) || maxDecompressedLength < 1)) {
-      throw new TypeError("maxDecompressedLength must be 0, a positive safe integer, or Infinity");
-    }
-    result.plaintext = await decompress(plaintext, maxDecompressedLength).catch((cause) => {
-      if (cause instanceof JWEInvalid)
-        throw cause;
-      throw new JWEInvalid("Failed to decompress plaintext", { cause });
-    });
-  }
-  if (jwe.protected !== void 0) {
-    result.protectedHeader = parsedProt;
-  }
-  if (jwe.aad !== void 0) {
-    result.additionalAuthenticatedData = decodeBase64url(jwe.aad, "aad", JWEInvalid);
-  }
-  if (jwe.unprotected !== void 0) {
-    result.sharedUnprotectedHeader = jwe.unprotected;
-  }
-  if (jwe.header !== void 0) {
-    result.unprotectedHeader = jwe.header;
-  }
-  if (resolvedKey) {
-    return { ...result, key: k };
-  }
-  return result;
-}
-
-// node_modules/jose/dist/webapi/jwe/compact/decrypt.js
-async function compactDecrypt(jwe, key, options) {
-  if (jwe instanceof Uint8Array) {
-    jwe = decoder.decode(jwe);
-  }
-  if (typeof jwe !== "string") {
-    throw new JWEInvalid("Compact JWE must be a string or Uint8Array");
-  }
-  const { 0: protectedHeader, 1: encryptedKey, 2: iv, 3: ciphertext, 4: tag2, length } = jwe.split(".");
-  if (length !== 5) {
-    throw new JWEInvalid("Invalid Compact JWE");
-  }
-  const decrypted = await flattenedDecrypt({
-    ciphertext,
-    iv: iv || void 0,
-    protected: protectedHeader,
-    tag: tag2 || void 0,
-    encrypted_key: encryptedKey || void 0
-  }, key, options);
-  const result = { plaintext: decrypted.plaintext, protectedHeader: decrypted.protectedHeader };
-  if (typeof key === "function") {
-    return { ...result, key: decrypted.key };
-  }
-  return result;
-}
-
-// node_modules/jose/dist/webapi/util/decode_jwt.js
-function decodeJwt(jwt2) {
-  if (typeof jwt2 !== "string")
-    throw new JWTInvalid("JWTs must use Compact JWS serialization, JWT must be a string");
-  const { 1: payload, length } = jwt2.split(".");
-  if (length === 5)
-    throw new JWTInvalid("Only JWTs using Compact JWS serialization can be decoded");
-  if (length !== 3)
-    throw new JWTInvalid("Invalid JWT");
-  if (!payload)
-    throw new JWTInvalid("JWTs must contain a payload");
-  let decoded;
-  try {
-    decoded = decode3(payload);
-  } catch {
-    throw new JWTInvalid("Failed to base64url decode the payload");
-  }
-  let result;
-  try {
-    result = JSON.parse(decoder.decode(decoded));
-  } catch {
-    throw new JWTInvalid("Failed to parse the decoded payload as JSON");
-  }
-  if (!isObject2(result))
-    throw new JWTInvalid("Invalid JWT Claims Set");
-  return result;
-}
-
-// node_modules/jose/dist/webapi/key/generate_key_pair.js
-function getModulusLengthOption(options) {
-  const modulusLength = options?.modulusLength ?? 2048;
-  if (typeof modulusLength !== "number" || modulusLength < 2048) {
-    throw new JOSENotSupported("Invalid or unsupported modulusLength option provided, 2048 bits or larger keys must be used");
-  }
-  return modulusLength;
-}
-async function generateKeyPair(alg, options) {
-  let algorithm;
-  let keyUsages;
-  switch (alg) {
-    case "PS256":
-    case "PS384":
-    case "PS512":
-      algorithm = {
-        name: "RSA-PSS",
-        hash: `SHA-${alg.slice(-3)}`,
-        publicExponent: Uint8Array.of(1, 0, 1),
-        modulusLength: getModulusLengthOption(options)
-      };
-      keyUsages = ["sign", "verify"];
-      break;
-    case "RS256":
-    case "RS384":
-    case "RS512":
-      algorithm = {
-        name: "RSASSA-PKCS1-v1_5",
-        hash: `SHA-${alg.slice(-3)}`,
-        publicExponent: Uint8Array.of(1, 0, 1),
-        modulusLength: getModulusLengthOption(options)
-      };
-      keyUsages = ["sign", "verify"];
-      break;
-    case "RSA-OAEP":
-    case "RSA-OAEP-256":
-    case "RSA-OAEP-384":
-    case "RSA-OAEP-512":
-      algorithm = {
-        name: "RSA-OAEP",
-        hash: `SHA-${parseInt(alg.slice(-3), 10) || 1}`,
-        publicExponent: Uint8Array.of(1, 0, 1),
-        modulusLength: getModulusLengthOption(options)
-      };
-      keyUsages = ["decrypt", "unwrapKey", "encrypt", "wrapKey"];
-      break;
-    case "ES256":
-      algorithm = { name: "ECDSA", namedCurve: "P-256" };
-      keyUsages = ["sign", "verify"];
-      break;
-    case "ES384":
-      algorithm = { name: "ECDSA", namedCurve: "P-384" };
-      keyUsages = ["sign", "verify"];
-      break;
-    case "ES512":
-      algorithm = { name: "ECDSA", namedCurve: "P-521" };
-      keyUsages = ["sign", "verify"];
-      break;
-    case "Ed25519":
-    case "EdDSA": {
-      keyUsages = ["sign", "verify"];
-      algorithm = { name: "Ed25519" };
-      break;
-    }
-    case "ML-DSA-44":
-    case "ML-DSA-65":
-    case "ML-DSA-87": {
-      keyUsages = ["sign", "verify"];
-      algorithm = { name: alg };
-      break;
-    }
-    case "ECDH-ES":
-    case "ECDH-ES+A128KW":
-    case "ECDH-ES+A192KW":
-    case "ECDH-ES+A256KW": {
-      keyUsages = ["deriveBits"];
-      const crv = options?.crv ?? "P-256";
-      switch (crv) {
-        case "P-256":
-        case "P-384":
-        case "P-521": {
-          algorithm = { name: "ECDH", namedCurve: crv };
-          break;
-        }
-        case "X25519":
-          algorithm = { name: "X25519" };
-          break;
-        default:
-          throw new JOSENotSupported("Invalid or unsupported crv option provided, supported values are P-256, P-384, P-521, and X25519");
-      }
-      break;
-    }
-    default:
-      throw new JOSENotSupported('Invalid or unsupported JWK "alg" (Algorithm) Parameter value');
-  }
-  return crypto.subtle.generateKey(algorithm, options?.extractable ?? false, keyUsages);
-}
-
-// plugins/loom-memory/src/agent/auth.ts
-var API_URL = "https://api.neuradex.ai";
-async function authLock(home, fn) {
-  await mkdir3(home, { recursive: true, mode: 448 });
-  const path = join6(home, "auth.lock");
-  const deadline = Date.now() + 1e4;
-  while (true) {
-    try {
-      await mkdir3(path, { mode: 448 });
-      break;
-    } catch (error51) {
-      if (error51.code !== "EEXIST") throw error51;
-      const age = await stat2(path).then((s) => Date.now() - s.mtimeMs).catch(() => 0);
-      if (age > 3e4) {
-        await rm3(path, { recursive: true, force: true });
-        continue;
-      }
-      if (Date.now() >= deadline) throw new Error("Loom authentication is busy; retry shortly.");
-      await new Promise((resolve3) => setTimeout(resolve3, 50));
-    }
-  }
-  try {
-    return await fn();
-  } finally {
-    await rm3(path, { recursive: true, force: true });
-  }
-}
-async function connectionRequest(home = dataHome()) {
-  return authLock(home, async () => {
-    let pending;
-    try {
-      pending = JSON.parse(await readFile3(join6(home, "connection.json"), "utf8"));
-    } catch {
-    }
-    if (!pending || pending.expiresAt < Date.now()) {
-      const keys = await generateKeyPair("ECDH-ES", { extractable: true });
-      pending = {
-        nonce: randomBytes(32).toString("base64url"),
-        public_key: await exportJWK(keys.publicKey),
-        private_key: await exportJWK(keys.privateKey),
-        expiresAt: Date.now() + 6e5
-      };
-      await atomicJson(join6(home, "connection.json"), pending);
-    }
-    return { nonce: pending.nonce, public_key: pending.public_key };
-  });
-}
-var tokensSchema = external_exports.object({
-  access_token: external_exports.string().min(1),
-  refresh_token: external_exports.string().min(1),
-  expires_in: external_exports.number().positive().max(86400),
-  scope: external_exports.string()
-});
-function checkIdentity(token, userId) {
-  const claims = decodeJwt(token);
-  const scope = Array.isArray(claims.scope) ? claims.scope : typeof claims.scope === "string" ? claims.scope.split(" ") : [];
-  if (claims.sub !== userId || claims.aud !== "mcp" || !scope.includes("memory:read") || !scope.includes("memory:write")) {
-    throw new Error("Loom returned a credential for a different identity or permission scope.");
-  }
-}
-async function completeConnection(encrypted, home = dataHome(), fetcher = fetch) {
-  await authLock(home, async () => {
-    let pending;
-    try {
-      pending = JSON.parse(await readFile3(join6(home, "connection.json"), "utf8"));
-    } catch {
-      throw new Error("No pending Loom connection. Read memory_status to start one.");
-    }
-    if (pending.expiresAt < Date.now()) throw new Error("Loom connection request expired. Read memory_status and connect again.");
-    const key = await importJWK(pending.private_key, "ECDH-ES");
-    const { plaintext } = await compactDecrypt(encrypted, key, { keyManagementAlgorithms: ["ECDH-ES"], contentEncryptionAlgorithms: ["A256GCM"] });
-    const payload = external_exports.object({ nonce: external_exports.literal(pending.nonce), user_id: external_exports.string().uuid(), expires_at: external_exports.number() }).and(tokensSchema).parse(JSON.parse(new TextDecoder().decode(plaintext)));
-    if (payload.expires_at < Date.now() || payload.expires_at > Date.now() + 18e4) throw new Error("Loom connection response expired.");
-    checkIdentity(payload.access_token, payload.user_id);
-    let previous;
-    try {
-      previous = await readConfig(home);
-    } catch (error51) {
-      if (!(error51 instanceof NotConnectedError)) throw error51;
-    }
-    if (previous && (!previous.userId || previous.userId !== payload.user_id)) {
-      throw new Error("This collector already belongs to another enrollment. Disconnect it before switching accounts; its queue is retained.");
-    }
-    const url2 = validateConfig({ token: "url-validation", url: previous?.url ?? process.env.LOOM_MEMORY_API_URL ?? API_URL }).url;
-    const response = await fetcher(`${url2}/mcp`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${payload.access_token}`,
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream"
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_graphs", arguments: {} } }),
-      redirect: "error",
-      signal: AbortSignal.timeout(8e3)
-    });
-    if (!response.ok) throw new Error("Loom could not verify the collector account. Reconnect Loom and retry.");
-    const rpc = await response.json();
-    const text = rpc.result?.content?.find((item) => item.type === "text")?.text;
-    if (rpc.result?.isError || !text) throw new Error("Loom account verification failed.");
-    const result = JSON.parse(text);
-    if (!result.graphs?.some((g) => g.kind === "personal" && g.id === payload.user_id)) throw new Error("Loom account verification did not match.");
-    await saveConfig({
-      ...previous,
-      url: url2,
-      userId: payload.user_id,
-      token: payload.access_token,
-      oauth: { refreshToken: payload.refresh_token, expiresAt: Date.now() + payload.expires_in * 1e3 }
-    }, home);
-    await rm3(join6(home, "connection.json"), { force: true });
-  });
-}
-async function accessToken(home, current, fetcher = fetch, rejectedToken) {
-  if (!current.oauth) return current.token;
-  return authLock(home, async () => {
-    const latest = await readConfig(home);
-    if (credentialKey(latest) !== credentialKey(current) || !latest.oauth) throw new Error("Loom account changed; the old queue remains isolated.");
-    if (latest.oauth.needsReconnect) throw new NotConnectedError();
-    if (latest.oauth.expiresAt > Date.now() + 6e4 && (!rejectedToken || latest.token !== rejectedToken)) {
-      Object.assign(current, { ...latest, graph: current.graph });
-      return latest.token;
-    }
-    const response = await fetcher(`${latest.url}/oauth/token`, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: latest.oauth.refreshToken }),
-      redirect: "error",
-      signal: AbortSignal.timeout(8e3)
-    });
-    if (!response.ok) {
-      if (response.status === 400 || response.status === 401) {
-        latest.oauth.needsReconnect = true;
-        await saveConfig(latest, home);
-        throw new NotConnectedError();
-      }
-      throw new Error("Loom token refresh is temporarily unavailable; captured experiences remain queued.");
-    }
-    const tokens = tokensSchema.parse(await response.json());
-    checkIdentity(tokens.access_token, latest.userId);
-    const updated = {
-      ...latest,
-      token: tokens.access_token,
-      oauth: { refreshToken: tokens.refresh_token, expiresAt: Date.now() + tokens.expires_in * 1e3 }
-    };
-    await saveConfig(updated, home);
-    Object.assign(current, { ...updated, graph: current.graph });
-    return updated.token;
-  });
-}
-
-// plugins/loom-memory/src/agent/delivery.ts
 var DeliveryError = class extends Error {
   constructor(status, retryAfterMs = 0) {
     super(`Memory API HTTP ${status}`);
@@ -33780,7 +33999,7 @@ function captureHook(store, input) {
       captureError = "Loom capture is waiting for recovery. Run memory_status for the source/queue state.";
     }
     if (typeof input.agent_transcript_path === "string") {
-      const child = store.source(`${session}:agent:${String(input.agent_id ?? digest(input.agent_transcript_path))}`, input.agent_transcript_path, context);
+      const child = store.source(`${session}:agent:${String(input.agent_id ?? digest2(input.agent_transcript_path))}`, input.agent_transcript_path, context);
       try {
         collect(store, child.id);
       } catch {
@@ -33808,7 +34027,8 @@ async function recallHook(store, input, fetcher = fetch, projectFile, captureErr
   }
   store.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(session);
   const receipt = randomUUID6();
-  const remoteSession = `agent-recall:${digest(JSON.stringify([session, store.config.graph ?? ""]))}`;
+  const prompt = store.redactor().text(input.prompt);
+  const remoteSession = `agent-recall:${digest2(JSON.stringify([session, store.config.graph ?? ""]))}`;
   let workspace;
   if (typeof input.cwd === "string") {
     try {
@@ -33820,13 +34040,13 @@ async function recallHook(store, input, fetcher = fetch, projectFile, captureErr
   try {
     const result = await api(store, "/retrieve", {
       session_id: remoteSession,
-      text: input.prompt,
+      text: prompt,
       include_candidate_lines: true,
       ...workspace ? { workspace } : {}
     }, fetcher, RECALL_TIMEOUT_MS);
     if (!result || !Array.isArray(result.candidate_lines) || !Array.isArray(result.candidates)) throw new InvalidRecallResponse();
     const { lines, offered } = buildRecallBlock(result);
-    store.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,?,?)").run(receipt, session, input.prompt.slice(0, 4e3), JSON.stringify(offered));
+    store.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,?,?)").run(receipt, session, prompt.slice(0, 4e3), JSON.stringify(offered));
     store.set(`recallSession:${receipt}`, remoteSession);
     recordRecall(store);
     const context = `${USAGE_GUIDANCE}
@@ -33967,7 +34187,7 @@ function registerGraphTools(server, routing, fetcher = fetch) {
 // plugins/loom-memory/src/agent/routing.ts
 import { join as join8 } from "node:path";
 import { randomUUID as randomUUID7 } from "node:crypto";
-import { existsSync as existsSync3, statSync as statSync4 } from "node:fs";
+import { existsSync as existsSync3, statSync as statSync5 } from "node:fs";
 var Routing = class {
   constructor(home) {
     this.home = home;
@@ -34103,7 +34323,7 @@ var Routing = class {
           collect(current, source.id);
           const refreshed = current.db.prepare("SELECT * FROM sources WHERE id=?").get(source.id);
           Object.assign(source, refreshed);
-          if (!source.path || !existsSync3(source.path) || source.offset === statSync4(source.path).size) break;
+          if (!source.path || !existsSync3(source.path) || source.offset === statSync5(source.path).size) break;
           if (source.error !== "Catching up with transcript.") throw new Error("Complete or repair the current transcript before switching; its cursor is retained.");
           if (i === 99) throw new Error("Transcript is still catching up. Retry the graph switch shortly.");
         }
@@ -42124,7 +42344,7 @@ function safeJson(text) {
 import { randomUUID as randomUUID8 } from "node:crypto";
 import { open } from "node:fs/promises";
 import { arch, platform, release } from "node:os";
-var VERSION = "0.4.4";
+var VERSION = "0.4.5";
 var MAX_TRANSCRIPT_BYTES = 1536 * 1024;
 var DRAFT_TTL_MS = 24 * 60 * 60 * 1e3;
 var scopeArgs = {
@@ -42133,13 +42353,10 @@ var scopeArgs = {
   session_id: external_exports.string().min(1).max(200).optional().describe("Host session ID when no receipt is available. Required to attach its registered transcript.")
 };
 function scrub(text, store) {
-  let redactions = 0;
-  for (const secret of [store.config.token, store.config.oauth?.refreshToken]) {
-    if (secret) text = text.split(secret).map((part, index) => {
-      if (index) redactions++;
-      return part;
-    }).join("[redacted]");
-  }
+  const count = (value) => value.split(REDACTED).length - 1;
+  const before = count(text);
+  text = store.redactor().text(text);
+  let redactions = count(text) - before;
   for (const pattern of [
     /\bloom_sk_[A-Za-z0-9_-]{8,}/g,
     /\bsk-[A-Za-z0-9_-]{16,}/g,
@@ -42151,7 +42368,7 @@ function scrub(text, store) {
     /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g
   ]) text = text.replace(pattern, () => {
     redactions++;
-    return "[redacted]";
+    return REDACTED;
   });
   return { text, redactions };
 }
@@ -42470,7 +42687,7 @@ function expose(store, id, refs) {
   });
 }
 function createAgentServer(source, fetcher = fetch, status) {
-  const server = new McpServer({ name: "loom-memory", version: "0.4.4" }, { instructions: SERVER_INSTRUCTIONS });
+  const server = new McpServer({ name: "loom-memory", version: "0.4.5" }, { instructions: SERVER_INSTRUCTIONS });
   const getStore = async (scope) => typeof source === "function" ? source(scope) : source;
   registerBugReportTools(server, getStore, fetcher);
   const memoryFor = (store) => createMemoryClient(store.config.url, { fetch: fetcher });
@@ -42575,7 +42792,7 @@ async function deliverUsage(store, fetcher = fetch) {
   }
   try {
     await api(store, "/ingest/picks", {
-      session_id: store.get(`recallSession:${receipt.id}`, `agent-recall:${digest(receipt.session)}`),
+      session_id: store.get(`recallSession:${receipt.id}`, `agent-recall:${digest2(receipt.session)}`),
       picked: JSON.parse(receipt.picked),
       offered: JSON.parse(receipt.offered),
       context: receipt.context
@@ -43510,7 +43727,7 @@ var RECOVERY_MESSAGE = "The Loom worker stopped responding. Its connection is be
 function createSupervisedServer(workerPath, options = {}) {
   const timeout = options.requestTimeoutMs ?? 3e4;
   const healthTimeout = options.healthTimeoutMs ?? 15e3;
-  const server = new Server({ name: "loom-memory", version: "0.4.4" }, {
+  const server = new Server({ name: "loom-memory", version: "0.4.5" }, {
     capabilities: { tools: {} },
     instructions: SERVER_INSTRUCTIONS
   });
@@ -43559,7 +43776,7 @@ function createSupervisedServer(workerPath, options = {}) {
       });
       let finish;
       const current = {
-        client: new Client({ name: "loom-supervisor", version: "0.4.4" }),
+        client: new Client({ name: "loom-supervisor", version: "0.4.5" }),
         transport,
         exited: new Promise((resolve3) => {
           finish = resolve3;
@@ -43655,7 +43872,8 @@ async function stdin() {
 async function main() {
   const command = process.argv[2];
   if (command === "configure") {
-    await saveConfig(await stdin());
+    const config3 = await stdin();
+    await authLock(dataHome(), () => saveConfig(config3));
     console.log("Loom Memory configured. Full experience capture is enabled unless capture=false was supplied.");
     return;
   }

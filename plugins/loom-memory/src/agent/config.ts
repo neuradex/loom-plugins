@@ -1,8 +1,10 @@
 import { mkdir, readFile, writeFile, chmod, rename, rm } from "node:fs/promises";
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { Redactor } from "./redact.js";
 
 export const configSchema = z.object({
 	token: z.string().min(1),
@@ -57,7 +59,69 @@ export async function readConfig(home = dataHome()): Promise<Config> {
 export async function saveConfig(value: unknown, home = dataHome()): Promise<void> {
 	const config = validateConfig(value);
 	await mkdir(home, { recursive: true, mode: 0o700 });
+	await retireCredentials(home, config);
 	await atomicJson(join(home, "config.json"), config);
+}
+
+/** Credentials replaced by a refresh or a new enrollment, kept so that a value an
+ * agent printed shortly before the rotation is still scrubbed when its transcript
+ * line is collected afterwards. A separate file, because config.json is strict and
+ * older plugin versions sharing this home would reject an extra field. */
+export const RETIRED_CREDENTIALS = "retired-credentials.json";
+const RETIRED_LIMIT = 16;
+const RETIRED_MAX_AGE_MS = 7 * 86_400_000;
+interface RetiredCredential { value: string; retiredAt: number }
+
+function credentialsIn(value: unknown): string[] {
+	const config = value && typeof value === "object" ? value as { token?: unknown; oauth?: { refreshToken?: unknown } } : {};
+	return [config.token, config.oauth?.refreshToken].filter((item): item is string => typeof item === "string" && item.length > 0);
+}
+
+function readRetired(home: string, now = Date.now()): RetiredCredential[] {
+	try {
+		const entries = JSON.parse(readFileSync(join(home, RETIRED_CREDENTIALS), "utf8")) as unknown;
+		if (!Array.isArray(entries)) return [];
+		return entries.filter((entry): entry is RetiredCredential => typeof entry?.value === "string" && entry.value.length > 0 &&
+			typeof entry.retiredAt === "number" && now - entry.retiredAt < RETIRED_MAX_AGE_MS);
+	} catch { return []; }
+}
+
+async function retireCredentials(home: string, next: Config): Promise<void> {
+	let previous: unknown;
+	try { previous = JSON.parse(await readFile(join(home, "config.json"), "utf8")); } catch { return; }
+	const kept = new Set(credentialsIn(next));
+	const retired = credentialsIn(previous).filter((value) => !kept.has(value));
+	if (!retired.length) return;
+	const now = Date.now();
+	const entries = [...retired.map((value) => ({ value, retiredAt: now })),
+		...readRetired(home, now).filter((entry) => !retired.includes(entry.value) && !kept.has(entry.value))].slice(0, RETIRED_LIMIT);
+	await atomicJson(join(home, RETIRED_CREDENTIALS), entries);
+}
+
+/** How often the capture path re-checks the credential files for a rotation made
+ * by another process. */
+const REDACTOR_RECHECK_MS = 1_000;
+const redactors = new Map<string, { checkedAt: number; stamp: string; redactor: Redactor }>();
+const fileStamp = (path: string): string => {
+	try { const stat = statSync(path); return `${stat.ino}:${stat.mtimeMs}:${stat.size}`; } catch { return "-"; }
+};
+
+/** Scrubs this plugin's own credentials: the access and refresh token of the
+ * process's config, of config.json on disk (another process may have rotated
+ * them), and the recently retired ones. Cached; cheap enough to call per record. */
+export function credentialRedactor(home: string, config: Config, now = Date.now()): Redactor {
+	const own = credentialsIn(config);
+	const key = `${home}\0${digest(own.join("\0"))}`;
+	const cached = redactors.get(key);
+	if (cached && now - cached.checkedAt < REDACTOR_RECHECK_MS) return cached.redactor;
+	const stamp = `${fileStamp(join(home, "config.json"))}|${fileStamp(join(home, RETIRED_CREDENTIALS))}`;
+	if (cached && cached.stamp === stamp) { cached.checkedAt = now; return cached.redactor; }
+	let stored: unknown;
+	try { stored = JSON.parse(readFileSync(join(home, "config.json"), "utf8")); } catch { /* in-memory config still applies */ }
+	const redactor = new Redactor([...own, ...credentialsIn(stored), ...readRetired(home, now).map((entry) => entry.value)]);
+	if (redactors.size > 32) redactors.clear();
+	redactors.set(key, { checkedAt: now, stamp, redactor });
+	return redactor;
 }
 
 export async function atomicJson(path: string, value: unknown): Promise<void> {

@@ -2,7 +2,8 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, chmodSync, statSync, openSync, closeSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { accountKey, digest, type Config } from "./config.js";
+import { accountKey, credentialRedactor, digest, type Config } from "./config.js";
+import type { Redactor } from "./redact.js";
 import { readSettings } from "./settings.js";
 
 export interface Episode {
@@ -20,6 +21,22 @@ export interface Source {
 	client_context: string | null;
 }
 export interface QueueRow { id: string; body: string; bytes: number; segment: string }
+interface QueuedRow extends QueueRow { seq: number }
+
+/** Cuts `text` into as many parts as `lengths` has, each in proportion to its
+ * length there, without splitting a surrogate pair. */
+function resplit(text: string, lengths: readonly number[]): string[] {
+	const total = lengths.reduce((sum, length) => sum + length, 0) || 1;
+	const parts: string[] = []; let start = 0; let covered = 0;
+	for (const [index, length] of lengths.entries()) {
+		covered += length;
+		let end = index === lengths.length - 1 ? text.length : Math.min(text.length, Math.round(covered * text.length / total));
+		if (end > start && end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]!)) end--;
+		end = Math.max(end, start);
+		parts.push(text.slice(start, end)); start = end;
+	}
+	return parts;
+}
 
 interface FileStat {
 	/** Exact `dev:ino`, from BigInt stats so NTFS ids above 2^53 stay distinct. */
@@ -102,6 +119,8 @@ export class Store {
 		catch (error) { if (!exists()) throw error; }
 	}
 	close(): void { this.db.close(); }
+	/** Scrubs this plugin's own credentials and OAuth-shaped values from captured text. */
+	redactor(): Redactor { return credentialRedactor(this.home, this.config); }
 	transaction<T>(fn: () => T): T {
 		this.db.exec("BEGIN IMMEDIATE");
 		try { const result = fn(); this.db.exec("COMMIT"); return result; }
@@ -229,14 +248,63 @@ export class Store {
 			.run(now - this.config.segmentIdleMs, now - this.config.segmentMaxMs);
 	}
 	batch(): QueueRow[] {
-		const rows = this.db.prepare("SELECT id,body,bytes,segment FROM outbox ORDER BY seq LIMIT ?")
-			.all(this.config.batchEvents) as unknown as QueueRow[];
+		const select = () => this.db.prepare("SELECT seq,id,body,bytes,segment FROM outbox ORDER BY seq LIMIT ?")
+			.all(this.config.batchEvents) as unknown as QueuedRow[];
+		let rows = select();
+		if (this.scrubQueued(rows)) rows = select();
 		const batch: QueueRow[] = []; let bytes = Buffer.byteLength('{"episodes":[]}');
-		for (const row of rows) {
+		for (const { seq: _, ...row } of rows) {
 			if (bytes + row.bytes + 1 > this.config.batchBytes) break;
 			batch.push(row); bytes += row.bytes + 1;
 		}
 		return batch;
+	}
+	/** Rows queued before 0.4.5, or before a credential was known, are scrubbed when
+	 * they reach the head of the upload queue, and the stored copy is replaced so the
+	 * outbox stops holding it. The parts of a split record are scrubbed together, so
+	 * a credential that straddles two parts is found too. Returns whether any row changed. */
+	private scrubQueued(rows: QueuedRow[]): boolean {
+		const redactor = this.redactor();
+		const done = new Set<string>(); let changed = false;
+		for (const row of rows) {
+			if (done.has(row.id)) continue;
+			const group = this.recordParts(row);
+			for (const part of group) done.add(part.row.id);
+			const contents = group.map((part) => part.episode.content);
+			const joined = contents.join("");
+			const clean = group.length > 1 ? redactor.text(joined) : joined;
+			const pieces = clean === joined ? contents : resplit(clean, contents.map((content) => content.length));
+			for (const [index, { row: queued, episode }] of group.entries()) {
+				const body = redactor.json(pieces[index] === episode.content ? queued.body : JSON.stringify({ ...episode, content: pieces[index] }));
+				if (body !== queued.body) { this.replaceQueued(queued, body); changed = true; }
+			}
+		}
+		return changed;
+	}
+	/** The queued parts of the record `row` belongs to, in part order: appendRecord
+	 * queues them in one transaction, so they sit at consecutive sequence numbers. */
+	private recordParts(row: QueuedRow): Array<{ row: QueuedRow; episode: Episode }> {
+		let episode: Episode;
+		try { episode = JSON.parse(row.body) as Episode; } catch { return [{ row, episode: { content: "" } as Episode }]; }
+		const { record_id: record, part, parts } = episode.metadata ?? {};
+		if (typeof episode.content !== "string" || typeof record !== "string" || typeof part !== "number" || typeof parts !== "number" || parts < 2) {
+			return [{ row, episode: typeof episode.content === "string" ? episode : { ...episode, content: "" } }];
+		}
+		const siblings = this.db.prepare("SELECT seq,id,body,bytes,segment FROM outbox WHERE segment=? AND seq BETWEEN ? AND ? ORDER BY seq")
+			.all(row.segment, row.seq - (part - 1), row.seq + (parts - part)) as unknown as QueuedRow[];
+		return siblings.flatMap((sibling) => {
+			try {
+				const parsed = JSON.parse(sibling.body) as Episode;
+				return parsed.metadata?.record_id === record && typeof parsed.content === "string" ? [{ row: sibling, episode: parsed }] : [];
+			} catch { return []; }
+		}).sort((a, b) => Number(a.episode.metadata.part) - Number(b.episode.metadata.part));
+	}
+	private replaceQueued(row: QueuedRow, body: string): void {
+		const bytes = Buffer.byteLength(body);
+		this.transaction(() => {
+			const result = this.db.prepare("UPDATE outbox SET body=?,bytes=? WHERE id=? AND body=?").run(body, bytes, row.id, row.body);
+			if (result.changes) this.set("queueBytes", this.get("queueBytes", 0) - row.bytes + bytes);
+		});
 	}
 	ack(rows: QueueRow[]): void {
 		this.transaction(() => {
