@@ -218,7 +218,7 @@ it("signs a fresh installed bundle in from the session-start link alone, through
 	cleanup.push(() => { try { process.kill(JSON.parse(readFileSync(join(home, "login.json"), "utf8")).pid); } catch { /* already gone */ } });
 	const start = await hook({ hook_event_name: "SessionStart", session_id: "fresh", cwd: dir });
 	const link = String(start.systemMessage).match(/sign in: (\S+)/)?.[1];
-	expect(link?.startsWith(`${api}/oauth/authorize?`)).toBe(true);
+	expect(link).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/login$/);
 	expect(start.hookSpecificOutput.additionalContext).toContain(link);
 	const page = await fetch(link!);
 	expect(await page.text()).toContain("Loom is connected");

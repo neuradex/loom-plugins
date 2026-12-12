@@ -91,27 +91,40 @@ Version 0.4.6 signs the plugin in with one link. Until now a person whose captur
 and then ask the agent to relay `connect_collector` into `complete_connection`; pressing
 Reconnect on the local `loom-memory` server instead did nothing for login. Now, when the plugin
 is not signed in, the session-start hook shows one line, `Loom memory is off until you sign in:
-<link>`, and the same link is in `memory_status` (`login_url`), `/loom-memory:graph` and every
-tool refusal. Opening it and signing in is all it takes: capture and recall start by themselves
-in the running session. The plugin runs the OAuth itself, as a public client of Loom's existing
-authorization server (Dynamic Client Registration, authorization code with S256 PKCE, `resource`
-set to the MCP endpoint), and receives the code on a loopback listener at
-`http://127.0.0.1:<port>/callback`. The listener is a small detached process that lives at most
-30 minutes and serves every session on the machine; its state (`login.json`, holding the PKCE
-verifier) and the registration (`oauth-client.json`, reused with the same port next time) are
-mode 0600 beside `config.json`. The credential is verified with the same account check as
-`complete_connection` and saved where capture reads it; an installation already enrolled to
-another account is never switched. No server change is needed. The `/mcp` + `connect_collector`
-+ `complete_connection` path keeps working.
+http://127.0.0.1:<port>/login`, and the same link is in `memory_status` (`login_url`),
+`/loom-memory:graph` and every tool refusal. Opening it and signing in is all it takes: capture
+and recall start by themselves in the running session.
+
+The plugin runs the OAuth itself, as a public client of Loom's existing authorization server
+(Dynamic Client Registration, authorization code with S256 PKCE, `resource` set to the MCP
+endpoint). A small detached listener on `127.0.0.1` serves every session on the machine. Its
+`/login` page starts a separate flow on every visit and redirects the browser to Loom; that
+flow's state and PKCE verifier exist only in the listener's memory, and the code comes back to
+its `/callback`. Nothing secret and no state is written to disk or put in the model's context,
+so a link that ends up in a transcript or a shared memory cannot be used to sign someone else's
+Loom account into this installation. The listener answers only requests addressed to its own
+origin, sends the code only to the trusted enrollment URL (the environment, the existing
+enrollment or the default; never a file it reads), re-registers instead of using a stored
+registration whose redirect is not exactly its own, and runs for 30 minutes after the link was
+last handed out. `login.json` (pid, port, a random id, expiry) only names it; readers validate
+it and ask the listener for that id before trusting it. The credential gets the same account
+check as `complete_connection` and is saved where capture reads it. An installation enrolled to
+one account is never moved to another. A legacy static token without an account (`configure`)
+may be replaced by signing in with `node <plugin>/dist/cli.js login`; its old queue stays on
+disk under its own key but is no longer uploaded, so run `flush` first. Whichever of the link
+and the `/mcp` path completes first ends the other. No server change is needed, and the `/mcp` +
+`connect_collector` + `complete_connection` path keeps working.
 
 When the browser runs on another machine than the agent (SSH, a container, a remote dev
-host), Loom's final redirect to `127.0.0.1` lands on the browser's machine. Forward the port
-shown in the guidance first (`ssh -L <port>:127.0.0.1:<port> <host>`), or let the page fail to
-load and paste its address to the agent, which passes it to `complete_connection` as
-`callback_url` (only its one-time code and state are used, and the code is useless without the
-verifier that stays on the agent's machine). `node <plugin>/dist/cli.js login` prints the link
-in a terminal. Loom's authorization server offers no device-code grant for connector tokens, so
-there is no device-code fallback.
+host), forward the port first (`ssh -L <port>:127.0.0.1:<port> <host>`) and open the same link
+there. Without forwarding, `node <plugin>/dist/cli.js login` on the agent's host prints a
+one-time direct link for the other browser. After signing in, that browser fails to load
+`http://127.0.0.1:<port>/callback?…`; within 2 minutes (the lifetime of Loom's authorization
+code) pass that address to `cli.js login --callback '<address>'`, or paste it to the agent for
+`complete_connection`'s `callback_url`. Only this listener's own callback address is accepted,
+and its code is useless without the verifier in the listener's memory. A pasted address stays
+in that conversation's transcript, but by then its code has been used. Loom's authorization
+server offers no device-code grant for connector tokens, so there is no device-code fallback.
 
 The plugin keeps the host MCP connection in a supervisor and runs capture/tools
 in a replaceable worker. Requests have a 30-second response deadline; an independent

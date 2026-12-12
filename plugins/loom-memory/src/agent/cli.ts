@@ -7,14 +7,15 @@ import { captureHook, hookLockWaitMs, recallHook, startFinalDrain } from "./hook
 import { sessionOrientation } from "./orientation.js";
 import { readSettings } from "./settings.js";
 import { adoptEnrollment, connectionHook, createRuntime, mergeHookOutput } from "./runtime.js";
-import { detachedListener, loginLink, runLoginListener } from "./login.js";
+import { CODE_TTL_TEXT, detachedListener, directLoginLink, finishLoginFromUrl, loginLink, runLoginListener } from "./login.js";
+import { currentEnrollment } from "./auth.js";
 import { Routing } from "./routing.js";
 import { createSupervisedServer } from "./supervisor.js";
 
 process.umask(0o077);
 const CLI_PATH = fileURLToPath(import.meta.url);
 /** Hooks and the MCP worker hand out a login link served by a detached listener. */
-const LOGIN = { launch: detachedListener(CLI_PATH) };
+const LOGIN = { launch: detachedListener(CLI_PATH), cliPath: CLI_PATH };
 async function stdin(): Promise<unknown> {
 	const chunks: Buffer[] = []; let bytes = 0;
 	for await (const chunk of process.stdin) {
@@ -42,11 +43,25 @@ async function main(): Promise<void> {
 		return;
 	}
 	if (command === "login") {
-		// For a person at a terminal, e.g. on a remote host: prints the link to open.
-		const link = await loginLink(dataHome(), { ...LOGIN, waitMs: 10_000 });
+		// For a person at a terminal on this host, e.g. when the browser is on another machine.
+		const home = dataHome();
+		const current = await currentEnrollment(home);
+		if (current?.oauth && !current.oauth.needsReconnect) { console.log("Loom is already signed in on this machine."); return; }
+		if (process.argv[3] === "--callback") {
+			await finishLoginFromUrl(home, process.argv[4] ?? "");
+			console.log("Loom is connected. Memory capture and recall start by themselves."); return;
+		}
+		const link = await loginLink(home, { ...LOGIN, waitMs: 10_000 });
 		if (!link) throw new Error("A Loom login link could not be prepared. Check the network connection and retry.");
-		console.log(`Open this link in a browser to sign in to Loom (valid until ${new Date(link.expiresAt).toLocaleTimeString()}):\n${link.url}\n\n` +
-			`If the browser runs on another machine, forward the callback port first: ssh -L ${link.port}:127.0.0.1:${link.port} <this host>`);
+		const direct = await directLoginLink(link);
+		console.log([
+			"Sign in to Loom with a browser on this machine:", `  ${link.url}`, "",
+			"Browser on another machine? Either forward the port and open the link above there:",
+			`  ssh -L ${link.port}:127.0.0.1:${link.port} <this host>`,
+			"or open this one-time link there (valid for 10 minutes; do not share it):", `  ${direct}`,
+			`then copy the address of the page that fails to load and, within ${CODE_TTL_TEXT}, run:`,
+			`  node ${JSON.stringify(CLI_PATH)} login --callback '<address>'`,
+		].join("\n"));
 		return;
 	}
 	if (!["hook", "mcp", "mcp-worker", "flush", "status"].includes(command ?? "")) {

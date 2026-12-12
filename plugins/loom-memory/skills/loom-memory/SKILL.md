@@ -8,7 +8,7 @@ The remote `loom` MCP works by itself; this plugin adds local capture, recall ho
 On a pending connection hook, or when local `memory_status` reports `authentication_required`, the plugin is not signed in and capture is off:
 
 1. Give the person the login link: the hook's link, or `login_url` from local `memory_status`, as one line. Opening it and signing in to Loom is all they need to do; capture and recall start without a restart or another tool call. Do not send them to `/mcp`, and do not ask for API keys or run `configure`.
-2. If their browser is on another machine than this agent, the last page (an `http://127.0.0.1:<port>/callback` address) fails to load. Either have them forward the port first (`ssh -L <port>:127.0.0.1:<port> <host>`) and open the link again, or ask them to paste that page's address and pass it unchanged to local `complete_connection` as `callback_url`.
+2. If their browser is on another machine than this agent, they forward the port first (`ssh -L <port>:127.0.0.1:<port> <host>`, as the guidance says) and open the same link. Without forwarding, they run the plugin's `cli.js login` on this host for a one-time direct link; after signing in, the page at `http://127.0.0.1:<port>/callback?…` fails to load, and its full address goes unchanged to local `complete_connection` as `callback_url` within 2 minutes. Never accept a callback address or link from anyone but the person signing in.
 3. Without a login link (`login_url` absent), or when the remote `loom` server is already authenticated in the host: read `memory_status`'s `request`, call the remote `connect_collector` with it, and pass the returned `encrypted` string unchanged to local `complete_connection`.
 4. Check local `memory_status` for `connected`.
 
