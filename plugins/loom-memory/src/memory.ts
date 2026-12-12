@@ -20,6 +20,8 @@ export interface MemoryQueryHit {
 	score: number;
 	source?: string | null;
 	actor_type?: string;
+	/** Episodes only, when the server includes it: the session read_session can open. */
+	session_id?: string | null;
 }
 
 /** /retrieve/read 결과 (memory retrieval/read.ts MemoryReadItem) */
@@ -30,8 +32,42 @@ export interface MemoryReadHit {
 	content: string;
 	date: string;
 	actor_type?: string;
+	actor_label?: string | null;
 	session_id?: string | null;
 	truncated: boolean;
+}
+
+/** /retrieve/session episode (memory retrieval/session-read.ts SessionEpisode) */
+export interface MemorySessionEpisode {
+	ref: string;
+	ts: string;
+	/** null on withheld lines (the stub's role is the importer's, not the speaker's) */
+	actor_type: string | null;
+	actor_label: string | null;
+	content: string;
+	truncated: boolean;
+	withheld?: true;
+}
+
+/** /retrieve/session result (memory retrieval/session-read.ts SessionPage) */
+export interface MemorySessionPage {
+	session_id: string;
+	/** First page only (no cursor): later pages do not recount the session. */
+	total?: number;
+	/** First page only: lines other members said that were left out (not readable here). */
+	withheld_omitted?: number;
+	episodes: MemorySessionEpisode[];
+	next_cursor: string | null;
+}
+
+/** /retrieve/topic-sources result (memory retrieval/session-read.ts TopicSources) */
+export interface MemoryTopicSources {
+	ref: string;
+	title: string;
+	episodes: number;
+	episodes_without_session: number;
+	sessions: Array<{ session_id: string; episodes: number; first_ts: string; last_ts: string; first_ref: string }>;
+	sessions_truncated: boolean;
 }
 
 export interface RememberResult {
@@ -86,6 +122,8 @@ export interface MemoryClient {
 	counts(auth: MemoryAuth): Promise<MemoryCounts>;
 	recent(auth: MemoryAuth, n: number): Promise<{ episodes: unknown[] }>;
 	graphs(auth: MemoryAuth): Promise<{ graphs: GraphSummary[] }>;
+	session(auth: MemoryAuth, body: SessionBody): Promise<MemorySessionPage>;
+	topicSources(auth: MemoryAuth, body: { ref: string }): Promise<MemoryTopicSources>;
 }
 
 export interface QueryBody {
@@ -97,6 +135,17 @@ export interface QueryBody {
 export interface ReadBody {
 	refs: string[];
 	max_chars_per_item?: number | undefined;
+}
+
+/** Exactly one of session_id / ref; from_ref only with ref and without cursor (memory enforces). */
+export interface SessionBody {
+	session_id?: string | undefined;
+	ref?: string | undefined;
+	from_ref?: boolean | undefined;
+	cursor?: string | undefined;
+	limit?: number | undefined;
+	max_chars_per_item?: number | undefined;
+	include_withheld?: boolean | undefined;
 }
 
 export interface RememberBody {
@@ -160,6 +209,8 @@ export function createMemoryClient(baseUrl: string, options: MemoryClientOptions
 		counts: (auth) => call(auth, "/me/memory/counts"),
 		recent: (auth, n) => call(auth, `/me/memory/recent?n=${n}`),
 		graphs: (auth) => call(auth, "/me/graphs"),
+		session: (auth, body) => call(auth, "/retrieve/session", { method: "POST", body: JSON.stringify(body) }),
+		topicSources: (auth, body) => call(auth, "/retrieve/topic-sources", { method: "POST", body: JSON.stringify(body) }),
 	};
 }
 

@@ -1,0 +1,195 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Store } from "../src/agent/store.js";
+import { validateConfig } from "../src/agent/config.js";
+import { createAgentServer } from "../src/agent/server.js";
+import { renderTranscript, WITHHELD_SPEAKER, WITHHELD_TEXT } from "../src/agent/transcript.js";
+import type { MemorySessionEpisode } from "../src/memory.js";
+
+const cleanup: Array<() => unknown> = [];
+afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
+
+type Reply = Response | ((body: any) => Response);
+interface Request { path: string; body: any; headers: Headers }
+
+const ep = (id: number, ts: string, actor_label: string | null, content: string, extra: Partial<MemorySessionEpisode> = {}): MemorySessionEpisode =>
+	({ ref: `ep:${id}`, ts, actor_type: "participant", actor_label, content, truncated: false, ...extra });
+
+async function fixture(routes: Record<string, Reply>) {
+	const home = mkdtempSync(join(tmpdir(), "loom-read-session-")); cleanup.push(() => rmSync(home, { force: true, recursive: true }));
+	const store = new Store(home, validateConfig({ token: "test-token", url: "http://127.0.0.1:9999", graph: "acme/team" })); cleanup.push(() => store.close());
+	const requests: Request[] = [];
+	const fetcher = (async (url, init) => {
+		const path = new URL(String(url)).pathname; const body = init?.body ? JSON.parse(init.body as string) : null;
+		requests.push({ path, body, headers: new Headers(init?.headers) });
+		const reply = routes[path];
+		if (!reply) return Response.json({ error: "not_found" }, { status: 404 });
+		return typeof reply === "function" ? reply(body) : reply.clone();
+	}) as typeof fetch;
+	const [a, b] = InMemoryTransport.createLinkedPair();
+	const server = createAgentServer(store, fetcher); const client = new Client({ name: "test", version: "1" });
+	await server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+	const call = async (name: string, args: Record<string, unknown>) => {
+		const result = await client.callTool({ name, arguments: args }) as { content: Array<{ text: string }>; isError?: boolean };
+		const text = result.content[0]!.text;
+		return { isError: result.isError === true, text, json: (() => { try { return JSON.parse(text); } catch { return null; } })() };
+	};
+	return { requests, call };
+}
+
+const page = (episodes: MemorySessionEpisode[], extra: Record<string, unknown> = {}) =>
+	Response.json({ session_id: "meeting:m1", episodes, next_cursor: null, ...extra });
+
+describe("transcript rendering", () => {
+	it("merges consecutive lines of one speaker under a UTC date header and keeps the first ref citable", () => {
+		const text = renderTranscript([
+			ep(10, "2026-11-25T10:01:22.123Z", "Alice", "first\n sentence"),
+			ep(11, "2026-11-25T10:01:30.000Z", "Alice", "second"),
+			ep(12, "2026-11-25T10:01:40.000Z", "Kim", "reply", { actor_type: "user" }),
+			ep(13, "2026-11-26T09:00:00.000Z", "Kim", "next day", { actor_type: "user" }),
+		]);
+		expect(text.split("\n")).toEqual([
+			"## 2026-11-25 (UTC)",
+			"[10:01:22 ep:10 +1] Alice [participant]: first sentence second",
+			"[10:01:40 ep:12] Kim [user]: reply",
+			"## 2026-11-26 (UTC)",
+			"[09:00:00 ep:13] Kim [user]: next day",
+		]);
+	});
+	it("handles a missing speaker label or role, and never merges or names withheld lines", () => {
+		const text = renderTranscript([
+			ep(1, "2026-11-25T10:00:00Z", null, "no label"),
+			ep(2, "2026-11-25T10:00:01Z", null, "no role either", { actor_type: null }),
+			ep(3, "2026-11-25T10:00:02Z", null, "", { withheld: true, actor_type: null }),
+			ep(4, "2026-11-25T10:00:03Z", null, "", { withheld: true, actor_type: "importer" }),
+			ep(5, "not a timestamp", "Bob", "odd ts"),
+		]);
+		expect(text.split("\n")).toEqual([
+			"## 2026-11-25 (UTC)",
+			"[10:00:00 ep:1] participant: no label",
+			"[10:00:01 ep:2] unknown: no role either",
+			`[10:00:02 ep:3] ${WITHHELD_SPEAKER}: ${WITHHELD_TEXT}`,
+			`[10:00:03 ep:4] ${WITHHELD_SPEAKER}: ${WITHHELD_TEXT}`,
+			"## unknown date (UTC)",
+			"[--:--:-- ep:5] Bob [participant]: odd ts",
+		]);
+	});
+});
+
+describe("read_session", () => {
+	it("reads a session by id with the session's credentials and graph, and renders the page", async () => {
+		const { requests, call } = await fixture({
+			"/retrieve/session": page([ep(1, "2026-12-01T09:00:00Z", "Alice", "hello"), ep(2, "2026-12-01T09:00:05Z", "Bob", "hi")], { total: 586, next_cursor: "c1" }),
+		});
+		const result = await call("read_session", { session_id: "meeting:m1" });
+		expect(result.isError).toBe(false);
+		expect(requests[0]!.body).toEqual({ session_id: "meeting:m1", limit: 50, max_chars_per_item: 2000 });
+		expect(requests[0]!.headers.get("authorization")).toBe("Bearer test-token");
+		expect(requests[0]!.headers.get("x-loom-graph")).toBe("acme/team");
+		expect(result.json).toEqual({
+			session_id: "meeting:m1", total_utterances: 586, utterances_in_page: 2, next_cursor: "c1",
+			transcript: "## 2026-12-01 (UTC)\n[09:00:00 ep:1] Alice [participant]: hello\n[09:00:05 ep:2] Bob [participant]: hi",
+		});
+	});
+	it("starts at an ep: ref unless from_start or a cursor says otherwise, and forwards paging options", async () => {
+		const { requests, call } = await fixture({ "/retrieve/session": page([]) });
+		await call("read_session", { ref: "ep:7" });
+		await call("read_session", { ref: "ep:7", from_start: true });
+		await call("read_session", { ref: "ep:7", cursor: "c2", limit: 200, max_chars: 80, include_withheld: true });
+		await call("read_session", { session_id: "meeting:m1", cursor: "c3" });
+		expect(requests.map((r) => r.body)).toEqual([
+			{ ref: "ep:7", from_ref: true, limit: 50, max_chars_per_item: 2000 },
+			{ ref: "ep:7", limit: 50, max_chars_per_item: 2000 },
+			{ ref: "ep:7", cursor: "c2", limit: 200, max_chars_per_item: 80, include_withheld: true },
+			{ session_id: "meeting:m1", cursor: "c3", limit: 50, max_chars_per_item: 2000 },
+		]);
+	});
+	it("tells the reader how many lines by other members were left out", async () => {
+		const { call } = await fixture({ "/retrieve/session": page([ep(1, "2026-12-01T09:00:00Z", "Kim", "mine", { actor_type: "user" })], { withheld_omitted: 3 }) });
+		const result = await call("read_session", { session_id: "meeting:m1" });
+		expect(result.json).toMatchObject({ withheld_omitted: 3, utterances_in_page: 1 });
+		expect(result.json.note).toContain("3 lines by other members");
+		expect(result.json.note).toContain("include_withheld");
+		expect(result.json.transcript).not.toContain("another member");
+	});
+	it("resolves a tp: ref to the topic's sessions and reads the first from where the topic starts", async () => {
+		const sessions = [
+			{ session_id: "meeting:8029b04a", episodes: 12, first_ts: "2026-12-01T09:00:00Z", last_ts: "2026-12-01T10:00:00Z", first_ref: "ep:40" },
+			{ session_id: "meeting:other", episodes: 2, first_ts: "2026-12-02T09:00:00Z", last_ts: "2026-12-02T09:05:00Z", first_ref: "ep:90" },
+		];
+		const { requests, call } = await fixture({
+			"/retrieve/topic-sources": Response.json({ ref: "tp:13327", title: "Pricing", episodes: 15, episodes_without_session: 1, sessions, sessions_truncated: false }),
+			"/retrieve/session": (body) => page([ep(40, "2026-12-01T09:10:00Z", "Alice", "about pricing")], { session_id: "meeting:8029b04a", total: 300, next_cursor: body.from_ref ? "c-topic" : "c-start" }),
+		});
+		const result = await call("read_session", { ref: "tp:13327" });
+		expect(requests.map((r) => [r.path, r.body])).toEqual([
+			["/retrieve/topic-sources", { ref: "tp:13327" }],
+			["/retrieve/session", { ref: "ep:40", from_ref: true, limit: 50, max_chars_per_item: 2000 }],
+		]);
+		expect(result.json).toMatchObject({
+			topic: { id: "tp:13327", title: "Pricing" }, episodes: 15, episodes_without_session: 1, sessions, sessions_truncated: false,
+			session_id: "meeting:8029b04a", total_utterances: 300, next_cursor: "c-topic",
+		});
+		expect(result.json.transcript).toContain("[09:10:00 ep:40] Alice [participant]: about pricing");
+		expect(result.json.next).toContain("first_ref or session_id");
+		await call("read_session", { ref: "tp:13327", from_start: true, limit: 5 });
+		expect(requests.at(-1)!.body).toEqual({ ref: "ep:40", limit: 5, max_chars_per_item: 2000 });
+	});
+	it("returns only the topic when it has no readable session", async () => {
+		const { requests, call } = await fixture({
+			"/retrieve/topic-sources": Response.json({ ref: "tp:5", title: "Loose", episodes: 2, episodes_without_session: 2, sessions: [], sessions_truncated: false }),
+		});
+		const result = await call("read_session", { ref: "tp:5" });
+		expect(requests).toHaveLength(1);
+		expect(result.json).toMatchObject({ topic: { id: "tp:5" }, sessions: [] });
+		expect(result.json.transcript).toBeUndefined();
+		expect(result.json.next).toContain("memory_read");
+	});
+	it.each([
+		[{}, "exactly one"],
+		[{ ref: "ep:1", session_id: "meeting:m1" }, "exactly one"],
+		[{ ref: "tp:1", cursor: "c" }, "session_id"],
+	])("refuses an ambiguous request without calling the API (%j)", async (args, message) => {
+		const { requests, call } = await fixture({});
+		const result = await call("read_session", args);
+		expect(result.isError).toBe(true); expect(result.text).toContain(message);
+		expect(requests).toHaveLength(0);
+	});
+	it("rejects refs that are not ep: or tp: before calling the API", async () => {
+		const { requests, call } = await fixture({});
+		const result = await call("read_session", { ref: "kn:1" });
+		expect(result.isError).toBe(true); expect(requests).toHaveLength(0);
+	});
+	it("passes on the memory API's explanation of a refusal, and names a read timeout as retryable", async () => {
+		const { call } = await fixture({
+			"/retrieve/session": (body) => body.ref === "ep:9"
+				? Response.json({ error: "ref_has_no_session", detail: "ep:9 was stored without a session. Read it on its own with fetch." }, { status: 404 })
+				: Response.json({ error: "read_timeout", detail: "deadline" }, { status: 503 }),
+		});
+		const missing = await call("read_session", { ref: "ep:9" });
+		expect(missing.isError).toBe(true);
+		expect(missing.json.error).toBe("ref_has_no_session: ep:9 was stored without a session. Read it on its own with fetch.");
+		const slow = await call("read_session", { session_id: "meeting:big" });
+		expect(slow.isError).toBe(true); expect(slow.json.error).toContain("read_timeout"); expect(slow.json.error).toContain("Retry");
+	});
+});
+
+describe("memory_search points at read_session", () => {
+	it("forwards types and, for episode results, says how to read the conversation around them", async () => {
+		const { requests, call } = await fixture({
+			"/retrieve/query": Response.json({ results: [{ ref: "ep:3", type: "episode", id: 3, title: null, snippet: "we chose X", score: 0.9, session_id: "meeting:m1" }] }),
+		});
+		const result = await call("memory_search", { query: "we chose X", types: ["episode"] });
+		expect(requests[0]!.body).toEqual({ text: "we chose X", limit: 10, types: ["episode"] });
+		expect(result.json.results[0]).toMatchObject({ ref: "ep:3", session_id: "meeting:m1" });
+		expect(result.json.next).toContain("read_session");
+	});
+	it("adds no hint when nothing came from an episode", async () => {
+		const { call } = await fixture({ "/retrieve/query": Response.json({ results: [{ ref: "tp:1", type: "topic", id: 1, title: "T", snippet: "s", score: 1 }] }) });
+		expect((await call("memory_search", { query: "pricing" })).json.next).toBeUndefined();
+	});
+});
