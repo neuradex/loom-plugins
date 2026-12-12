@@ -54,6 +54,16 @@ outrank them; episode results point the agent to `read_session`. Requires the
 `/retrieve/session` and `/retrieve/topic-sources` endpoints from
 [nd-cloud #608](https://github.com/neuradex/nd-cloud/pull/608); an older server answers 404.
 
+Version 0.4.4 tidies `read_session`'s failure paths. When a `tp:` read lists the topic's
+sessions but the first session cannot be read (a `read_timeout`, or `ref_not_in_session`), the
+topic and its session list still come back, with the error beside them, so the agent can retry
+or pick another session. Against a server without the session endpoints the tool now says the
+server is too old for `read_session` instead of reporting a raw `non_json_response`. A refusal
+that tells the agent to read an utterance "with fetch" (the remote server's tool) now names
+`memory_read`, an empty session (`total` 0, as an unknown `session_id` reads) carries a note
+to check the id, and the `memory_search` hint no longer promises a `session_id` the search API
+does not return.
+
 The plugin keeps the host MCP connection in a supervisor and runs capture/tools
 in a replaceable worker. Requests have a 30-second response deadline; an independent
 status probe detects idle stalls, and a 60-second collection watchdog ends a stuck
