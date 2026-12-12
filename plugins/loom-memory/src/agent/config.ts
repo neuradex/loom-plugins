@@ -24,7 +24,7 @@ export const configSchema = z.object({
 }).strict();
 export type Config = z.infer<typeof configSchema>;
 export class NotConnectedError extends Error {
-	constructor() { super("Connect Loom in the host's MCP authentication UI to enable automatic memory."); }
+	constructor() { super("Loom is not signed in. Read memory_status for a login link."); }
 }
 
 export const digest = (value: string): string => createHash("sha256").update(value).digest("hex");

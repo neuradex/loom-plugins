@@ -7,7 +7,7 @@ This repository contains the client source, ready-to-run bundles, and both hosts
 ## Requirements and login
 
 - Node.js **22.13 or later** on the machine running your coding agent.
-- A Loom account and a host that supports MCP OAuth, local MCP processes and hooks.
+- A Loom account and a host that supports local MCP processes and hooks. A browser to open the login link in (MCP OAuth in the host is optional since 0.4.6).
 - Server support for `connect_collector` and `capture_record` episodes. The matching server change is [nd-cloud #540](https://github.com/neuradex/nd-cloud/pull/540); deploy it before activating this release.
 
 The bundle is committed: installation does not require npm or a compiler.
@@ -86,6 +86,33 @@ disk until then. Bug-report previews use the same redactor, and a credential pas
 prompt no longer reaches the recall query or the local receipt. Record ids still hash the line
 as read, so re-reading a line does not upload it twice.
 
+Version 0.4.6 signs the plugin in with one link. Until now a person whose capture was off
+(`authentication_required`) had to open `/mcp`, pick `plugin:loom-memory:loom`, authenticate it,
+and then ask the agent to relay `connect_collector` into `complete_connection`; pressing
+Reconnect on the local `loom-memory` server instead did nothing for login. Now, when the plugin
+is not signed in, the session-start hook shows one line, `Loom memory is off until you sign in:
+<link>`, and the same link is in `memory_status` (`login_url`), `/loom-memory:graph` and every
+tool refusal. Opening it and signing in is all it takes: capture and recall start by themselves
+in the running session. The plugin runs the OAuth itself, as a public client of Loom's existing
+authorization server (Dynamic Client Registration, authorization code with S256 PKCE, `resource`
+set to the MCP endpoint), and receives the code on a loopback listener at
+`http://127.0.0.1:<port>/callback`. The listener is a small detached process that lives at most
+30 minutes and serves every session on the machine; its state (`login.json`, holding the PKCE
+verifier) and the registration (`oauth-client.json`, reused with the same port next time) are
+mode 0600 beside `config.json`. The credential is verified with the same account check as
+`complete_connection` and saved where capture reads it; an installation already enrolled to
+another account is never switched. No server change is needed. The `/mcp` + `connect_collector`
++ `complete_connection` path keeps working.
+
+When the browser runs on another machine than the agent (SSH, a container, a remote dev
+host), Loom's final redirect to `127.0.0.1` lands on the browser's machine. Forward the port
+shown in the guidance first (`ssh -L <port>:127.0.0.1:<port> <host>`), or let the page fail to
+load and paste its address to the agent, which passes it to `complete_connection` as
+`callback_url` (only its one-time code and state are used, and the code is useless without the
+verifier that stays on the agent's machine). `node <plugin>/dist/cli.js login` prints the link
+in a terminal. Loom's authorization server offers no device-code grant for connector tokens, so
+there is no device-code fallback.
+
 The plugin keeps the host MCP connection in a supervisor and runs capture/tools
 in a replaceable worker. Requests have a 30-second response deadline; an independent
 status probe detects idle stalls, and a 60-second collection watchdog ends a stuck
@@ -131,9 +158,9 @@ people used to do in Loom CLI: `/loom-memory:graph`, `/loom-memory:switch <slug>
 `/loom-memory:create`. No CLAUDE.md is needed for any of this; a project that should share
 a team graph commits `.loom.yml` with `graph: org/slug`.
 
-Install the plugin, then authenticate **Loom** in the host's MCP authentication UI. The assistant completes the local collector connection automatically. There is no API-key copy, private JSON preparation, or `configure` command in the normal flow.
+Install the plugin and start a session. Until the plugin is signed in, the session shows one line, `Loom memory is off until you sign in: <link>`; open the link, sign in to Loom, and capture and recall start by themselves. `memory_status` and `/loom-memory:graph` show the same link. Authenticating **Loom** in the host's MCP authentication UI and letting the assistant relay `connect_collector` into `complete_connection` still works too. There is no API-key copy, private JSON preparation, or `configure` command in the normal flow.
 
-The remote MCP works on its own. The plugin adds a local helper for capture, prompt recall, receipts and delivery status. After login, the helper receives an encrypted, renewable credential for the same Loom account. Only the local installation can decrypt it; the assistant does not receive readable tokens. Automatic capture starts in the personal graph after verification. A revoked or expired grant triggers reconnection while retaining queued experience.
+The remote MCP works on its own. The plugin adds a local helper for capture, prompt recall, receipts and delivery status. After login, the helper holds a renewable credential for the same Loom account: either from its own browser login, or encrypted to a key only the local installation can decrypt. The assistant does not receive readable tokens. Automatic capture starts in the personal graph after verification. A revoked or expired grant triggers reconnection while retaining queued experience.
 
 Capture covers sessions connected to the installed hooks, including available messages and tool inputs/results. It does not crawl unrelated historical sessions. Credentials and the durable queue live under `~/.loom/agent-memory/`, outside the plugin cache. `LOOM_MEMORY_HOME` can override that location consistently for hooks and local MCP.
 

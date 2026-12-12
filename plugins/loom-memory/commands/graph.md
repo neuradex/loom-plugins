@@ -6,7 +6,8 @@ description: Show which Loom graph this session captures to and recalls from, an
 Report where this session's memory goes, without changing anything.
 
 1. Call the local `memory_status` tool with the absolute project directory as `cwd` (and the current turn's receipt if one was injected). Read `graph` (a slug, or `personal`), `project.file` (the `.loom.yml` that pins it, or null), `connection`, `queue` and `recall`.
-2. Call `list_graphs` for the graphs this account can use.
-3. Answer in a few lines: the current graph and what pins it; the other graphs by slug, naming each organization's team graph (`isOrgDefault`, label `<org> (team)`) as the place for shared team work; whether capture is connected and the queue is draining; whether recall worked on the last prompt. Mention that `/loom-memory:switch <slug>` changes the graph for this session and the project, and `/loom-memory:create` makes a new one.
+2. If `connection` is `authentication_required`, stop there: say that Loom memory is off until the person signs in, and give `login_url` on its own line to open in a browser (add `login`'s note on remote hosts only if their browser is on another machine). Capture starts by itself after they sign in.
+3. Otherwise call `list_graphs` for the graphs this account can use.
+4. Answer in a few lines: the current graph and what pins it; the other graphs by slug, naming each organization's team graph (`isOrgDefault`, label `<org> (team)`) as the place for shared team work; whether capture is connected and the queue is draining; whether recall worked on the last prompt. Mention that `/loom-memory:switch <slug>` changes the graph for this session and the project, and `/loom-memory:create` makes a new one.
 
 Why the file matters: the graph is pinned per session by the nearest `.loom.yml` above the project directory, so a teammate who commits that file sends everyone's capture to the same team graph.

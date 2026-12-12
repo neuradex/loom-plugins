@@ -6,10 +6,15 @@ import { dataHome, NotConnectedError, readConfig, saveConfig } from "./config.js
 import { captureHook, hookLockWaitMs, recallHook, startFinalDrain } from "./hooks.js";
 import { sessionOrientation } from "./orientation.js";
 import { readSettings } from "./settings.js";
-import { connectionHook, createRuntime } from "./runtime.js";
+import { adoptEnrollment, connectionHook, createRuntime, mergeHookOutput } from "./runtime.js";
+import { detachedListener, loginLink, runLoginListener } from "./login.js";
+import { Routing } from "./routing.js";
 import { createSupervisedServer } from "./supervisor.js";
 
 process.umask(0o077);
+const CLI_PATH = fileURLToPath(import.meta.url);
+/** Hooks and the MCP worker hand out a login link served by a detached listener. */
+const LOGIN = { launch: detachedListener(CLI_PATH) };
 async function stdin(): Promise<unknown> {
 	const chunks: Buffer[] = []; let bytes = 0;
 	for await (const chunk of process.stdin) {
@@ -28,11 +33,27 @@ async function main(): Promise<void> {
 		await authLock(dataHome(), () => saveConfig(config));
 		console.log("Loom Memory configured. Full experience capture is enabled unless capture=false was supplied."); return;
 	}
+	if (command === "login-listener") {
+		// Detached; started by a hook, memory_status or `login`. Prints nothing.
+		await runLoginListener(dataHome(), { onFinished: async () => {
+			const routing = new Routing(dataHome());
+			try { await adoptEnrollment(routing); } finally { routing.close(); }
+		} });
+		return;
+	}
+	if (command === "login") {
+		// For a person at a terminal, e.g. on a remote host: prints the link to open.
+		const link = await loginLink(dataHome(), { ...LOGIN, waitMs: 10_000 });
+		if (!link) throw new Error("A Loom login link could not be prepared. Check the network connection and retry.");
+		console.log(`Open this link in a browser to sign in to Loom (valid until ${new Date(link.expiresAt).toLocaleTimeString()}):\n${link.url}\n\n` +
+			`If the browser runs on another machine, forward the callback port first: ssh -L ${link.port}:127.0.0.1:${link.port} <this host>`);
+		return;
+	}
 	if (!["hook", "mcp", "mcp-worker", "flush", "status"].includes(command ?? "")) {
-		console.log("Usage: node cli.js configure < config.json | mcp | hook | flush | status"); return;
+		console.log("Usage: node cli.js configure < config.json | login | mcp | hook | flush | status"); return;
 	}
 	if (command === "mcp") {
-		const supervisor = createSupervisedServer(fileURLToPath(import.meta.url));
+		const supervisor = createSupervisedServer(CLI_PATH);
 		const shutdown = () => { void supervisor.close().finally(() => process.exit(0)); };
 		// The SDK's stdio transport does not close itself on stdin EOF. Without
 		// this, the heartbeat keeps an orphaned supervisor and worker alive.
@@ -44,7 +65,7 @@ async function main(): Promise<void> {
 	if (command === "mcp-worker") {
 		// Also handles abrupt supervisor death: its private stdin pipe reaches EOF.
 		process.stdin.once("end", () => process.exit(0));
-		const runtime = createRuntime();
+		const runtime = createRuntime(dataHome(), fetch, LOGIN);
 		let pumping = false;
 		const pump = async () => {
 			if (pumping) return;
@@ -61,7 +82,7 @@ async function main(): Promise<void> {
 		void pump(); return;
 	}
 	if (command === "status") {
-		const runtime = createRuntime();
+		const runtime = createRuntime(dataHome(), fetch, LOGIN);
 		try { console.log(JSON.stringify(await runtime.status(), null, 2)); } finally { runtime.close(); }
 		return;
 	}
@@ -69,7 +90,7 @@ async function main(): Promise<void> {
 	let config;
 	try { config = await readConfig(); }
 	catch (error) {
-		if (input && error instanceof NotConnectedError) { console.log(JSON.stringify(await connectionHook(input))); return; }
+		if (input && error instanceof NotConnectedError) { console.log(JSON.stringify(await connectionHook(input, dataHome(), LOGIN))); return; }
 		throw error;
 	}
 	const runtime = createRuntime();
@@ -103,8 +124,8 @@ async function main(): Promise<void> {
 				const systemMessage = [output.systemMessage, orientation.systemMessage].filter(Boolean).join("\n");
 				output = { ...output, ...(systemMessage ? { systemMessage } : {}), hookSpecificOutput: { hookEventName: event, additionalContext: orientation.additionalContext } };
 			}
-			console.log(JSON.stringify(config.oauth?.needsReconnect ? { ...output, ...await connectionHook(input) } : output));
-			if (event === "SessionEnd") startFinalDrain(fileURLToPath(import.meta.url));
+			console.log(JSON.stringify(config.oauth?.needsReconnect ? mergeHookOutput(output, await connectionHook(input, dataHome(), LOGIN)) : output));
+			if (event === "SessionEnd") startFinalDrain(CLI_PATH);
 		} else if (command === "flush") {
 			await runtime.pump(true);
 			console.log(JSON.stringify(await runtime.status()));

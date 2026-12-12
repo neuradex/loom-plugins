@@ -10,6 +10,8 @@ Verified locally and against the deployed service on 2026-09-17. Server [nd-clou
 
 The setup flow is native MCP browser login, followed by the assistant relaying a local public-key request through `connect_collector` and the encrypted result through `complete_connection`. No credential is read from the host's token store, pasted by the user, or returned in readable form to the assistant.
 
+Since 0.4.6 the plugin can also sign in by itself: a login link from the session-start hook or `memory_status` runs Loom's authorization code + PKCE flow as a dynamically registered public client with a `127.0.0.1` loopback callback, then applies the same account verification as `complete_connection`. Tests use an authorization-server fixture with the gateway's rules (exact redirect URI match, S256, single-use codes; the identity-provider page is skipped) and cover: one shared listener per machine, registration reuse, a forged or cancelled callback, the paste-back `callback_url` path, refusal to switch an enrolled account, expiry, the heartbeat not starting a listener, and the shipped bundle signing in from the session-start link through its detached listener process.
+
 For isolated development the process environment can set `LOOM_MEMORY_API_URL` (HTTPS, or HTTP loopback). The issuer is never selected from a remote tool response or a project file. `LOOM_MEMORY_HOME` isolates all private state and queues.
 
 ## Production installation verification

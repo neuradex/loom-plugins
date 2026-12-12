@@ -41,16 +41,54 @@ export async function connectionRequest(home = dataHome()): Promise<{ nonce: str
 	});
 }
 
-const tokensSchema = z.object({ access_token: z.string().min(1), refresh_token: z.string().min(1),
+export const tokensSchema = z.object({ access_token: z.string().min(1), refresh_token: z.string().min(1),
 	expires_in: z.number().positive().max(86_400), scope: z.string() });
 
-function checkIdentity(token: string, userId: string): void {
+export function checkIdentity(token: string, userId: string): void {
 	// Signature trust comes from the fixed HTTPS issuer (and MCP on enrollment).
 	const claims = decodeJwt(token);
 	const scope = Array.isArray(claims.scope) ? claims.scope : typeof claims.scope === "string" ? claims.scope.split(" ") : [];
 	if (claims.sub !== userId || claims.aud !== "mcp" || !scope.includes("memory:read") || !scope.includes("memory:write")) {
 		throw new Error("Loom returned a credential for a different identity or permission scope.");
 	}
+}
+
+/** The memory API this installation enrolls against. An explicit process environment
+ * override supports local development. Never accept an issuer URL from a tool result,
+ * a browser callback or a project's configuration. */
+export function enrollmentUrl(previous?: Config): string {
+	return validateConfig({ token: "url-validation", url: previous?.url ?? process.env.LOOM_MEMORY_API_URL ?? API_URL }).url;
+}
+
+/** Reads the existing enrollment, if any, without treating "not connected" as an error. */
+export async function currentEnrollment(home: string): Promise<Config | undefined> {
+	try { return await readConfig(home); } catch (error) { if (!(error instanceof NotConnectedError)) throw error; return undefined; }
+}
+
+/** Verifies a connector credential against Loom and saves it. Both the encrypted
+ * collector hand-off and the plugin's own browser login end here. Caller holds authLock. */
+export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>, userId: string, fetcher = fetch, issuer?: string): Promise<void> {
+	checkIdentity(tokens.access_token, userId);
+	const previous = await currentEnrollment(home);
+	if (previous && (!previous.userId || previous.userId !== userId)) {
+		throw new Error("This collector already belongs to another enrollment. Disconnect it before switching accounts; its queue is retained.");
+	}
+	const url = enrollmentUrl(previous);
+	if (issuer && issuer !== url) throw new Error("The Loom login was started against a different server. Open a new login link.");
+	// /me/graphs is internal to memory, not a public ALB route. Verify through
+	// the same stateless public MCP endpoint that the host just authenticated.
+	const response = await fetcher(`${url}/mcp`, { method: "POST", headers: {
+		authorization: `Bearer ${tokens.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream",
+	}, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_graphs", arguments: {} } }),
+		redirect: "error", signal: AbortSignal.timeout(8000) });
+	if (!response.ok) throw new Error("Loom could not verify the collector account. Reconnect Loom and retry.");
+	const rpc = await response.json() as { result?: { isError?: boolean; content?: Array<{ type: string; text?: string }> } };
+	const text = rpc.result?.content?.find(item => item.type === "text")?.text;
+	if (rpc.result?.isError || !text) throw new Error("Loom account verification failed.");
+	const result = JSON.parse(text) as { graphs?: Array<{ kind: string; id: string }> };
+	if (!result.graphs?.some(g => g.kind === "personal" && g.id === userId)) throw new Error("Loom account verification did not match.");
+	await saveConfig({ ...previous, url, userId, token: tokens.access_token,
+		oauth: { refreshToken: tokens.refresh_token, expiresAt: Date.now() + tokens.expires_in * 1000 } }, home);
 }
 
 export async function completeConnection(encrypted: string, home = dataHome(), fetcher = fetch): Promise<void> {
@@ -65,28 +103,7 @@ export async function completeConnection(encrypted: string, home = dataHome(), f
 			.and(tokensSchema).parse(JSON.parse(new TextDecoder().decode(plaintext)));
 		if (payload.expires_at < Date.now() || payload.expires_at > Date.now() + 180_000) throw new Error("Loom connection response expired.");
 		checkIdentity(payload.access_token, payload.user_id);
-		let previous: Config | undefined;
-		try { previous = await readConfig(home); } catch (error) { if (!(error instanceof NotConnectedError)) throw error; }
-		if (previous && (!previous.userId || previous.userId !== payload.user_id)) {
-			throw new Error("This collector already belongs to another enrollment. Disconnect it before switching accounts; its queue is retained.");
-		}
-		// An explicit process environment override supports local development. Never
-		// accept an issuer URL from a tool result or from a project's configuration.
-		const url = validateConfig({ token: "url-validation", url: previous?.url ?? process.env.LOOM_MEMORY_API_URL ?? API_URL }).url;
-		// /me/graphs is internal to memory, not a public ALB route. Verify through
-		// the same stateless public MCP endpoint that the host just authenticated.
-		const response = await fetcher(`${url}/mcp`, { method: "POST", headers: {
-			authorization: `Bearer ${payload.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream",
-		}, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_graphs", arguments: {} } }),
-			redirect: "error", signal: AbortSignal.timeout(8000) });
-		if (!response.ok) throw new Error("Loom could not verify the collector account. Reconnect Loom and retry.");
-		const rpc = await response.json() as { result?: { isError?: boolean; content?: Array<{ type: string; text?: string }> } };
-		const text = rpc.result?.content?.find(item => item.type === "text")?.text;
-		if (rpc.result?.isError || !text) throw new Error("Loom account verification failed.");
-		const result = JSON.parse(text) as { graphs?: Array<{ kind: string; id: string }> };
-		if (!result.graphs?.some(g => g.kind === "personal" && g.id === payload.user_id)) throw new Error("Loom account verification did not match.");
-		await saveConfig({ ...previous, url, userId: payload.user_id, token: payload.access_token,
-			oauth: { refreshToken: payload.refresh_token, expiresAt: Date.now() + payload.expires_in * 1000 } }, home);
+		await enroll(home, payload, payload.user_id, fetcher);
 		await rm(join(home, "connection.json"), { force: true });
 	});
 }

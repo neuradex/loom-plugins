@@ -164,3 +164,68 @@ it("connects a fresh installed bundle once and keeps capture/recall/feedback aft
  expect(nextTurn.systemMessage).toBeUndefined();
  expect(received.filter(x=>x.path==="/retrieve").at(-1)!.graph).toBe("acme/frontend");
 },20000);
+
+it("signs a fresh installed bundle in from the session-start link alone, through its detached listener", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "loom-link-bundle-")); cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+	const home = join(dir, "home"); mkdirSync(home);
+	const userId = "33333333-3333-4333-8333-333333333333";
+	const secret = new TextEncoder().encode("local-issuer-fixture");
+	const clients = new Map<string, string[]>();
+	const codes = new Map<string, { challenge: string; redirectUri: string }>();
+	const http = createServer(async (req, res) => {
+		const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
+		const text = Buffer.concat(chunks).toString();
+		const url = new URL(req.url!, "http://x");
+		res.setHeader("content-type", "application/json");
+		if (url.pathname === "/oauth/register") {
+			const id = `mcp_${clients.size + 1}`; clients.set(id, JSON.parse(text).redirect_uris);
+			res.statusCode = 201; res.end(JSON.stringify({ client_id: id })); return;
+		}
+		if (url.pathname === "/oauth/authorize") {
+			const q = Object.fromEntries(url.searchParams);
+			if (!clients.get(q.client_id!)?.includes(q.redirect_uri!)) { res.statusCode = 400; res.end("{}"); return; }
+			const code = `code-${codes.size + 1}`; codes.set(code, { challenge: q.code_challenge!, redirectUri: q.redirect_uri! });
+			res.statusCode = 302; res.setHeader("location", `${q.redirect_uri}?code=${code}&state=${encodeURIComponent(q.state!)}`); res.end(); return;
+		}
+		if (url.pathname === "/oauth/token") {
+			const form = new URLSearchParams(text); const grant = codes.get(form.get("code")!);
+			const { createHash } = await import("node:crypto");
+			if (!grant || createHash("sha256").update(form.get("code_verifier")!).digest("base64url") !== grant.challenge) { res.statusCode = 400; res.end("{}"); return; }
+			const token = await new SignJWT({ scope: "memory:read memory:write" }).setProtectedHeader({ alg: "HS256" })
+				.setSubject(userId).setAudience("mcp").setIssuedAt().setExpirationTime("1h").sign(secret);
+			res.end(JSON.stringify({ access_token: token, refresh_token: "fixture-refresh", expires_in: 3600, scope: "memory:read memory:write" })); return;
+		}
+		try { await jwtVerify((req.headers.authorization ?? "").slice(7), secret, { audience: "mcp" }); }
+		catch { res.statusCode = 401; res.end("{}"); return; }
+		if (url.pathname === "/mcp") res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify({ graphs: [{ kind: "personal", id: userId }] }) }] } }));
+		else if (url.pathname === "/retrieve") res.end(JSON.stringify({ candidate_lines: [], candidates: [] }));
+		else res.end(JSON.stringify({ ok: true }));
+	});
+	await new Promise<void>(done => http.listen(0, "127.0.0.1", done));
+	cleanup.push(() => new Promise<void>(done => { http.closeAllConnections(); http.close(() => done()); }));
+	const api = `http://127.0.0.1:${(http.address() as { port: number }).port}`;
+	const bundle = join(dir, "plugin");
+	await promisify(execFile)(process.execPath, [resolve("scripts/build-memory-plugin.mjs"), bundle]);
+	writeFileSync(join(bundle, "package.json"), '{"type":"module"}');
+	const env = { PATH: process.env.PATH!, LOOM_MEMORY_HOME: home, LOOM_MEMORY_API_URL: api };
+	const hook = async (input: unknown) => {
+		const child = spawn(process.execPath, [join(bundle, "dist/cli.js"), "hook"], { env, stdio: ["pipe", "pipe", "pipe"] });
+		const output: Buffer[] = []; child.stdout.on("data", chunk => output.push(chunk)); child.stderr.resume(); child.stdin.end(JSON.stringify(input));
+		expect(await new Promise(done => child.on("exit", done))).toBe(0);
+		return JSON.parse(Buffer.concat(output).toString());
+	};
+	// A listener left behind by a failed assertion must not outlive the test.
+	cleanup.push(() => { try { process.kill(JSON.parse(readFileSync(join(home, "login.json"), "utf8")).pid); } catch { /* already gone */ } });
+	const start = await hook({ hook_event_name: "SessionStart", session_id: "fresh", cwd: dir });
+	const link = String(start.systemMessage).match(/sign in: (\S+)/)?.[1];
+	expect(link?.startsWith(`${api}/oauth/authorize?`)).toBe(true);
+	expect(start.hookSpecificOutput.additionalContext).toContain(link);
+	const page = await fetch(link!);
+	expect(await page.text()).toContain("Loom is connected");
+	const config = JSON.parse(readFileSync(join(home, "config.json"), "utf8"));
+	expect(config).toMatchObject({ userId, url: api });
+	for (let i = 0; i < 50 && existsSync(join(home, "login.json")); i++) await new Promise(done => setTimeout(done, 100));
+	expect(existsSync(join(home, "login.json"))).toBe(false);
+	const prompt = await hook({ hook_event_name: "UserPromptSubmit", session_id: "fresh", cwd: dir, prompt: "hello" });
+	expect(prompt.hookSpecificOutput.additionalContext).toMatch(/Receipt: [\w-]+/);
+}, 20_000);

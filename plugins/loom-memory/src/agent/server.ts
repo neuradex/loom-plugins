@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { api, CredentialUnavailableError, DeliveryError } from "./delivery.js";
 import { Store } from "./store.js";
-import { digest } from "./config.js";
+import { digest, NotConnectedError } from "./config.js";
 import type { Scope } from "./routing.js";
 import { accessToken } from "./auth.js";
 import { SERVER_INSTRUCTIONS } from "./hooks.js";
@@ -30,8 +30,12 @@ function expose(store: Store, id: string | undefined, refs: string[]): void {
 	});
 }
 
-export function createAgentServer(source: Store | ((scope?: Scope) => Promise<Store>), fetcher = fetch, status?: (scope?: Scope) => Promise<unknown>): McpServer {
-	const server = new McpServer({ name: "loom-memory", version: "0.4.5" }, { instructions: SERVER_INSTRUCTIONS });
+/** Marks the supervisor's liveness probe, which must not start a login listener. */
+export const HEARTBEAT_META = "loom-memory/heartbeat";
+
+export function createAgentServer(source: Store | ((scope?: Scope) => Promise<Store>), fetcher = fetch,
+	status?: (scope?: Scope, options?: { startLogin?: boolean }) => Promise<unknown>, notSignedIn?: () => Promise<string>): McpServer {
+	const server = new McpServer({ name: "loom-memory", version: "0.4.6" }, { instructions: SERVER_INSTRUCTIONS });
 	const getStore = async (scope: Scope) => typeof source === "function" ? source(scope) : source;
 	registerBugReportTools(server, getStore, fetcher);
 	const memoryFor = (store: Store) => createMemoryClient(store.config.url, { fetch: fetcher });
@@ -39,7 +43,9 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value) }] });
 	const run = async (fn: (store: Store) => Promise<unknown> | unknown, scope: Scope = {}) => {
 		try { return json(await fn(await getStore(scope))); }
-		catch (error) { return { ...json({ error: error instanceof Error && !["ZodError", "SyntaxError"].includes(error.name) ? error.message : "Invalid Loom configuration or response." }), isError: true }; }
+		catch (error) {
+			if (error instanceof NotConnectedError && notSignedIn) return { ...json({ error: await notSignedIn().catch(() => error.message) }), isError: true };
+			return { ...json({ error: error instanceof Error && !["ZodError", "SyntaxError"].includes(error.name) ? error.message : "Invalid Loom configuration or response." }), isError: true }; }
 	};
 	server.registerTool("memory_search", {
 		description: "Search past experiences, decisions and knowledge in Loom. A result being read is not proof it was used. " +
@@ -111,11 +117,11 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 		return { recorded: true, delivery: "after_turn_completion" };
 	}), { receipt: id }));
 	server.registerTool("memory_status", {
-		description: "Show capture backlog, blocked sources and delivery state without exposing credentials or conversation content.",
+		description: "Show capture backlog, blocked sources and delivery state without exposing credentials or conversation content. When Loom is not signed in it returns login_url: a link for the person to open in a browser, after which capture starts by itself.",
 		inputSchema: { receipt: receiptArg, cwd: cwdArg }, annotations: { readOnlyHint: true },
-	}, async ({ receipt, cwd }) => {
+	}, async ({ receipt, cwd }, extra) => {
 		if (!status) return run((store) => store.status());
-		try { return json(await status({ receipt, cwd })); }
+		try { return json(await status({ receipt, cwd }, { startLogin: extra._meta?.[HEARTBEAT_META] !== true })); }
 		catch { return { ...json({ error: "Loom status is temporarily unavailable. Existing queues are retained." }), isError: true }; }
 	});
 	return server;
