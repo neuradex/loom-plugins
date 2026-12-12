@@ -31258,9 +31258,80 @@ var StdioServerTransport = class {
 
 // plugins/loom-memory/src/agent/config.ts
 import { mkdir as mkdir2, readFile as readFile2, writeFile as writeFile2, chmod, rename as rename2, rm as rm2 } from "node:fs/promises";
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join as join2, resolve } from "node:path";
 import { createHash, randomUUID as randomUUID2 } from "node:crypto";
+
+// plugins/loom-memory/src/agent/redact.ts
+var REDACTED = "[REDACTED]";
+var MIN_SECRET_LENGTH = 12;
+var QUOTED_FIELD = /((?:refresh|access)_?token|client_?secret)(\\*["']\s*:\s*\\*["'])([^"'\\]+)/gi;
+var FORM_FIELD = /((?:refresh|access)_token|client_secret)=([^&\s"'\\]+)/gi;
+var BEARER = /(authorization\\*["']?\s*[:=]\s*\\*["']?\s*bearer\s+)([^\s"'\\,;]+)/gi;
+var HINT = /(?:refresh|access)_?token|client_?secret|authorization/i;
+function forms(secret) {
+  const bytes = Buffer.from(secret, "utf8");
+  const whole = bytes.subarray(0, bytes.length - bytes.length % 3);
+  const found = /* @__PURE__ */ new Set([
+    secret,
+    JSON.stringify(secret).slice(1, -1),
+    encodeURIComponent(secret),
+    whole.toString("base64"),
+    whole.toString("base64url")
+  ]);
+  return [...found].filter((form) => form.length >= MIN_SECRET_LENGTH).sort((a, b) => b.length - a.length);
+}
+var Redactor = class {
+  needles;
+  constructor(secrets) {
+    const needles = /* @__PURE__ */ new Set();
+    for (const secret of secrets) {
+      if (typeof secret !== "string" || secret.length < MIN_SECRET_LENGTH) continue;
+      for (const form of forms(secret)) needles.add(form);
+    }
+    this.needles = [...needles].sort((a, b) => b.length - a.length);
+  }
+  /** Replaces known credentials and OAuth-shaped values. Returns the same string
+   * when nothing matched. */
+  text(value) {
+    let result = value;
+    for (const needle of this.needles) {
+      if (result.includes(needle)) result = result.replaceAll(needle, REDACTED);
+    }
+    if (!HINT.test(result)) return result;
+    return result.replace(QUOTED_FIELD, (_, key, separator) => `${key}${separator}${REDACTED}`).replace(FORM_FIELD, (_, key) => `${key}=${REDACTED}`).replace(BEARER, (_, prefix) => `${prefix}${REDACTED}`);
+  }
+  /** text() for a JSON document: the result is valid JSON whenever the input is.
+   * A known credential containing quotes or backslashes could otherwise cut an
+   * escape sequence in half; that rare case is scrubbed value by value instead. */
+  json(document) {
+    const result = this.text(document);
+    if (result === document) return result;
+    try {
+      JSON.parse(result);
+      return result;
+    } catch {
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(document);
+    } catch {
+      return result;
+    }
+    return JSON.stringify(this.value(parsed));
+  }
+  value(input) {
+    if (typeof input === "string") return this.text(input);
+    if (Array.isArray(input)) return input.map((item) => this.value(item));
+    if (input && typeof input === "object") {
+      return Object.fromEntries(Object.entries(input).map(([key, item]) => [this.text(key), this.value(item)]));
+    }
+    return input;
+  }
+};
+
+// plugins/loom-memory/src/agent/config.ts
 var configSchema = external_exports.object({
   token: external_exports.string().min(1),
   userId: external_exports.string().uuid().optional(),
@@ -31311,7 +31382,71 @@ async function readConfig(home = dataHome()) {
 async function saveConfig(value, home = dataHome()) {
   const config2 = validateConfig(value);
   await mkdir2(home, { recursive: true, mode: 448 });
+  await retireCredentials(home, config2);
   await atomicJson(join2(home, "config.json"), config2);
+}
+var RETIRED_CREDENTIALS = "retired-credentials.json";
+var RETIRED_LIMIT = 16;
+var RETIRED_MAX_AGE_MS = 7 * 864e5;
+function credentialsIn(value) {
+  const config2 = value && typeof value === "object" ? value : {};
+  return [config2.token, config2.oauth?.refreshToken].filter((item) => typeof item === "string" && item.length > 0);
+}
+function readRetired(home, now = Date.now()) {
+  try {
+    const entries = JSON.parse(readFileSync(join2(home, RETIRED_CREDENTIALS), "utf8"));
+    if (!Array.isArray(entries)) return [];
+    return entries.filter((entry) => typeof entry?.value === "string" && entry.value.length > 0 && typeof entry.retiredAt === "number" && now - entry.retiredAt < RETIRED_MAX_AGE_MS);
+  } catch {
+    return [];
+  }
+}
+async function retireCredentials(home, next) {
+  let previous;
+  try {
+    previous = JSON.parse(await readFile2(join2(home, "config.json"), "utf8"));
+  } catch {
+    return;
+  }
+  const kept = new Set(credentialsIn(next));
+  const retired = credentialsIn(previous).filter((value) => !kept.has(value));
+  if (!retired.length) return;
+  const now = Date.now();
+  const entries = [
+    ...retired.map((value) => ({ value, retiredAt: now })),
+    ...readRetired(home, now).filter((entry) => !retired.includes(entry.value) && !kept.has(entry.value))
+  ].slice(0, RETIRED_LIMIT);
+  await atomicJson(join2(home, RETIRED_CREDENTIALS), entries);
+}
+var REDACTOR_RECHECK_MS = 1e3;
+var redactors = /* @__PURE__ */ new Map();
+var fileStamp = (path) => {
+  try {
+    const stat3 = statSync(path);
+    return `${stat3.ino}:${stat3.mtimeMs}:${stat3.size}`;
+  } catch {
+    return "-";
+  }
+};
+function credentialRedactor(home, config2, now = Date.now()) {
+  const own = credentialsIn(config2);
+  const key = `${home}\0${digest(own.join("\0"))}`;
+  const cached2 = redactors.get(key);
+  if (cached2 && now - cached2.checkedAt < REDACTOR_RECHECK_MS) return cached2.redactor;
+  const stamp = `${fileStamp(join2(home, "config.json"))}|${fileStamp(join2(home, RETIRED_CREDENTIALS))}`;
+  if (cached2 && cached2.stamp === stamp) {
+    cached2.checkedAt = now;
+    return cached2.redactor;
+  }
+  let stored;
+  try {
+    stored = JSON.parse(readFileSync(join2(home, "config.json"), "utf8"));
+  } catch {
+  }
+  const redactor = new Redactor([...own, ...credentialsIn(stored), ...readRetired(home, now).map((entry) => entry.value)]);
+  if (redactors.size > 32) redactors.clear();
+  redactors.set(key, { checkedAt: now, stamp, redactor });
+  return redactor;
 }
 async function atomicJson(path, value) {
   const temporary = `${path}.${randomUUID2()}.tmp`;
@@ -31340,24 +31475,24 @@ import { openSync as openSync2, closeSync as closeSync2, fstatSync, readSync as 
 
 // plugins/loom-memory/src/agent/store.ts
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, chmodSync, statSync as statSync3, openSync, closeSync, readSync } from "node:fs";
+import { mkdirSync, chmodSync, statSync as statSync4, openSync, closeSync, readSync } from "node:fs";
 import { join as join5 } from "node:path";
 import { randomUUID as randomUUID4 } from "node:crypto";
 
 // plugins/loom-memory/src/agent/settings.ts
 var import_yaml2 = __toESM(require_dist(), 1);
-import { readFileSync as readFileSync2, statSync as statSync2 } from "node:fs";
+import { readFileSync as readFileSync3, statSync as statSync3 } from "node:fs";
 import { join as join4 } from "node:path";
 
 // plugins/loom-memory/src/agent/project.ts
 var import_yaml = __toESM(require_dist(), 1);
-import { existsSync, readFileSync, statSync, writeFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, readFileSync as readFileSync2, statSync as statSync2, writeFileSync, renameSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join as join3, resolve as resolve2 } from "node:path";
 import { randomUUID as randomUUID3 } from "node:crypto";
 function readProjectFile(file2) {
   try {
-    if (statSync(file2).size > 65536) throw new Error();
-    const value = (0, import_yaml.parse)(readFileSync(file2, "utf8"), { maxAliasCount: 20 }) ?? {};
+    if (statSync2(file2).size > 65536) throw new Error();
+    const value = (0, import_yaml.parse)(readFileSync2(file2, "utf8"), { maxAliasCount: 20 }) ?? {};
     if (typeof value !== "object" || Array.isArray(value)) throw new Error();
     return value;
   } catch {
@@ -31379,13 +31514,13 @@ function resolveProject(cwd) {
 }
 function writeProjectGraph(file2, graph) {
   if (existsSync(file2)) readProjectFile(file2);
-  const source = existsSync(file2) ? readFileSync(file2, "utf8") : "";
+  const source = existsSync(file2) ? readFileSync2(file2, "utf8") : "";
   const doc = (0, import_yaml.parseDocument)(source);
   if (doc.errors.length) throw new Error("Repair .loom.yml before switching graphs.");
   doc.set("graph", graph ?? "");
   const temporary = `${file2}.${randomUUID3()}.tmp`;
   try {
-    writeFileSync(temporary, doc.toString(), { flag: "wx", mode: existsSync(file2) ? statSync(file2).mode & 511 : 420 });
+    writeFileSync(temporary, doc.toString(), { flag: "wx", mode: existsSync(file2) ? statSync2(file2).mode & 511 : 420 });
     renameSync(temporary, file2);
   } finally {
     rmSync(temporary, { force: true });
@@ -31415,8 +31550,8 @@ function readSettings(home, projectFile) {
   let source;
   try {
     const path = join4(home, "settings.yaml");
-    if (statSync2(path).size > 65536) return { ...defaults, settingsError: "too_large" };
-    source = readFileSync2(path, "utf8");
+    if (statSync3(path).size > 65536) return { ...defaults, settingsError: "too_large" };
+    source = readFileSync3(path, "utf8");
   } catch (error51) {
     return { ...defaults, ...error51.code === "ENOENT" ? {} : { settingsError: "unreadable" } };
   }
@@ -31433,7 +31568,7 @@ function readSettings(home, projectFile) {
 // plugins/loom-memory/src/agent/store.ts
 function fileStat(path) {
   try {
-    const stat3 = statSync3(path, { bigint: true });
+    const stat3 = statSync4(path, { bigint: true });
     if (stat3.ino === 0n) return void 0;
     const safe = BigInt(Number.MAX_SAFE_INTEGER);
     return {
@@ -31511,6 +31646,10 @@ var Store = class {
   }
   close() {
     this.db.close();
+  }
+  /** Scrubs this plugin's own credentials and OAuth-shaped values from captured text. */
+  redactor() {
+    return credentialRedactor(this.home, this.config);
   }
   transaction(fn) {
     this.db.exec("BEGIN IMMEDIATE");
@@ -31640,12 +31779,25 @@ var Store = class {
     const rows = this.db.prepare("SELECT id,body,bytes,segment FROM outbox ORDER BY seq LIMIT ?").all(this.config.batchEvents);
     const batch = [];
     let bytes = Buffer.byteLength('{"episodes":[]}');
-    for (const row of rows) {
+    for (const queued of rows) {
+      const row = this.scrubQueued(queued);
       if (bytes + row.bytes + 1 > this.config.batchBytes) break;
       batch.push(row);
       bytes += row.bytes + 1;
     }
     return batch;
+  }
+  /** Rows queued before 0.4.5, or before a credential was known, are scrubbed on
+   * their way out, and the stored copy is replaced so the outbox stops holding it. */
+  scrubQueued(row) {
+    const body = this.redactor().json(row.body);
+    if (body === row.body) return row;
+    const bytes = Buffer.byteLength(body);
+    this.transaction(() => {
+      const result = this.db.prepare("UPDATE outbox SET body=?,bytes=? WHERE id=? AND body=?").run(body, bytes, row.id, row.body);
+      if (result.changes) this.set("queueBytes", this.get("queueBytes", 0) - row.bytes + bytes);
+    });
+    return { ...row, body, bytes };
   }
   ack(rows) {
     this.transaction(() => {
@@ -31743,15 +31895,17 @@ function shapeOf(record2) {
   }
   return { type: actorOf(record2) === "system" ? "capture_record" : "message", metadata: {} };
 }
-function appendRecord(store, source, raw, offset, origin = "transcript") {
+function appendRecord(store, source, original, offset, origin = "transcript") {
   let record2;
   try {
-    record2 = object2(JSON.parse(raw));
+    record2 = object2(JSON.parse(original));
   } catch {
     throw new Error(`Invalid JSONL at byte ${offset}; cursor retained for recovery.`);
   }
   const sourceEvent = typeof record2.uuid === "string" ? record2.uuid : record2.ordinal ?? offset;
-  const id = digest(JSON.stringify([source.id, origin, sourceEvent, raw]));
+  const id = digest(JSON.stringify([source.id, origin, sourceEvent, original]));
+  const raw = store.redactor().json(original);
+  if (raw !== original) record2 = object2(JSON.parse(raw));
   const shape = shapeOf(record2);
   const width = Math.max(128, Math.floor((store.config.batchBytes - 8192) / 12));
   const parts = [];
@@ -33808,6 +33962,7 @@ async function recallHook(store, input, fetcher = fetch, projectFile, captureErr
   }
   store.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(session);
   const receipt = randomUUID6();
+  const prompt = store.redactor().text(input.prompt);
   const remoteSession = `agent-recall:${digest(JSON.stringify([session, store.config.graph ?? ""]))}`;
   let workspace;
   if (typeof input.cwd === "string") {
@@ -33820,13 +33975,13 @@ async function recallHook(store, input, fetcher = fetch, projectFile, captureErr
   try {
     const result = await api(store, "/retrieve", {
       session_id: remoteSession,
-      text: input.prompt,
+      text: prompt,
       include_candidate_lines: true,
       ...workspace ? { workspace } : {}
     }, fetcher, RECALL_TIMEOUT_MS);
     if (!result || !Array.isArray(result.candidate_lines) || !Array.isArray(result.candidates)) throw new InvalidRecallResponse();
     const { lines, offered } = buildRecallBlock(result);
-    store.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,?,?)").run(receipt, session, input.prompt.slice(0, 4e3), JSON.stringify(offered));
+    store.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,?,?)").run(receipt, session, prompt.slice(0, 4e3), JSON.stringify(offered));
     store.set(`recallSession:${receipt}`, remoteSession);
     recordRecall(store);
     const context = `${USAGE_GUIDANCE}
@@ -33967,7 +34122,7 @@ function registerGraphTools(server, routing, fetcher = fetch) {
 // plugins/loom-memory/src/agent/routing.ts
 import { join as join8 } from "node:path";
 import { randomUUID as randomUUID7 } from "node:crypto";
-import { existsSync as existsSync3, statSync as statSync4 } from "node:fs";
+import { existsSync as existsSync3, statSync as statSync5 } from "node:fs";
 var Routing = class {
   constructor(home) {
     this.home = home;
@@ -34103,7 +34258,7 @@ var Routing = class {
           collect(current, source.id);
           const refreshed = current.db.prepare("SELECT * FROM sources WHERE id=?").get(source.id);
           Object.assign(source, refreshed);
-          if (!source.path || !existsSync3(source.path) || source.offset === statSync4(source.path).size) break;
+          if (!source.path || !existsSync3(source.path) || source.offset === statSync5(source.path).size) break;
           if (source.error !== "Catching up with transcript.") throw new Error("Complete or repair the current transcript before switching; its cursor is retained.");
           if (i === 99) throw new Error("Transcript is still catching up. Retry the graph switch shortly.");
         }
@@ -42124,7 +42279,7 @@ function safeJson(text) {
 import { randomUUID as randomUUID8 } from "node:crypto";
 import { open } from "node:fs/promises";
 import { arch, platform, release } from "node:os";
-var VERSION = "0.4.4";
+var VERSION = "0.4.5";
 var MAX_TRANSCRIPT_BYTES = 1536 * 1024;
 var DRAFT_TTL_MS = 24 * 60 * 60 * 1e3;
 var scopeArgs = {
@@ -42470,7 +42625,7 @@ function expose(store, id, refs) {
   });
 }
 function createAgentServer(source, fetcher = fetch, status) {
-  const server = new McpServer({ name: "loom-memory", version: "0.4.4" }, { instructions: SERVER_INSTRUCTIONS });
+  const server = new McpServer({ name: "loom-memory", version: "0.4.5" }, { instructions: SERVER_INSTRUCTIONS });
   const getStore = async (scope) => typeof source === "function" ? source(scope) : source;
   registerBugReportTools(server, getStore, fetcher);
   const memoryFor = (store) => createMemoryClient(store.config.url, { fetch: fetcher });
@@ -43510,7 +43665,7 @@ var RECOVERY_MESSAGE = "The Loom worker stopped responding. Its connection is be
 function createSupervisedServer(workerPath, options = {}) {
   const timeout = options.requestTimeoutMs ?? 3e4;
   const healthTimeout = options.healthTimeoutMs ?? 15e3;
-  const server = new Server({ name: "loom-memory", version: "0.4.4" }, {
+  const server = new Server({ name: "loom-memory", version: "0.4.5" }, {
     capabilities: { tools: {} },
     instructions: SERVER_INSTRUCTIONS
   });
@@ -43559,7 +43714,7 @@ function createSupervisedServer(workerPath, options = {}) {
       });
       let finish;
       const current = {
-        client: new Client({ name: "loom-supervisor", version: "0.4.4" }),
+        client: new Client({ name: "loom-supervisor", version: "0.4.5" }),
         transport,
         exited: new Promise((resolve3) => {
           finish = resolve3;

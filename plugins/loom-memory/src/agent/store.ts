@@ -2,7 +2,8 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, chmodSync, statSync, openSync, closeSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { accountKey, digest, type Config } from "./config.js";
+import { accountKey, credentialRedactor, digest, type Config } from "./config.js";
+import type { Redactor } from "./redact.js";
 import { readSettings } from "./settings.js";
 
 export interface Episode {
@@ -102,6 +103,8 @@ export class Store {
 		catch (error) { if (!exists()) throw error; }
 	}
 	close(): void { this.db.close(); }
+	/** Scrubs this plugin's own credentials and OAuth-shaped values from captured text. */
+	redactor(): Redactor { return credentialRedactor(this.home, this.config); }
 	transaction<T>(fn: () => T): T {
 		this.db.exec("BEGIN IMMEDIATE");
 		try { const result = fn(); this.db.exec("COMMIT"); return result; }
@@ -232,11 +235,24 @@ export class Store {
 		const rows = this.db.prepare("SELECT id,body,bytes,segment FROM outbox ORDER BY seq LIMIT ?")
 			.all(this.config.batchEvents) as unknown as QueueRow[];
 		const batch: QueueRow[] = []; let bytes = Buffer.byteLength('{"episodes":[]}');
-		for (const row of rows) {
+		for (const queued of rows) {
+			const row = this.scrubQueued(queued);
 			if (bytes + row.bytes + 1 > this.config.batchBytes) break;
 			batch.push(row); bytes += row.bytes + 1;
 		}
 		return batch;
+	}
+	/** Rows queued before 0.4.5, or before a credential was known, are scrubbed on
+	 * their way out, and the stored copy is replaced so the outbox stops holding it. */
+	private scrubQueued(row: QueueRow): QueueRow {
+		const body = this.redactor().json(row.body);
+		if (body === row.body) return row;
+		const bytes = Buffer.byteLength(body);
+		this.transaction(() => {
+			const result = this.db.prepare("UPDATE outbox SET body=?,bytes=? WHERE id=? AND body=?").run(body, bytes, row.id, row.body);
+			if (result.changes) this.set("queueBytes", this.get("queueBytes", 0) - row.bytes + bytes);
+		});
+		return { ...row, body, bytes };
 	}
 	ack(rows: QueueRow[]): void {
 		this.transaction(() => {

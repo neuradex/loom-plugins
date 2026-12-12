@@ -64,6 +64,22 @@ that tells the agent to read an utterance "with fetch" (the remote server's tool
 to check the id, and the `memory_search` hint no longer promises a `session_id` the search API
 does not return.
 
+Version 0.4.5 scrubs the plugin's own credentials from captured records before they are
+queued. An agent that printed `~/.loom/agent-memory/config.json` into a tool result put its
+refresh token into the outbox, inside escaped JSON where server-side redaction did not find
+it. Every transcript line and hook observation is now scrubbed before it is split and queued:
+the current access and refresh token (from the process and from `config.json`, so a rotation
+by another process is seen within a second) and up to 16 credentials retired by a refresh or
+re-enrollment in the last 7 days are replaced with `[REDACTED]`, raw, JSON-escaped,
+URL-encoded or base64-encoded. Retired values are kept in `retired-credentials.json` (mode
+0600) beside `config.json`, whose strict format older versions sharing the home still read. A
+generic pass also redacts OAuth-shaped values of unknown credentials at any depth of JSON
+escaping: `refreshToken`, `accessToken`, `access_token`, `refresh_token`, `client_secret`
+fields, `refresh_token=` form or environment assignments, and `Authorization: Bearer`. Rows
+already queued by an earlier version are scrubbed on their way to upload and replaced in the
+outbox, and a credential pasted into a prompt no longer reaches the recall query or the local
+receipt. Record ids still hash the line as read, so re-reading a line does not upload it twice.
+
 The plugin keeps the host MCP connection in a supervisor and runs capture/tools
 in a replaceable worker. Requests have a 30-second response deadline; an independent
 status probe detects idle stalls, and a 60-second collection watchdog ends a stuck

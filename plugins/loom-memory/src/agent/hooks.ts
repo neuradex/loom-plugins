@@ -117,6 +117,8 @@ export async function recallHook(store: Store, input: JsonRecord, fetcher = fetc
 	// negative feedback when its Stop hook was missed.
 	store.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(session);
 	const receipt = randomUUID();
+	// A pasted credential must not reach the recall query or the local receipt either.
+	const prompt = store.redactor().text(input.prompt);
 	const remoteSession = `agent-recall:${digest(JSON.stringify([session, store.config.graph ?? ""]))}`;
 	let workspace: { repo: string } | undefined;
 	if (typeof input.cwd === "string") {
@@ -127,7 +129,7 @@ export async function recallHook(store: Store, input: JsonRecord, fetcher = fetc
 	}
 	try {
 		const result = await api<Recall>(store, "/retrieve", {
-			session_id: remoteSession, text: input.prompt, include_candidate_lines: true,
+			session_id: remoteSession, text: prompt, include_candidate_lines: true,
 			...(workspace ? { workspace } : {}),
 		}, fetcher, RECALL_TIMEOUT_MS);
 		if (!result || !Array.isArray(result.candidate_lines) || !Array.isArray(result.candidates)) throw new InvalidRecallResponse();
@@ -135,7 +137,7 @@ export async function recallHook(store: Store, input: JsonRecord, fetcher = fetc
 		// the ones it needs with memory_read.
 		const { lines, offered } = buildRecallBlock(result);
 		store.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,?,?)")
-			.run(receipt, session, input.prompt.slice(0, 4000), JSON.stringify(offered));
+			.run(receipt, session, prompt.slice(0, 4000), JSON.stringify(offered));
 		store.set(`recallSession:${receipt}`, remoteSession);
 		recordRecall(store);
 		const context = `${USAGE_GUIDANCE}\nReceipt: ${receipt}\n${lines.length ? lines.join("\n") : "No memories were offered on this turn."}`;

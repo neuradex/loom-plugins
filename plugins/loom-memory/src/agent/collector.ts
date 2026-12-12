@@ -74,12 +74,18 @@ export function shapeOf(record: JsonRecord): { type: string; metadata: JsonRecor
 
 /** The raw JSONL record is the evidence. Unknown record types are retained rather
  * than silently lost when a host adds fields/events. No LLM selects what to keep. */
-export function appendRecord(store: Store, source: Source, raw: string, offset: number, origin = "transcript"): void {
+export function appendRecord(store: Store, source: Source, original: string, offset: number, origin = "transcript"): void {
 	let record: JsonRecord;
-	try { record = object(JSON.parse(raw)); }
+	try { record = object(JSON.parse(original)); }
 	catch { throw new Error(`Invalid JSONL at byte ${offset}; cursor retained for recovery.`); }
 	const sourceEvent = typeof record.uuid === "string" ? record.uuid : record.ordinal ?? offset;
-	const id = digest(JSON.stringify([source.id, origin, sourceEvent, raw]));
+	// The id hashes the line as read, so it stays stable when the set of known
+	// credentials changes between two reads of the same line.
+	const id = digest(JSON.stringify([source.id, origin, sourceEvent, original]));
+	// Scrub before splitting, so a credential cannot straddle two parts, and before
+	// shaping, so tool-call hints are taken from the scrubbed record.
+	const raw = store.redactor().json(original);
+	if (raw !== original) record = object(JSON.parse(raw));
 	const shape = shapeOf(record);
 	// Bound the serialized HTTP request, including worst-case JSON escaping. Split
 	// without dropping bytes, and retain reconstruction metadata for each raw record.
