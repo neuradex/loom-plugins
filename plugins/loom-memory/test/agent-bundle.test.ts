@@ -11,6 +11,16 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
+/** Stops a detached login listener and waits for it: on the way out it retires its keys
+ * into its home, which must not be removed under it. */
+async function stopListener(home: string): Promise<void> {
+	let pid: number;
+	try { pid = JSON.parse(readFileSync(join(home, "login.json"), "utf8")).pid; process.kill(pid); } catch { return; }
+	for (let i = 0; i < 100; i++) {
+		try { process.kill(pid, 0); } catch { return; }
+		await new Promise(done => setTimeout(done, 50));
+	}
+}
 
 it("runs the shipped hook command and stdio MCP bundle against a real HTTP batch receiver", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "loom-bundle-")); cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -215,7 +225,7 @@ it("signs a fresh installed bundle in from the session-start link alone, through
 		return JSON.parse(Buffer.concat(output).toString());
 	};
 	// A listener left behind by a failed assertion must not outlive the test.
-	cleanup.push(() => { try { process.kill(JSON.parse(readFileSync(join(home, "login.json"), "utf8")).pid); } catch { /* already gone */ } });
+	cleanup.push(() => stopListener(home));
 	const start = await hook({ hook_event_name: "SessionStart", session_id: "fresh", cwd: dir });
 	const link = String(start.systemMessage).match(/sign in: (\S+)/)?.[1];
 	expect(link).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/login\/[\w-]{43}$/);
@@ -242,7 +252,7 @@ it("prints the local login link from `cli.js login` without waiting for Loom", a
 	const bundle = join(dir, "plugin");
 	await promisify(execFile)(process.execPath, [resolve("scripts/build-memory-plugin.mjs"), bundle]);
 	writeFileSync(join(bundle, "package.json"), '{"type":"module"}');
-	cleanup.push(() => { try { process.kill(JSON.parse(readFileSync(join(home, "login.json"), "utf8")).pid); } catch { /* already gone */ } });
+	cleanup.push(() => stopListener(home));
 	// Loom is unreachable: only the direct link for another machine needs it.
 	const env = { PATH: process.env.PATH!, LOOM_MEMORY_HOME: home, LOOM_MEMORY_API_URL: "http://127.0.0.1:1" };
 	const began = Date.now();
