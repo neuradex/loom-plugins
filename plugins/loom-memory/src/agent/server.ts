@@ -8,6 +8,7 @@ import { accessToken } from "./auth.js";
 import { SERVER_INSTRUCTIONS } from "./hooks.js";
 import { createMemoryClient } from "../memory.js";
 import { registerBugReportTools } from "./bug-report.js";
+import { readSession, SESSION_DEFAULT_CHARS, SESSION_DEFAULT_LIMIT, SESSION_MAX_CHARS, SESSION_MAX_LIMIT, SESSION_MIN_CHARS, SESSION_REF } from "./session.js";
 
 const ref = z.string().regex(/^(kn|tp|ep):\d+$/);
 const receiptArg = z.string().uuid().optional().describe("Receipt from the current Loom hook context. Omit only when hooks are unavailable.");
@@ -30,7 +31,7 @@ function expose(store: Store, id: string | undefined, refs: string[]): void {
 }
 
 export function createAgentServer(source: Store | ((scope?: Scope) => Promise<Store>), fetcher = fetch, status?: (scope?: Scope) => Promise<unknown>): McpServer {
-	const server = new McpServer({ name: "loom-memory", version: "0.4.2" }, { instructions: SERVER_INSTRUCTIONS });
+	const server = new McpServer({ name: "loom-memory", version: "0.4.3" }, { instructions: SERVER_INSTRUCTIONS });
 	const getStore = async (scope: Scope) => typeof source === "function" ? source(scope) : source;
 	registerBugReportTools(server, getStore, fetcher);
 	const memoryFor = (store: Store) => createMemoryClient(store.config.url, { fetch: fetcher });
@@ -41,21 +42,57 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 		catch (error) { return { ...json({ error: error instanceof Error && !["ZodError", "SyntaxError"].includes(error.name) ? error.message : "Invalid Loom configuration or response." }), isError: true }; }
 	};
 	server.registerTool("memory_search", {
-		description: "Search past experiences, decisions and knowledge in Loom. A result being read is not proof it was used.",
-		inputSchema: { query: z.string().min(1), receipt: receiptArg, cwd: cwdArg, limit: z.number().int().min(1).max(50).default(10) },
+		description: "Search past experiences, decisions and knowledge in Loom. A result being read is not proof it was used. " +
+			"Topic-like queries let topics and knowledge outrank single utterances; to find what someone said in a meeting or past conversation, search with the spoken phrase or pass types: [\"episode\"]. " +
+			"An ep: result is one utterance: pass its ref to read_session to read the meeting or conversation around it.",
+		inputSchema: {
+			query: z.string().min(1), receipt: receiptArg, cwd: cwdArg, limit: z.number().int().min(1).max(50).default(10),
+			types: z.array(z.enum(["knowledge", "topic", "episode"])).min(1).optional().describe("Restrict result kinds. Default: all three."),
+		},
 		annotations: { readOnlyHint: true },
-	}, async ({ query, receipt, cwd, limit }) => run(async (store) => {
+	}, async ({ query, receipt, cwd, limit, types }) => run(async (store) => {
 		if (receipt) active(store, receipt);
-		const result = await memoryFor(store).query(await authFor(store), { text: query, limit });
-		expose(store, receipt, result.results.map((hit) => hit.ref)); return result;
+		const result = await memoryFor(store).query(await authFor(store), { text: query, limit, types });
+		expose(store, receipt, result.results.map((hit) => hit.ref));
+		return result.results.some((hit) => hit.type === "episode" || hit.ref.startsWith("ep:"))
+			? { ...result, next: "ep: results are single utterances. read_session with ref: <ep ref> (or its session_id when shown) reads the meeting or conversation around one in order." }
+			: result;
 	}, { receipt, cwd }));
 	server.registerTool("memory_read", {
-		description: "Read exact stored evidence using refs returned by recall or memory_search.",
+		description: "Read exact stored evidence using refs returned by recall or memory_search. An episode carries its session_id when it has one; read_session reads that session in order.",
 		inputSchema: { refs: z.array(ref).min(1).max(5), receipt: receiptArg, cwd: cwdArg }, annotations: { readOnlyHint: true },
 	}, async ({ refs, receipt, cwd }) => run(async (store) => {
 		if (receipt) active(store, receipt);
 		const result = await memoryFor(store).read(await authFor(store), { refs, max_chars_per_item: 8000 });
 		expose(store, receipt, result.results.map((hit) => hit.ref)); return result;
+	}, { receipt, cwd }));
+	server.registerTool("read_session", {
+		description: "Read one captured session (a meeting transcript or a past conversation) in time order, as transcript lines. " +
+			"Search returns single utterances; use this when you need what was said before and after one, or the whole meeting. " +
+			"Give `ref` as an `ep:` id from memory_search to read from that utterance onward (its session is found for you), or `session_id` (for example `meeting:<uuid>`, as memory_read returns for an episode) to read from the beginning. " +
+			"Give a `tp:` topic id as `ref` to list the sessions that topic was built from and read the first of them from where the topic starts; read another listed session with its first_ref or session_id. " +
+			"Each line is `[time ref +N] Speaker [user|participant|...]: text`; `[user]` is the person whose memory this is, `+N` means N more consecutive utterances by the same speaker were merged into the line. " +
+			"Pages are oldest first; pass `next_cursor` back as `cursor`, with the session_id this tool returned, to continue. " +
+			"Lines spoken by other members whose text you cannot read are left out and counted in `withheld_omitted`, unless `include_withheld` is true.",
+		inputSchema: {
+			ref: z.string().regex(SESSION_REF, "ref must look like ep:123 or tp:45; use an id returned by memory_search").optional()
+				.describe("ep:<n> to read the session around that utterance, or tp:<n> to read the sessions a topic came from"),
+			session_id: z.string().min(1).max(512).optional().describe("A session id such as meeting:<uuid>. Use instead of ref to read a session from its start."),
+			from_start: z.boolean().optional().describe("With a ref, read the session from its first line instead of from that utterance or topic. Default false."),
+			cursor: z.string().min(1).max(512).optional().describe("next_cursor from the previous page"),
+			limit: z.number().int().min(1).max(SESSION_MAX_LIMIT).optional().describe(`Utterances per page (1-${SESSION_MAX_LIMIT}, default ${SESSION_DEFAULT_LIMIT})`),
+			max_chars: z.number().int().min(SESSION_MIN_CHARS).max(SESSION_MAX_CHARS).optional().describe(`Truncate each utterance at this many characters (default ${SESSION_DEFAULT_CHARS})`),
+			include_withheld: z.boolean().optional().describe("Also show where other members spoke when you cannot read their text (no text, no speaker). Default false."),
+			receipt: receiptArg, cwd: cwdArg,
+		},
+		annotations: { readOnlyHint: true },
+	}, async ({ receipt, cwd, ...args }) => run(async (store) => {
+		if (receipt) active(store, receipt);
+		const result = await readSession(memoryFor(store), await authFor(store), args);
+		// Only the ref the agent asked for joins the offered set: a page holds up to 200
+		// utterances, and a transcript line is not a recall candidate.
+		if (args.ref) expose(store, receipt, [args.ref]);
+		return result;
 	}, { receipt, cwd }));
 	server.registerTool("remember", {
 		description: "Save a durable fact the user explicitly wants remembered. Search first. This writes user-sourced knowledge; do not use it for your own guesses. Experiences are captured automatically.",

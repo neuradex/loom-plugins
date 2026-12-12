@@ -40,6 +40,20 @@ to everyone who opens the repository: sessions of people outside that organizati
 capture, and their records stay queued and retried rather than falling back to their personal
 graph.
 
+Version 0.4.3 adds `read_session` to the local MCP server, so an agent can read a meeting
+or a past conversation in order instead of one utterance at a time. It takes an `ep:` ref
+from search (reading from that utterance onward), a `session_id` such as `meeting:<uuid>`, or
+a `tp:` topic, which resolves to the sessions the topic was built from and reads the first of
+them from where the topic starts. Pages are oldest first and continue with `next_cursor`. Lines
+are rendered the way the remote `loom` server's `read_session` renders them
+(`[10:01:22 ep:950287 +2] Alice [participant]: text`), merging consecutive lines of one speaker;
+lines by other members that the reader cannot see appear only as a count unless
+`include_withheld` is set. `memory_search` accepts `types` and its description says that a
+spoken phrase or `types: ["episode"]` finds utterances, since topic-like queries let topics
+outrank them; episode results point the agent to `read_session`. Requires the
+`/retrieve/session` and `/retrieve/topic-sources` endpoints from
+[nd-cloud #608](https://github.com/neuradex/nd-cloud/pull/608); an older server answers 404.
+
 The plugin keeps the host MCP connection in a supervisor and runs capture/tools
 in a replaceable worker. Requests have a 30-second response deadline; an independent
 status probe detects idle stalls, and a 60-second collection watchdog ends a stuck

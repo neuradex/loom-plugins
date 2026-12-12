@@ -1,6 +1,6 @@
 # Loom Memory for Claude Code and Codex
 
-This plugin captures the complete JSONL records exposed by a connected local coding session, queues them durably, and sends batches to the existing Loom Memory API. It also recalls memories before user prompts and provides search, read, remember and explicit usage-report tools.
+This plugin captures the complete JSONL records exposed by a connected local coding session, queues them durably, and sends batches to the existing Loom Memory API. It also recalls memories before user prompts and provides search, read, session-transcript (`read_session`), remember and explicit usage-report tools.
 
 It does not choose which experiences are important. Conversation records, tool calls/results, failures, exposed reasoning records, compaction and unfamiliar host records are retained. Hidden model state and events that the host never exposes cannot be captured. A referenced image/file is captured as the host records it; an external asset's bytes are not fetched automatically.
 
