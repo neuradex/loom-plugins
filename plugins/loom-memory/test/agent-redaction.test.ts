@@ -95,6 +95,36 @@ describe("Redactor", () => {
 		expect(plain.text(`body = "client_secret=${other}&x=1"`)).toBe(`body = "client_secret=${REDACTED}&x=1"`);
 	});
 
+	it("ends an unquoted value at a backtick or at : | < > !", () => {
+		const other = synthetic("other"); const plain = new Redactor([]);
+		const cases = [
+			[`Set \`CLIENT_SECRET=${other}\` first.`, `Set \`CLIENT_SECRET=${REDACTED}\` first.`],
+			[`Send \`Authorization: Bearer ${other}\`.`, `Send \`Authorization: Bearer ${REDACTED}\`.`],
+			[`refresh_token=${other}:next`, `refresh_token=${REDACTED}:next`],
+			[`| access_token=${other}| ok |`, `| access_token=${REDACTED}| ok |`],
+			[`<td>client_secret=${other}</td>`, `<td>client_secret=${REDACTED}</td>`],
+			[`<x refresh_token=${other}>`, `<x refresh_token=${REDACTED}>`],
+			[`echo refresh_token=${other}!`, `echo refresh_token=${REDACTED}!`],
+			[`Authorization: Bearer ${other}|`, `Authorization: Bearer ${REDACTED}|`],
+		];
+		for (const [input, expected] of cases) expect(plain.text(input!)).toBe(expected);
+		// Code stays intact at the new delimiters too.
+		for (const line of ["`refresh_token=self.refresh_token`", "access_token=tok|other", "<client_secret=config.value>"]) {
+			expect(plain.text(line)).toBe(line);
+		}
+	});
+
+	it("redacts a quoted value padded by a long but bounded run of spaces", () => {
+		const other = synthetic("other"); const plain = new Redactor([]);
+		const pad = " ".repeat(40);
+		expect(plain.text(`"refreshToken"${pad}:${pad}"${other}"`)).toBe(`"refreshToken"${pad}:${pad}"${REDACTED}"`);
+		expect(plain.text(`\\"client_secret\\":${pad}\\"${other}\\"`)).toBe(`\\"client_secret\\":${pad}\\"${REDACTED}\\"`);
+		expect(plain.text(`'client_secret':\t${pad}'${other}'`)).toBe(`'client_secret':\t${pad}'${REDACTED}'`);
+		// Past the bound the field is left to the known-credential pass.
+		const far = " ".repeat(65);
+		expect(plain.text(`"refreshToken":${far}"${other}"`)).toBe(`"refreshToken":${far}"${other}"`);
+	});
+
 	it("leaves placeholder and prose values of OAuth fields alone", () => {
 		const plain = new Redactor([]);
 		for (const text of ['"refresh_token": "string"', "{'client_secret': 'see docs for value'}", '"has_access_token": "yes"',
@@ -112,6 +142,9 @@ describe("Redactor", () => {
 			`"accessToken":"${"a".repeat(200_000)}`, `refresh_token=${"a".repeat(200_000)}(`,
 			`authorization: bearer ${"a".repeat(200_000)}(`, `${"refreshToken\\\":".repeat(20_000)}`,
 			`${"\\".repeat(100_000)}"refreshToken${"\\".repeat(100_000)}`,
+			`"refreshToken"${" ".repeat(64)}:${" ".repeat(64)}`.repeat(5_000),
+			`${"`refresh_token=".repeat(20_000)}${"a".repeat(100_000)}é`,
+			`authorization:${" ".repeat(8)}"${" ".repeat(8)}`.repeat(20_000),
 		];
 		for (const input of inputs) {
 			const started = performance.now(); redactor.json(JSON.stringify({ content: input })); redactor.text(input);

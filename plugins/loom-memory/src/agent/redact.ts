@@ -20,13 +20,18 @@ export const MIN_SECRET_LENGTH = 12;
 const VALUE = "[A-Za-z0-9_.~+/%-]";
 // An unquoted value must end at a delimiter, so a prefix of a longer expression is
 // never taken; a quoted value must fill its whole string.
-const END = String.raw`(?=$|[\s&"'\\,;)\]}#])`;
+// Backticks close markdown inline code (`CLIENT_SECRET=…`); : | < > ! close
+// values in tables, markup and shell.
+const END = String.raw`(?=$|[\s&"'\\,;)\]}#\x60:|<>!])`;
 const CLOSE = String.raw`(?=\\*["'])`;
+// Aligned JSON or YAML can pad a field: allow a long but bounded run of spaces
+// on each side of the colon. The runs are separated by the required colon.
+const FIELD_SPACE = 64;
 // Every repetition below is bounded or followed by a required literal, so matching
 // stays linear in the input: this runs inside the synchronous collect transaction.
 // OAuth-shaped fields, at any depth of JSON string escaping:
 //   "refreshToken":"…"   \"refresh_token\":\"…\"   'client_secret': '…'
-const QUOTED_FIELD = new RegExp(String.raw`((?:refresh|access)_?token|client_?secret)(\\*["'][ \t]{0,8}:[ \t]{0,8}\\*["'])((?:bearer[ \t]{1,8})?)${VALUE}{8,}=*${CLOSE}`, "gi");
+const QUOTED_FIELD = new RegExp(String.raw`((?:refresh|access)_?token|client_?secret)(\\*["'][ \t]{0,${FIELD_SPACE}}:[ \t]{0,${FIELD_SPACE}}\\*["'])((?:bearer[ \t]{1,8})?)${VALUE}{8,}=*${CLOSE}`, "gi");
 // Form bodies and environment assignments: refresh_token=…&, CLIENT_SECRET=…
 const FORM_FIELD = new RegExp(String.raw`((?:refresh|access)_token|client_secret)=(?!=)(${VALUE}{16,}=*)${END}`, "gi");
 // Authorization: Bearer …, also as an escaped JSON header ("authorization":"Bearer …").
