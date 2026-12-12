@@ -98,29 +98,31 @@ and recall start by themselves in the running session.
 The plugin runs the OAuth itself, as a public client of Loom's existing authorization server
 (Dynamic Client Registration, authorization code with S256 PKCE, `resource` set to the MCP
 endpoint). A small detached listener on `127.0.0.1` serves every session on the machine. Its
-login page, at a path carrying a random secret that only the owner's 0600 `login.json` and the
-handed-out link know (so another local user who finds the port cannot start a sign-in), starts a
-separate flow on every visit and redirects the browser to Loom; that
-flow's state and PKCE verifier exist only in the listener's memory, and the code comes back to
-its `/callback`. Nothing secret and no state is written to disk or put in the model's context,
-so a link that ends up in a transcript or a shared memory cannot be used to sign someone else's
-Loom account into this installation. A visit that another site started (`Sec-Fetch-Site`
-cross-site or same-site, or a foreign `Origin`) is refused, and when 32 sign-ins are open new ones
-are refused rather than pushing an open one out. Callbacks are answered one at a time: the first
-sign-in to finish is saved, and a later one (also through `/mcp`, and also for the same account)
-gets an "already connected" page without spending its code or replacing that credential. The
-listener answers only requests addressed to its own origin, sends the code only to the trusted enrollment URL (the environment, the existing
-enrollment or the default; never a file it reads), re-registers instead of using a stored
-registration whose redirect is not exactly its own, and runs for 30 minutes after the link was
-last handed out, two hours at most. `login.json` (pid, port, a random id, the link secret, expiry)
-names it; readers validate
-it and ask the listener for that id before trusting it. The credential gets the same account
-check as `complete_connection` and is saved where capture reads it. An installation enrolled to
-one account is never moved to another. A legacy static token without an account (`configure`)
-may be replaced by signing in with `node <plugin>/dist/cli.js login`; its old queue stays on
-disk under its own key but is no longer uploaded, so run `flush` first. Whichever of the link
-and the `/mcp` path completes first ends the other. No server change is needed, and the `/mcp` +
-`connect_collector` + `complete_connection` path keeps working.
+login link carries a random secret that only the owner's 0600 `login.json` holds, so another
+local user who finds the port cannot start a sign-in. The link itself is shown to the person and
+to the model (session start, `memory_status`, refusals), and is safe to be read: only a top-level
+browser navigation the person started (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Site: none`, as a
+browser sends when a link is opened from the agent or a terminal, or typed) is redirected to
+Loom. Any other client, a model's fetch tool included, gets a page saying to open the link in a
+browser, never an authorization URL or a state; a visit another site started is refused. Each
+redirect starts its own flow whose state and PKCE verifier exist only in the listener's memory,
+and the code comes back to its `/callback`. When 32 sign-ins are open new ones are refused rather
+than pushing an open one out, and no flow is started that could not finish before the listener's
+total lifetime ends; a fresh listener is handed out instead. Callbacks are answered one at a time,
+and a working credential is never replaced: the first enrollment to save wins (browser link or
+`/mcp`, same account or not), and a later one gets an "already connected" page. The listener
+answers only requests addressed to its own origin, sends the code only to the trusted enrollment
+URL (the environment, the existing enrollment or the default; never a file it reads),
+re-registers instead of using a stored registration whose redirect is not exactly its own, and
+runs for 30 minutes after the link was last handed out, two hours at most. `login.json` (pid,
+port, a random id, the link secret, a second secret for `cli.js login`'s direct link, expiry)
+names it; readers validate it and ask the listener for that id before trusting it. The credential
+gets the same account check as `complete_connection` and is saved where capture reads it. An
+installation enrolled to one account is never moved to another. A legacy static token without an
+account (`configure`) may be replaced by signing in with `node <plugin>/dist/cli.js login`; its
+old queue stays on disk under its own key but is no longer uploaded, so run `flush` first. No
+server change is needed, and the `/mcp` + `connect_collector` + `complete_connection` path keeps
+working.
 
 When the browser runs on another machine than the agent (SSH, a container, a remote dev
 host), forward the port first (`ssh -L <port>:127.0.0.1:<port> <host>`) and open the same link
@@ -130,8 +132,9 @@ one-time direct link for the other browser. After signing in, that browser fails
 code) pass that address to `cli.js login --callback '<address>'`, or paste it to the agent for
 `complete_connection`'s `callback_url`. Only this listener's own callback address, exactly as
 Loom sent it, is accepted, and its code is useless without the verifier in the listener's memory.
-Captured records have the `code` and `state` of such addresses, the state of a direct link and
-the login link's secret replaced with `[REDACTED]` before they are queued. Loom's authorization
+Captured records have the query of such addresses and of direct links, the login link's secret
+and both `login.json` secrets replaced with `[REDACTED]` before they are queued, whether written
+with `localhost`, percent-encoded or JSON-escaped. Loom's authorization
 server offers no device-code grant for connector tokens, so there is no device-code fallback.
 
 The plugin keeps the host MCP connection in a supervisor and runs capture/tools

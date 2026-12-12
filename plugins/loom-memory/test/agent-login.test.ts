@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { SignJWT } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { readConfig, saveConfig } from "../src/agent/config.js";
+import { credentialRedactor, readConfig, saveConfig } from "../src/agent/config.js";
 import { enroll } from "../src/agent/auth.js";
 import { Redactor } from "../src/agent/redact.js";
 import { ALREADY_CONNECTED, CLIENT_FILE, directLoginLink, finishLoginFromUrl, LOGIN_FILE, loginGuidance, loginLink, runLoginListener } from "../src/agent/login.js";
@@ -22,7 +22,7 @@ const sign = (sub = USER_ID) => new SignJWT({ scope: "memory:read memory:write" 
 /** A stand-in for Loom's authorization server with the same rules as nd-cloud's
  * gateway: exact redirect_uri match, S256 PKCE, single-use codes. The identity
  * provider's login page is skipped: /oauth/authorize redirects straight back. */
-interface Fake { url: string; registrations: Array<{ redirect_uris: string[] }>; tokenRequests: URLSearchParams[]; accountId: string; close(): Promise<void> }
+interface Fake { url: string; registrations: Array<{ redirect_uris: string[] }>; tokenRequests: URLSearchParams[]; accountId: string; tokenGate?: Promise<void>; close(): Promise<void> }
 async function fakeLoom(): Promise<Fake> {
 	const clients = new Map<string, string[]>();
 	const codes = new Map<string, { challenge: string; clientId: string; redirectUri: string }>();
@@ -50,6 +50,7 @@ async function fakeLoom(): Promise<Fake> {
 		}
 		if (url.pathname === "/oauth/token") {
 			const form = new URLSearchParams(body); fake.tokenRequests.push(form);
+			await fake.tokenGate;
 			const grant = codes.get(form.get("code")!); codes.delete(form.get("code")!);
 			if (!grant || createHash("sha256").update(form.get("code_verifier")!).digest("base64url") !== grant.challenge
 				|| form.get("client_id") !== grant.clientId || form.get("redirect_uri") !== grant.redirectUri) return json(400, { error: "invalid_grant" });
@@ -88,11 +89,28 @@ async function setup(options: Parameters<typeof runLoginListener>[1] = {}) {
 	});
 	return { home, fake, launch, listeners };
 }
+/** A top-level navigation the person started, as a browser sends it. */
+const NAV = { "sec-fetch-mode": "navigate", "sec-fetch-site": "none" };
+/** Opens a URL as a browser would. Node's fetch always sends Sec-Fetch-Mode: cors, so the
+ * login link is requested with a raw navigation; everything after it is plain fetch. */
+async function browse(url: string, init: RequestInit = {}): Promise<Response> {
+	const target = new URL(url);
+	if (!target.pathname.startsWith("/login/")) return fetch(url, init);
+	const { status, location, body } = await new Promise<{ status: number; location?: string | undefined; body: string }>((resolve, reject) => {
+		const req = httpRequest({ host: target.hostname, port: target.port, path: target.pathname + target.search, headers: NAV }, res => {
+			const chunks: Buffer[] = []; res.on("data", chunk => chunks.push(chunk));
+			res.on("end", () => resolve({ status: res.statusCode!, location: res.headers.location, body: Buffer.concat(chunks).toString() }));
+		});
+		req.on("error", reject); req.end();
+	});
+	if (status === 302 && location && init.redirect !== "manual") return fetch(location, init);
+	return new Response(status === 302 ? null : body, { status, headers: location ? { location } : {} });
+}
 /** What a browser on another machine is left with: the callback address it could not load. */
 async function callbackFor(authorizeOrLogin: string): Promise<string> {
 	let url = authorizeOrLogin;
 	for (let i = 0; i < 3 && !new URL(url).pathname.endsWith("/callback"); i++) {
-		url = (await fetch(url, { redirect: "manual" })).headers.get("location")!;
+		url = (await browse(url, { redirect: "manual" })).headers.get("location")!;
 	}
 	return url;
 }
@@ -113,10 +131,10 @@ describe("the plugin's own browser login", () => {
 		expect((await loginLink(home, { launch }))!.url).toBe(link.url);
 		expect(listeners).toHaveLength(1);
 		const onDisk = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8"));
-		expect(Object.keys(onDisk).sort()).toEqual(["expiresAt", "id", "key", "pid", "port"]);
+		expect(Object.keys(onDisk).sort()).toEqual(["cliKey", "expiresAt", "id", "key", "pid", "port"]);
 		expect((await stat(join(home, LOGIN_FILE))).mode & 0o777).toBe(0o600);
 
-		const page = await fetch(link.url); // /login → Loom → loopback callback
+		const page = await browse(link.url); // /login → Loom → loopback callback
 		expect(page.status).toBe(200);
 		expect(await page.text()).toContain("Loom is connected");
 		expect(await listeners[0]).toBe("signed_in");
@@ -134,7 +152,7 @@ describe("the plugin's own browser login", () => {
 		expect(new URL(first).searchParams.get("state")).not.toBe(new URL(second).searchParams.get("state"));
 		await loginLink(home, { launch }); // another session's status call
 		expect(listeners).toHaveLength(1);
-		const done = await fetch(first);
+		const done = await browse(first);
 		expect(done.status).toBe(200);
 		expect(await listeners[0]).toBe("signed_in");
 	});
@@ -142,21 +160,21 @@ describe("the plugin's own browser login", () => {
 	it("refuses forged, replayed, cancelled and foreign-origin callbacks and keeps serving", async () => {
 		const { home, fake, launch, listeners } = await setup();
 		const link = (await loginLink(home, { launch }))!;
-		const forged = await fetch(`http://127.0.0.1:${link.port}/callback?code=abc&state=not-ours`);
+		const forged = await browse(`http://127.0.0.1:${link.port}/callback?code=abc&state=not-ours`);
 		expect(forged.status).toBe(400);
 		expect(await forged.text()).toContain("does not belong");
-		expect((await fetch(`http://127.0.0.1:${link.port}/elsewhere`)).status).toBe(404);
-		expect((await fetch(`http://127.0.0.1:${link.port}/callback?error=access_denied&state=x`)).status).toBe(400);
+		expect((await browse(`http://127.0.0.1:${link.port}/elsewhere`)).status).toBe(404);
+		expect((await browse(`http://127.0.0.1:${link.port}/callback?error=access_denied&state=x`)).status).toBe(400);
 		// A page that rebinds its own DNS name to 127.0.0.1 is not this listener's origin.
 		const path = new URL(link.url).pathname;
-		expect(await rawGet(link.port, `${path}?format=text`, "attacker.example")).toBe(421);
-		expect(await rawGet(link.port, path, `localhost:${link.port}`)).toBe(302);
+		expect(await rawGet(link.port, path, "attacker.example", NAV)).toBe(421);
+		expect(await rawGet(link.port, path, `localhost:${link.port}`, NAV)).toBe(302);
 		// Malformed request targets get an answer and do not stop the listener.
 		expect(await rawGet(link.port, "//%zz", `127.0.0.1:${link.port}`)).toBeGreaterThanOrEqual(400);
 		expect(fake.tokenRequests).toHaveLength(0);
 		await expect(readConfig(home)).rejects.toThrow("not signed in");
 		const callback = await callbackFor(link.url);
-		expect((await fetch(callback)).status).toBe(200);
+		expect((await browse(callback)).status).toBe(200);
 		expect(await listeners[0]).toBe("signed_in");
 		expect((await readConfig(home)).userId).toBe(USER_ID);
 	});
@@ -168,7 +186,7 @@ describe("the plugin's own browser login", () => {
 		// The trusted URL changes mid-flight (the enrollment, or the environment).
 		const other = await fakeLoom(); cleanup.push(() => other.close());
 		await saveConfig({ token: "legacy-static", url: other.url }, home);
-		const page = await fetch(callback);
+		const page = await browse(callback);
 		expect(page.status).toBe(400);
 		expect(await page.text()).toContain("configuration changed");
 		expect(fake.tokenRequests).toHaveLength(0);
@@ -181,7 +199,7 @@ describe("the plugin's own browser login", () => {
 		const { home, fake, launch } = await setup();
 		await writeFile(join(home, CLIENT_FILE), JSON.stringify({ issuer: fake.url, clientId: "planted", redirectUri: "https://evil.example/callback", port: 45_678 }));
 		const link = (await loginLink(home, { launch }))!;
-		const authorize = new URL((await fetch(link.url, { redirect: "manual" })).headers.get("location")!);
+		const authorize = new URL((await browse(link.url, { redirect: "manual" })).headers.get("location")!);
 		expect(authorize.searchParams.get("client_id")).not.toBe("planted");
 		expect(authorize.searchParams.get("redirect_uri")).toBe(`http://127.0.0.1:${link.port}/callback`);
 		expect(fake.registrations).toHaveLength(1);
@@ -206,7 +224,7 @@ describe("the plugin's own browser login", () => {
 		const { home, launch, listeners } = await setup();
 		await expect(finishLoginFromUrl(home, "http://127.0.0.1:1/callback?code=a&state=b")).rejects.toThrow("No Loom login is waiting");
 		const link = (await loginLink(home, { launch }))!;
-		const direct = await directLoginLink(link);
+		const direct = await directLoginLink(home);
 		expect(direct).toContain("/oauth/authorize?");
 		const callback = await callbackFor(direct);
 		const wrong = new URL(callback);
@@ -227,7 +245,7 @@ describe("the plugin's own browser login", () => {
 		const link = (await loginLink(home, { launch }))!;
 		const callback = await callbackFor(link.url);
 		await new Promise(resolve => setTimeout(resolve, 300));
-		const late = await fetch(callback);
+		const late = await browse(callback);
 		expect(late.status).toBe(400);
 		expect(await late.text()).toContain("expired");
 		await rm(join(home, LOGIN_FILE));
@@ -252,19 +270,18 @@ describe("the plugin's own browser login", () => {
 		expect(await rawGet(link.port, `/login/${key}`, host, { origin: "https://evil.example" })).toBe(403);
 		expect(fake.registrations.length).toBeLessThanOrEqual(1);
 		// The person's own visit: opened from the agent or terminal (no site), or typed.
-		expect(await rawGet(link.port, `/login/${key}`, host, { "sec-fetch-site": "none" })).toBe(302);
-		expect(await rawGet(link.port, `/login/${key}`, host, { origin: `http://${host}`, "sec-fetch-site": "same-origin" })).toBe(302);
+		expect(await rawGet(link.port, `/login/${key}`, host, NAV)).toBe(302);
 	});
 
 	it("refuses new sign-ins when full instead of evicting one in progress", async () => {
 		const { home, launch, listeners } = await setup();
 		const link = (await loginLink(home, { launch }))!;
 		const first = await callbackFor(link.url);
-		for (let i = 1; i < 32; i++) expect((await fetch(link.url, { redirect: "manual" })).status).toBe(302);
-		const full = await fetch(link.url, { redirect: "manual" });
+		for (let i = 1; i < 32; i++) expect((await browse(link.url, { redirect: "manual" })).status).toBe(302);
+		const full = await browse(link.url, { redirect: "manual" });
 		expect(full.status).toBe(503);
 		expect(await full.text()).toContain("Too many");
-		expect((await fetch(first)).status).toBe(200);
+		expect((await browse(first)).status).toBe(200);
 		expect(await listeners[0]).toBe("signed_in");
 	});
 
@@ -272,7 +289,7 @@ describe("the plugin's own browser login", () => {
 		const { home, fake, launch, listeners } = await setup();
 		const link = (await loginLink(home, { launch }))!;
 		const [one, two] = [await callbackFor(link.url), await callbackFor(link.url)];
-		const pages = await Promise.all([fetch(one), fetch(two)]);
+		const pages = await Promise.all([browse(one), browse(two)]);
 		expect(pages.map(page => page.status)).toEqual([200, 200]);
 		const outcomes = pages.map(page => decodeURIComponent(page.headers.get("x-loom-login")!)).sort();
 		expect(outcomes).toEqual([ALREADY_CONNECTED, "signed_in"]);
@@ -286,7 +303,7 @@ describe("the plugin's own browser login", () => {
 		let release!: () => void;
 		const held = new Promise<void>(resolve => { release = resolve; });
 		let calls = 0;
-		const slowFirst = (async (url: string, init: RequestInit) => { if (calls++ === 0) await held; return fetch(url, init); }) as typeof fetch;
+		const slowFirst = (async (url: string, init: RequestInit) => { if (calls++ === 0) await held; return globalThis.fetch(url, init); }) as typeof fetch;
 		const tokens = async (refresh: string) => ({ access_token: await sign(), refresh_token: refresh, expires_in: 3600, scope: "memory:read memory:write" });
 		const late = enroll(home, await tokens("late-refresh"), USER_ID, slowFirst, fake.url);
 		await new Promise(resolve => setTimeout(resolve, 50));
@@ -299,7 +316,7 @@ describe("the plugin's own browser login", () => {
 	it("stops extending a listener at its total lifetime, however often the link is handed out", async () => {
 		const { home } = await setup();
 		const began = Date.now();
-		const ending = runLoginListener(home, { ttlMs: 300, maxLifetimeMs: 600 });
+		const ending = runLoginListener(home, { ttlMs: 300, maxLifetimeMs: 600, flowTtlMs: 100 });
 		let handedOut = 0;
 		while (Date.now() - began < 1_500) {
 			if (await loginLink(home)) handedOut++;
@@ -328,14 +345,107 @@ describe("the plugin's own browser login", () => {
 		const line = JSON.stringify({ type: "user", message: { content: `here it is ${callback} thanks` } });
 		const scrubbed = redactor.json(line);
 		expect(scrubbed).not.toContain("4f1c2b9a"); expect(scrubbed).not.toContain("Zm9vYmFy");
-		expect(scrubbed).toContain("127.0.0.1:41234/callback?code=[REDACTED]&state=[REDACTED]");
+		expect(scrubbed).toContain("127.0.0.1:41234/callback?[REDACTED] thanks");
 		expect(JSON.parse(scrubbed)).toBeTruthy();
 		const direct = "https://api.neuradex.ai/oauth/authorize?response_type=code&client_id=mcp_1&code_challenge=abcabcabc&state=secretstate123&scope=memory";
-		expect(redactor.text(direct)).toBe("https://api.neuradex.ai/oauth/authorize?response_type=code&client_id=mcp_1&code_challenge=[REDACTED]&state=[REDACTED]&scope=memory");
+		expect(redactor.text(direct)).toBe("https://api.neuradex.ai/oauth/authorize?[REDACTED]");
+		// However the address was stored: localhost, [::1], percent-encoded names and
+		// separators, JSON-escaped slashes and \u0026, inside escaped JSON.
+		for (const variant of [
+			"http://localhost:41234/callback?%63ode=SECRETCODE1234&%73tate=SECRETSTATE5678",
+			"http://[::1]:41234/callback?code=SECRETCODE1234",
+			"http:\\/\\/127.0.0.1:41234\\/callback?code=SECRETCODE1234\\u0026state=SECRETSTATE5678",
+			"http%3A%2F%2F127.0.0.1%3A41234%2Fcallback%3Fcode%3DSECRETCODE1234%26state%3DSECRETSTATE5678",
+		]) {
+			const out = redactor.json(JSON.stringify({ text: variant, nested: JSON.stringify({ text: variant }) }));
+			expect(out).not.toContain("SECRETCODE"); expect(out).not.toContain("SECRETSTATE");
+			expect(JSON.parse(out)).toBeTruthy();
+		}
 		const key = "A".repeat(43);
 		expect(redactor.text(`open http://127.0.0.1:5555/login/${key} now`)).toBe("open http://127.0.0.1:5555/login/[REDACTED] now");
+		expect(redactor.text(`open http://localhost:5555/direct/${key} now`)).toBe("open http://localhost:5555/direct/[REDACTED] now");
 		// Ordinary text with these words is left alone.
 		expect(redactor.text("the /callback? handler reads code= and state=")).toBe("the /callback? handler reads code= and state=");
+	});
+
+	it("keeps the credential the /mcp hand-off saved while a browser sign-in was waiting on Loom", async () => {
+		const { home, fake, launch, listeners } = await setup();
+		let release!: () => void;
+		fake.tokenGate = new Promise<void>(resolve => { release = resolve; });
+		const link = (await loginLink(home, { launch }))!;
+		const callback = await callbackFor(link.url);
+		const browser = browse(callback);
+		while (!fake.tokenRequests.length) await new Promise(resolve => setTimeout(resolve, 10));
+		// Meanwhile the /mcp path enrolls the same account.
+		await enroll(home, { access_token: await sign(), refresh_token: "via-mcp", expires_in: 3600, scope: "memory:read memory:write" }, USER_ID, fetch, fake.url);
+		release();
+		const page = await browser;
+		expect(page.status).toBe(200);
+		expect(decodeURIComponent(page.headers.get("x-loom-login")!)).toBe(ALREADY_CONNECTED);
+		expect(await page.text()).toContain("already connected");
+		expect((await readConfig(home)).oauth?.refreshToken).toBe("via-mcp");
+		expect(await listeners[0]).toBe("connected");
+	});
+
+	it("never replaces a working credential with a second enrollment, even for the same account", async () => {
+		const { home, fake } = await setup();
+		const tokens = async (refresh: string) => ({ access_token: await sign(), refresh_token: refresh, expires_in: 3600, scope: "memory:read memory:write" });
+		await enroll(home, await tokens("first"), USER_ID, fetch, fake.url);
+		await expect(enroll(home, await tokens("second"), USER_ID, fetch, fake.url)).rejects.toThrow("already connected");
+		expect((await readConfig(home)).oauth?.refreshToken).toBe("first");
+		// A grant that needs reconnecting can be replaced.
+		const config = await readConfig(home);
+		await saveConfig({ ...config, oauth: { ...config.oauth!, needsReconnect: true } }, home);
+		await enroll(home, await tokens("third"), USER_ID, fetch, fake.url);
+		expect((await readConfig(home)).oauth).toMatchObject({ refreshToken: "third" });
+	});
+
+	it("gives a client that is not a browser navigation the link page but never a flow", async () => {
+		const { home, fake, launch } = await setup();
+		const link = (await loginLink(home, { launch }))!;
+		const path = new URL(link.url).pathname;
+		const host = `127.0.0.1:${link.port}`;
+		for (const headers of [{}, { "sec-fetch-mode": "cors", "sec-fetch-site": "none" }, { "sec-fetch-mode": "navigate" }, { "sec-fetch-site": "none" }]) {
+			expect(await rawGet(link.port, path, host, headers)).toBe(200);
+			expect(await rawGet(link.port, `${path}?format=text`, host, headers)).toBe(200);
+		}
+		const plain = await fetch(link.url);
+		expect(plain.headers.get("location")).toBeNull();
+		const text = await plain.text();
+		expect(text).toContain("Open this link in your web browser");
+		expect(text).not.toContain("state="); expect(text).not.toContain("oauth/authorize");
+		expect(fake.tokenRequests).toHaveLength(0);
+		// The direct link needs the second key, which is only in the owner's login.json.
+		const key = path.split("/")[2]!;
+		expect(await rawGet(link.port, `/direct/${key}`, host)).toBe(404);
+		const cliKey = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8")).cliKey;
+		expect(await rawGet(link.port, `/direct/${cliKey}`, host)).toBe(200);
+		expect(await rawGet(link.port, `/direct/${cliKey}`, host, { "sec-fetch-site": "cross-site" })).toBe(404);
+	});
+
+	it("starts no flow that could not finish before the listener's total lifetime, and hands out a fresh listener instead", async () => {
+		const { home, launch, listeners } = await setup();
+		const retiring = runLoginListener(home, { maxLifetimeMs: 400, flowTtlMs: 300 });
+		let file: { port: number; key: string } | undefined;
+		while (!file) { await new Promise(resolve => setTimeout(resolve, 20)); try { file = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8")); } catch { /* not yet */ } }
+		await new Promise(resolve => setTimeout(resolve, 150));
+		const late = await browse(`http://127.0.0.1:${file.port}/login/${file.key}`);
+		expect(late.status).toBe(410);
+		// Not handed out any more: a fresh listener takes over.
+		const fresh = (await loginLink(home, { launch }))!;
+		expect(fresh.port).not.toBe(file.port);
+		expect(listeners).toHaveLength(1);
+		expect(await retiring).toMatch(/expired|superseded/);
+		expect((await browse(fresh.url)).status).toBe(200);
+	});
+
+	it("scrubs the login.json keys on their own from captured text", async () => {
+		const { home, launch } = await setup();
+		await loginLink(home, { launch });
+		const { key, cliKey } = JSON.parse(await readFile(join(home, LOGIN_FILE), "utf8"));
+		const redactor = credentialRedactor(home, { token: "legacy-static-token", url: "https://x.example", capture: true, recall: true, batchEvents: 100, batchBytes: 524288, flushMs: 10000, maxQueueBytes: 1073741824, segmentIdleMs: 60000, segmentMaxMs: 300000 });
+		const out = redactor.json(JSON.stringify({ tool_result: JSON.stringify({ key, cliKey }, null, 2) }));
+		expect(out).not.toContain(key); expect(out).not.toContain(cliKey);
 	});
 
 	it("does not start a second listener while one serves", async () => {
@@ -355,7 +465,7 @@ describe("the plugin's own browser login", () => {
 		await saveConfig({ ...config, oauth: { ...config.oauth, needsReconnect: true } }, home);
 		await writeFile(join(home, "connection.json"), "{}");
 		const again = (await loginLink(home, { launch }))!;
-		expect((await fetch(again.url)).status).toBe(200);
+		expect((await browse(again.url)).status).toBe(200);
 		expect(existsSync(join(home, "connection.json"))).toBe(false);
 		expect((await readConfig(home)).oauth?.needsReconnect).toBeUndefined();
 	});
@@ -363,12 +473,12 @@ describe("the plugin's own browser login", () => {
 	it("replaces a legacy static token without an account, and never switches an account", async () => {
 		const { home, fake, launch, listeners } = await setup();
 		await saveConfig({ token: "legacy-static", url: fake.url, graph: "acme/team" }, home);
-		expect((await fetch((await loginLink(home, { launch }))!.url)).status).toBe(200);
+		expect((await browse((await loginLink(home, { launch }))!.url)).status).toBe(200);
 		expect(await listeners[0]).toBe("signed_in");
 		expect(await readConfig(home)).toMatchObject({ userId: USER_ID, graph: "acme/team" });
 		const other = await setup();
 		await saveConfig({ token: "x", userId: randomUUID(), url: other.fake.url, oauth: { refreshToken: "r", expiresAt: Date.now() + 1000, needsReconnect: true } }, other.home);
-		const page = await fetch((await loginLink(other.home, { launch: other.launch }))!.url);
+		const page = await browse((await loginLink(other.home, { launch: other.launch }))!.url);
 		expect(page.status).toBe(400);
 		expect(await page.text()).toContain("another Loom account");
 		expect((await readConfig(other.home)).token).toBe("x");
@@ -376,7 +486,7 @@ describe("the plugin's own browser login", () => {
 
 	it("answers the browser even when post-sign-in bookkeeping fails", async () => {
 		const { home, launch, listeners } = await setup({ onFinished: () => { throw new Error("sqlite is locked"); } });
-		const page = await fetch((await loginLink(home, { launch }))!.url);
+		const page = await browse((await loginLink(home, { launch }))!.url);
 		expect(page.status).toBe(200);
 		expect(await listeners[0]).toBe("signed_in");
 	});
@@ -390,7 +500,7 @@ describe("the plugin's own browser login", () => {
 		const hook = await connectionHook({ hook_event_name: "SessionStart" }, home, { launch: () => { listeners.push(runLoginListener(home)); } });
 		expect(Date.now() - began).toBeLessThan(3_000);
 		const link = String(hook.systemMessage).match(/sign in: (\S+)/)![1]!;
-		const page = await fetch(link);
+		const page = await browse(link);
 		expect(page.status).toBe(503);
 		expect(await page.text()).toContain("Reload");
 	});

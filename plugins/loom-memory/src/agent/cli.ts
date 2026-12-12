@@ -59,7 +59,7 @@ async function main(): Promise<void> {
 			"Browser on another machine? Either forward the port and open the link above there:",
 			`  ssh -L ${link.port}:127.0.0.1:${link.port} <this host>`].join("\n"));
 		let direct: string;
-		try { direct = await directLoginLink(link); }
+		try { direct = await directLoginLink(home); }
 		catch { console.log("A one-time direct link for another machine could not be prepared now (Loom unreachable); retry `login` later or forward the port."); return; }
 		console.log([
 			"or open this one-time link there (valid for 10 minutes; do not share it):", `  ${direct}`,

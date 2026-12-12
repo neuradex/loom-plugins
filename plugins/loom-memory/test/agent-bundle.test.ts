@@ -220,7 +220,13 @@ it("signs a fresh installed bundle in from the session-start link alone, through
 	const link = String(start.systemMessage).match(/sign in: (\S+)/)?.[1];
 	expect(link).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/login\/[\w-]{43}$/);
 	expect(start.hookSpecificOutput.additionalContext).toContain(link);
-	const page = await fetch(link!);
+	// Node's fetch is not a browser navigation: it gets a page, not a sign-in.
+	expect(await (await fetch(link!)).text()).toContain("Open this link in your web browser");
+	const { request } = await import("node:http");
+	const target = new URL(link!);
+	const authorize = await new Promise<string>((done, fail) => request({ host: target.hostname, port: target.port, path: target.pathname,
+		headers: { "sec-fetch-mode": "navigate", "sec-fetch-site": "none" } }, res => { res.resume(); done(res.headers.location!); }).on("error", fail).end());
+	const page = await fetch(authorize);
 	expect(await page.text()).toContain("Loom is connected");
 	const config = JSON.parse(readFileSync(join(home, "config.json"), "utf8"));
 	expect(config).toMatchObject({ userId, url: api });

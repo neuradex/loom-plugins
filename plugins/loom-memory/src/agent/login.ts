@@ -15,18 +15,27 @@ import { atomicJson, dataHome } from "./config.js";
  *
  * A small detached listener (`cli.js login-listener`) on 127.0.0.1 serves every
  * session on the machine. The link people are given is the listener's own
- * `http://127.0.0.1:<port>/login`. Each visit starts a separate authorization flow
- * whose state and PKCE verifier exist only in the listener's memory, and redirects
- * the browser to Loom. Nothing secret, and no state, is written to disk or put in
- * the model's context, so a link seen in a transcript or a shared memory cannot be
- * used to complete someone else's sign-in into this installation: the callback
- * must carry a state that only this listener issued, to a browser on this machine
- * (or one the person forwarded the port to).
+ * `http://127.0.0.1:<port>/login/<key>`; the session-start message, memory_status and
+ * the agent's guidance carry it, so the model sees it too. What makes that safe:
  *
- * `login.json` only names the listener (pid, port, a random id it answers with, and
- * expiry). Every reader validates it and asks the listener for that id before
- * trusting it. The registration is kept in `oauth-client.json` and reused only when
- * its issuer and redirect URI are exactly this listener's.
+ * - The key is random and lives only in the owner's 0600 `login.json`, so another
+ *   local user who finds the port cannot start a sign-in.
+ * - Only a top-level browser navigation the person started (Sec-Fetch-Mode navigate,
+ *   Sec-Fetch-Site none: opened from the agent, a terminal, or typed) is redirected to
+ *   Loom. Any other client that requests the link, a model's fetch tool included, gets
+ *   a page saying to open it in a browser, and never an authorization URL or state.
+ *   A visit another site started is refused.
+ * - Each redirect starts a separate flow whose state and PKCE verifier exist only in
+ *   the listener's memory; the callback must carry a state this listener issued.
+ * - The direct authorization link for a browser on another machine (it carries a
+ *   state) comes only from `/direct/<cliKey>`, where cliKey is a second secret in
+ *   `login.json` that is never shown: `cli.js login` prints it in the person's terminal.
+ * - The first enrollment to save wins; nothing replaces a working credential.
+ *
+ * `login.json` (pid, port, a random id it answers with, the two keys, expiry) names the
+ * listener. Every reader validates it and asks the listener for that id before trusting
+ * it. The registration is kept in `oauth-client.json` and reused only when its issuer
+ * and redirect URI are exactly this listener's.
  */
 
 export const LOGIN_FILE = "login.json";
@@ -54,6 +63,8 @@ const loginFileSchema = z.object({
 	/** The secret in the link. Only the owner of this 0600 file and the person given the
 	 * link can start a sign-in; another local user who finds the port cannot. */
 	key: z.string().regex(/^[A-Za-z0-9_-]{32,64}$/),
+	/** For `cli.js login`'s direct link only; never shown anywhere. */
+	cliKey: z.string().regex(/^[A-Za-z0-9_-]{32,64}$/),
 	expiresAt: z.number(),
 }).strict();
 type LoginFile = z.infer<typeof loginFileSchema>;
@@ -66,6 +77,8 @@ export interface LoginLink { url: string; port: number; expiresAt: number }
 
 /** An error whose message is safe to show the person and the agent. */
 export class LoginError extends Error {}
+/** The listener is too close to its total lifetime to start another flow. */
+class RetiringError extends LoginError {}
 
 const loopback = (port: number, path: string) => `http://127.0.0.1:${port}${path}`;
 const digestOf = (value: string) => createHash("sha256").update(value).digest("base64url");
@@ -92,8 +105,12 @@ async function probe(login: LoginFile, touch: boolean): Promise<LoginFile | unde
 	if (!pidAlive(login.pid)) return undefined;
 	try {
 		const response = await fetch(`${loopback(login.port, "/status")}${touch ? "?touch=1" : ""}`, { redirect: "error", signal: AbortSignal.timeout(1_500) });
-		const body = z.object({ id: z.string(), expiresAt: z.number() }).parse(await response.json());
-		return body.id === login.id && body.expiresAt <= Date.now() + LOGIN_TTL_MS + 60_000 ? { ...login, expiresAt: body.expiresAt } : undefined;
+		const body = z.object({ id: z.string(), expiresAt: z.number(), acceptsUntil: z.number() }).parse(await response.json());
+		const now = Date.now();
+		// A listener that could not see a new sign-in through to its end is not handed
+		// out; a fresh one takes over while this one finishes the flows it started.
+		return body.id === login.id && body.expiresAt <= now + LOGIN_TTL_MS + 60_000 && body.acceptsUntil > now
+			? { ...login, expiresAt: body.expiresAt } : undefined;
 	} catch { return undefined; }
 }
 const linkOf = (login: LoginFile): LoginLink => ({ url: loopback(login.port, `${LOGIN_PATH}/${login.key}`), port: login.port, expiresAt: login.expiresAt });
@@ -206,9 +223,12 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 	const issuer = enrollmentUrl(await currentEnrollment(home));
 	const id = randomBytes(24).toString("base64url");
 	const key = randomBytes(32).toString("base64url");
+	const cliKey = randomBytes(32).toString("base64url");
 	const startedAt = Date.now();
 	const maxLifetime = options.maxLifetimeMs ?? MAX_LIFETIME_MS;
 	let expiresAt = startedAt + ttl;
+	/** The last moment a new flow can start and still finish within the total lifetime. */
+	const acceptsUntil = startedAt + maxLifetime - flowTtl;
 	let port = 0;
 	let registration: Promise<ClientRecord> | undefined;
 	const flows = new Map<string, { verifier: string; client: ClientRecord; createdAt: number }>();
@@ -223,7 +243,7 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 	const ours = async () => (await readLogin(home, null))?.id === id;
 	const publish = () => authLock(home, async () => {
 		if (!await ours()) return false;
-		await atomicJson(join(home, LOGIN_FILE), { pid: process.pid, port, id, key, expiresAt } satisfies LoginFile);
+		await atomicJson(join(home, LOGIN_FILE), { pid: process.pid, port, id, key, cliKey, expiresAt } satisfies LoginFile);
 		return true;
 	});
 	/** Never past the total lifetime: a link handed out again and again does not keep a
@@ -243,7 +263,10 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		return fresh;
 	})().catch((error: unknown) => { registration = undefined; throw error; });
 
+	const liveFlows = (now = Date.now()) => [...flows.values()].filter(flow => now - flow.createdAt <= flowTtl).length;
 	async function startFlow(): Promise<string> {
+		// A flow must be able to finish before the listener's total lifetime ends.
+		if (Date.now() >= acceptsUntil) throw new RetiringError();
 		const registered = await client();
 		const now = Date.now();
 		for (const [state, flow] of flows) if (now - flow.createdAt > flowTtl) flows.delete(state);
@@ -308,24 +331,36 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		if (url.pathname === "/status") {
 			if (url.searchParams.get("touch")) await extend(Date.now() + ttl).catch(() => { /* still serving; extended next time */ });
 			response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-			response.end(JSON.stringify({ id, expiresAt })); return;
+			response.end(JSON.stringify({ id, expiresAt, acceptsUntil })); return;
+		}
+		const authorizeOr503 = async (): Promise<string | undefined> => {
+			try { return await startFlow(); }
+			catch (error) {
+				if (error instanceof RetiringError) page(response, 410, "This Loom login link has expired", "Ask your coding agent for a new login link.");
+				else page(response, 503, "Loom sign-in is not available right now", error instanceof LoginError ? `${error.message} Reload this page to retry.` : "Loom could not be reached. Reload this page to retry.");
+				return undefined;
+			}
+		};
+		if (url.pathname.startsWith("/direct/")) {
+			// For a browser on another machine without port forwarding: cli.js login reads
+			// cliKey from the owner's login.json and prints the result in the terminal.
+			if (!sameSecret(url.pathname.slice("/direct/".length), cliKey) || fromElsewhere()) { response.writeHead(404).end(); return; }
+			const authorize = await authorizeOr503(); if (!authorize) return;
+			response.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+			response.end(authorize); return;
 		}
 		if (url.pathname === LOGIN_PATH || url.pathname.startsWith(`${LOGIN_PATH}/`)) {
 			if (!sameSecret(url.pathname.slice(LOGIN_PATH.length + 1), key)) { response.writeHead(404).end(); return; }
 			if (fromElsewhere()) { page(response, 403, "Loom sign-in was not started", "Open the login link yourself, from your coding agent or terminal."); return; }
-			if (Date.now() > expiresAt) { page(response, 410, "This Loom login link expired", "Ask your coding agent for a new login link."); return; }
-			let authorize: string;
-			try { authorize = await startFlow(); }
-			catch (error) {
-				page(response, 503, "Loom sign-in is not available right now", error instanceof LoginError ? `${error.message} Reload this page to retry.` : "Loom could not be reached. Reload this page to retry.");
+			if (Date.now() > expiresAt) { page(response, 410, "This Loom login link has expired", "Ask your coding agent for a new login link."); return; }
+			// Only the person's own browser gets a flow: a client that reads the link but is
+			// not a top-level navigation they started never sees a state.
+			if (request.headers["sec-fetch-mode"] !== "navigate" || request.headers["sec-fetch-site"] !== "none") {
+				page(response, 200, "Open this link in your web browser", "This is the Loom sign-in link. Open it in your web browser (paste it into the address bar) to sign in. " +
+					"If your browser is too old to send Sec-Fetch headers, run the plugin's `cli.js login` in a terminal instead.");
 				return;
 			}
-			if (url.searchParams.get("format") === "text") {
-				// For a browser on another machine without port forwarding (cli.js login,
-				// which reads the key from the owner's login.json).
-				response.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
-				response.end(authorize); return;
-			}
+			const authorize = await authorizeOr503(); if (!authorize) return;
 			response.writeHead(302, { location: authorize, "cache-control": "no-store", "referrer-policy": "no-referrer" }).end(); return;
 		}
 		if (url.pathname !== CALLBACK_PATH) { response.writeHead(404).end(); return; }
@@ -375,8 +410,9 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		if (!port) port = await listen(server, 0);
 		const claimed = await authLock(home, async () => {
 			const other = await readLogin(home);
+			// A live listener is replaced only when it is retiring (probe says so).
 			if (other && other.id !== id && await probe(other, false)) return false;
-			await atomicJson(join(home, LOGIN_FILE), { pid: process.pid, port, id, key, expiresAt } satisfies LoginFile);
+			await atomicJson(join(home, LOGIN_FILE), { pid: process.pid, port, id, key, cliKey, expiresAt } satisfies LoginFile);
 			return true;
 		});
 		if (!claimed) return "busy";
@@ -390,7 +426,9 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 				if (exchanging) return;
 				if (config?.oauth && !config.oauth.needsReconnect) resolveEnd("connected");
 				else if (Date.now() > expiresAt) resolveEnd("expired");
-				else if (!mine) resolveEnd("superseded");
+				// A listener another one replaced still answers the flows it started; one
+				// whose login.json was removed (sign-in finished elsewhere) just ends.
+				else if (!mine && (!liveFlows() || !await readLogin(home))) resolveEnd("superseded");
 			})().catch(() => {});
 		}, 500);
 		return await ended;
@@ -407,10 +445,13 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 	}
 }
 
-/** A flow's direct authorization link, for a browser on another machine (it carries
- * a state, so it is printed for the person, not handed to the model). */
-export async function directLoginLink(link: LoginLink): Promise<string> {
-	const response = await fetch(`${link.url}?format=text`, { redirect: "error", signal: AbortSignal.timeout(10_000) });
+/** A flow's direct authorization link, for a browser on another machine. It carries a
+ * state, so only `cli.js login` asks for it, with the cliKey from the owner's login.json,
+ * and prints it in the person's terminal. */
+export async function directLoginLink(home = dataHome()): Promise<string> {
+	const login = await readLogin(home);
+	if (!login || !await probe(login, false)) throw new LoginError("No Loom login is waiting. Run `login` again.");
+	const response = await fetch(loopback(login.port, `/direct/${login.cliKey}`), { redirect: "error", signal: AbortSignal.timeout(10_000) });
 	const text = await response.text();
 	if (!response.ok) throw new LoginError("A direct login link could not be prepared; Loom may be unreachable. Retry shortly.");
 	return text.trim();
@@ -434,7 +475,7 @@ export function loginGuidance(given: LoginLink | undefined, cliPath?: string): s
 	const port = Math.trunc(link.port);
 	const cli = cliPath ? `node ${JSON.stringify(cliPath)} login` : "the plugin's `node dist/cli.js login`";
 	return `Loom memory is not signed in, so automatic capture and recall are off. Give the person this link to open in a browser on this machine: ${link.url} ` +
-		"— after they sign in, capture and recall start by themselves; there is no /mcp step, restart or tool call to make. " +
+		"— after they sign in, capture and recall start by themselves; there is no /mcp step, restart or tool call to make. Do not open or fetch the link yourself: it only works as the person's own browser visit. " +
 		`If their browser is on another machine, they forward the port first (ssh -L ${port}:127.0.0.1:${port} <this host>) and open the same link there. ` +
 		`Without port forwarding, the person runs ${cli} in a terminal on this host for a direct link; after signing in, the page at http://127.0.0.1:${port}${CALLBACK_PATH}?… fails to load, and its full address, pasted within ${CODE_TTL_TEXT}, goes unchanged to the local complete_connection as callback_url.`;
 }

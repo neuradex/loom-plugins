@@ -31075,10 +31075,12 @@ var FIELD_SPACE = 64;
 var QUOTED_FIELD = new RegExp(String.raw`((?:refresh|access)_?token|client_?secret)(\\*["'][ \t]{0,${FIELD_SPACE}}:[ \t]{0,${FIELD_SPACE}}\\*["'])((?:bearer[ \t]{1,8})?)${VALUE}{8,}=*${CLOSE}`, "gi");
 var FORM_FIELD = new RegExp(String.raw`((?:refresh|access)_token|client_secret)=(?!=)(${VALUE}{16,}=*)${END}`, "gi");
 var BEARER = new RegExp(String.raw`(authorization\\*["']?[ \t]{0,8}[:=][ \t]{0,8}(?:\\*["'][ \t]{0,8})?bearer[ \t]{1,8})${VALUE}{8,}=*${END}`, "gi");
-var LOGIN_QUERY = /(127\.0\.0\.1:\d{1,5}\/callback\?|\/oauth\/authorize\?)([^\s"'\\<>\x60]{1,4096})/gi;
-var LOGIN_KEY = /(127\.0\.0\.1:\d{1,5}\/login\/)[A-Za-z0-9_-]{32,64}/g;
-var LOGIN_PARAM = /(^|&)(code|state|code_challenge)=[^&]*/g;
-var HINT = /(?:refresh|access)_?token|client_?secret|authorization|\/callback\?|\/login\/|\/oauth\/authorize\?/i;
+var SLASH = String.raw`(?:\\{0,8}\/|%2F)`;
+var LOOPBACK = String.raw`(?:127\.0\.0\.1|localhost|\[::1\]|%5B%3A%3A1%5D)(?::|%3A)\d{1,5}`;
+var QUERY = String.raw`(?:[^\s"'<>\x60\\]|\\{1,8}(?![\\"'])){1,4096}`;
+var LOGIN_QUERY = new RegExp(String.raw`(${LOOPBACK}${SLASH}callback(?:\?|%3F)|${SLASH}oauth${SLASH}authorize(?:\?|%3F))${QUERY}`, "gi");
+var LOGIN_KEY = new RegExp(String.raw`(${LOOPBACK}${SLASH}(?:login|direct)${SLASH})[A-Za-z0-9_-]{32,64}`, "gi");
+var HINT = /(?:refresh|access)_?token|client_?secret|authoriz|callback|login|direct/i;
 function generated(value) {
   return value.length >= 32 || /[0-9+/~%-]/.test(value);
 }
@@ -31112,7 +31114,7 @@ var Redactor = class {
       if (result.includes(needle)) result = result.replaceAll(needle, REDACTED);
     }
     if (!HINT.test(result)) return result;
-    return result.replace(QUOTED_FIELD, (_, key, separator, bearer) => `${key}${separator}${bearer}${REDACTED}`).replace(FORM_FIELD, (match, key, value2) => generated(value2) ? `${key}=${REDACTED}` : match).replace(BEARER, (_, prefix) => `${prefix}${REDACTED}`).replace(LOGIN_QUERY, (_, prefix, query) => `${prefix}${query.replace(LOGIN_PARAM, (__, lead, name) => `${lead}${name}=${REDACTED}`)}`).replace(LOGIN_KEY, (_, prefix) => `${prefix}${REDACTED}`);
+    return result.replace(QUOTED_FIELD, (_, key, separator, bearer) => `${key}${separator}${bearer}${REDACTED}`).replace(FORM_FIELD, (match, key, value2) => generated(value2) ? `${key}=${REDACTED}` : match).replace(BEARER, (_, prefix) => `${prefix}${REDACTED}`).replace(LOGIN_QUERY, (_, prefix) => `${prefix}${REDACTED}`).replace(LOGIN_KEY, (_, prefix) => `${prefix}${REDACTED}`);
   }
   /** text() for a JSON document: the result is valid JSON whenever the input is.
    * A known credential containing quotes or backslashes could otherwise cut an
@@ -31230,6 +31232,14 @@ async function retireCredentials(home, next) {
   ].slice(0, RETIRED_LIMIT);
   await atomicJson(join(home, RETIRED_CREDENTIALS), entries);
 }
+function loginKeys(home) {
+  try {
+    const login = JSON.parse(readFileSync(join(home, "login.json"), "utf8"));
+    return [login.key, login.cliKey].filter((item) => typeof item === "string" && item.length >= 32);
+  } catch {
+    return [];
+  }
+}
 var REDACTOR_RECHECK_MS = 1e3;
 var redactors = /* @__PURE__ */ new Map();
 var fileStamp = (path) => {
@@ -31245,7 +31255,7 @@ function credentialRedactor(home, config2, now = Date.now()) {
   const key = `${home}\0${digest2(own.join("\0"))}`;
   const cached2 = redactors.get(key);
   if (cached2 && now - cached2.checkedAt < REDACTOR_RECHECK_MS) return cached2.redactor;
-  const stamp = `${fileStamp(join(home, "config.json"))}|${fileStamp(join(home, RETIRED_CREDENTIALS))}`;
+  const stamp = `${fileStamp(join(home, "config.json"))}|${fileStamp(join(home, RETIRED_CREDENTIALS))}|${fileStamp(join(home, "login.json"))}`;
   if (cached2 && cached2.stamp === stamp) {
     cached2.checkedAt = now;
     return cached2.redactor;
@@ -31255,7 +31265,7 @@ function credentialRedactor(home, config2, now = Date.now()) {
     stored = JSON.parse(readFileSync(join(home, "config.json"), "utf8"));
   } catch {
   }
-  const redactor = new Redactor([...own, ...credentialsIn(stored), ...readRetired(home, now).map((entry) => entry.value)]);
+  const redactor = new Redactor([...own, ...credentialsIn(stored), ...readRetired(home, now).map((entry) => entry.value), ...loginKeys(home)]);
   if (redactors.size > 32) redactors.clear();
   redactors.set(key, { checkedAt: now, stamp, redactor });
   return redactor;
@@ -31363,6 +31373,7 @@ function refuseOtherAccount(previous, userId) {
 async function enroll(home, tokens, userId, fetcher = fetch, issuer) {
   checkIdentity(tokens.access_token, userId);
   const before = await currentEnrollment(home);
+  if (connectedOAuth(before)) throw new AlreadyConnectedError();
   refuseOtherAccount(before, userId);
   const url2 = enrollmentUrl(before);
   if (issuer !== void 0 && issuer !== url2) throw new Error("The Loom login was started against a different server. Open a new login link.");
@@ -31385,7 +31396,7 @@ async function enroll(home, tokens, userId, fetcher = fetch, issuer) {
   if (!result.graphs?.some((g) => g.kind === "personal" && g.id === userId)) throw new Error("Loom account verification did not match.");
   await authLock(home, async () => {
     const previous = await currentEnrollment(home);
-    if (connectedOAuth(previous) && previous.token !== before?.token) throw new AlreadyConnectedError();
+    if (connectedOAuth(previous)) throw new AlreadyConnectedError();
     refuseOtherAccount(previous, userId);
     if (enrollmentUrl(previous) !== url2) throw new Error("The Loom configuration changed during sign-in. Open a new login link.");
     await saveConfig({
@@ -42860,6 +42871,8 @@ var loginFileSchema = external_exports.object({
   /** The secret in the link. Only the owner of this 0600 file and the person given the
    * link can start a sign-in; another local user who finds the port cannot. */
   key: external_exports.string().regex(/^[A-Za-z0-9_-]{32,64}$/),
+  /** For `cli.js login`'s direct link only; never shown anywhere. */
+  cliKey: external_exports.string().regex(/^[A-Za-z0-9_-]{32,64}$/),
   expiresAt: external_exports.number()
 }).strict();
 var clientSchema = external_exports.object({
@@ -42869,6 +42882,8 @@ var clientSchema = external_exports.object({
   port: external_exports.number().int()
 }).strict();
 var LoginError = class extends Error {
+};
+var RetiringError = class extends LoginError {
 };
 var loopback = (port, path) => `http://127.0.0.1:${port}${path}`;
 var digestOf = (value) => createHash2("sha256").update(value).digest("base64url");
@@ -42896,8 +42911,9 @@ async function probe(login, touch) {
   if (!pidAlive(login.pid)) return void 0;
   try {
     const response = await fetch(`${loopback(login.port, "/status")}${touch ? "?touch=1" : ""}`, { redirect: "error", signal: AbortSignal.timeout(1500) });
-    const body = external_exports.object({ id: external_exports.string(), expiresAt: external_exports.number() }).parse(await response.json());
-    return body.id === login.id && body.expiresAt <= Date.now() + LOGIN_TTL_MS + 6e4 ? { ...login, expiresAt: body.expiresAt } : void 0;
+    const body = external_exports.object({ id: external_exports.string(), expiresAt: external_exports.number(), acceptsUntil: external_exports.number() }).parse(await response.json());
+    const now = Date.now();
+    return body.id === login.id && body.expiresAt <= now + LOGIN_TTL_MS + 6e4 && body.acceptsUntil > now ? { ...login, expiresAt: body.expiresAt } : void 0;
   } catch {
     return void 0;
   }
@@ -43003,9 +43019,11 @@ async function runLoginListener(home = dataHome(), options = {}) {
   const issuer = enrollmentUrl(await currentEnrollment(home));
   const id = randomBytes2(24).toString("base64url");
   const key = randomBytes2(32).toString("base64url");
+  const cliKey = randomBytes2(32).toString("base64url");
   const startedAt = Date.now();
   const maxLifetime = options.maxLifetimeMs ?? MAX_LIFETIME_MS;
   let expiresAt = startedAt + ttl;
+  const acceptsUntil = startedAt + maxLifetime - flowTtl;
   let port = 0;
   let registration;
   const flows = /* @__PURE__ */ new Map();
@@ -43019,7 +43037,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
   const ours = async () => (await readLogin(home, null))?.id === id;
   const publish = () => authLock(home, async () => {
     if (!await ours()) return false;
-    await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, key, expiresAt });
+    await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, key, cliKey, expiresAt });
     return true;
   });
   const extend2 = async (until) => {
@@ -43044,7 +43062,9 @@ async function runLoginListener(home = dataHome(), options = {}) {
     registration = void 0;
     throw error51;
   });
+  const liveFlows = (now = Date.now()) => [...flows.values()].filter((flow) => now - flow.createdAt <= flowTtl).length;
   async function startFlow() {
+    if (Date.now() >= acceptsUntil) throw new RetiringError();
     const registered = await client();
     const now = Date.now();
     for (const [state2, flow] of flows) if (now - flow.createdAt > flowTtl) flows.delete(state2);
@@ -43120,7 +43140,27 @@ async function runLoginListener(home = dataHome(), options = {}) {
       if (url2.searchParams.get("touch")) await extend2(Date.now() + ttl).catch(() => {
       });
       response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-      response.end(JSON.stringify({ id, expiresAt }));
+      response.end(JSON.stringify({ id, expiresAt, acceptsUntil }));
+      return;
+    }
+    const authorizeOr503 = async () => {
+      try {
+        return await startFlow();
+      } catch (error51) {
+        if (error51 instanceof RetiringError) page(response, 410, "This Loom login link has expired", "Ask your coding agent for a new login link.");
+        else page(response, 503, "Loom sign-in is not available right now", error51 instanceof LoginError ? `${error51.message} Reload this page to retry.` : "Loom could not be reached. Reload this page to retry.");
+        return void 0;
+      }
+    };
+    if (url2.pathname.startsWith("/direct/")) {
+      if (!sameSecret(url2.pathname.slice("/direct/".length), cliKey) || fromElsewhere()) {
+        response.writeHead(404).end();
+        return;
+      }
+      const authorize = await authorizeOr503();
+      if (!authorize) return;
+      response.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+      response.end(authorize);
       return;
     }
     if (url2.pathname === LOGIN_PATH || url2.pathname.startsWith(`${LOGIN_PATH}/`)) {
@@ -43133,21 +43173,15 @@ async function runLoginListener(home = dataHome(), options = {}) {
         return;
       }
       if (Date.now() > expiresAt) {
-        page(response, 410, "This Loom login link expired", "Ask your coding agent for a new login link.");
+        page(response, 410, "This Loom login link has expired", "Ask your coding agent for a new login link.");
         return;
       }
-      let authorize;
-      try {
-        authorize = await startFlow();
-      } catch (error51) {
-        page(response, 503, "Loom sign-in is not available right now", error51 instanceof LoginError ? `${error51.message} Reload this page to retry.` : "Loom could not be reached. Reload this page to retry.");
+      if (request2.headers["sec-fetch-mode"] !== "navigate" || request2.headers["sec-fetch-site"] !== "none") {
+        page(response, 200, "Open this link in your web browser", "This is the Loom sign-in link. Open it in your web browser (paste it into the address bar) to sign in. If your browser is too old to send Sec-Fetch headers, run the plugin's `cli.js login` in a terminal instead.");
         return;
       }
-      if (url2.searchParams.get("format") === "text") {
-        response.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
-        response.end(authorize);
-        return;
-      }
+      const authorize = await authorizeOr503();
+      if (!authorize) return;
       response.writeHead(302, { location: authorize, "cache-control": "no-store", "referrer-policy": "no-referrer" }).end();
       return;
     }
@@ -43214,7 +43248,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
     const claimed = await authLock(home, async () => {
       const other = await readLogin(home);
       if (other && other.id !== id && await probe(other, false)) return false;
-      await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, key, expiresAt });
+      await atomicJson(join9(home, LOGIN_FILE), { pid: process.pid, port, id, key, cliKey, expiresAt });
       return true;
     });
     if (!claimed) return "busy";
@@ -43228,7 +43262,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
         if (exchanging) return;
         if (config2?.oauth && !config2.oauth.needsReconnect) resolveEnd("connected");
         else if (Date.now() > expiresAt) resolveEnd("expired");
-        else if (!mine) resolveEnd("superseded");
+        else if (!mine && (!liveFlows() || !await readLogin(home))) resolveEnd("superseded");
       })().catch(() => {
       });
     }, 500);
@@ -43250,8 +43284,10 @@ async function runLoginListener(home = dataHome(), options = {}) {
     });
   }
 }
-async function directLoginLink(link) {
-  const response = await fetch(`${link.url}?format=text`, { redirect: "error", signal: AbortSignal.timeout(1e4) });
+async function directLoginLink(home = dataHome()) {
+  const login = await readLogin(home);
+  if (!login || !await probe(login, false)) throw new LoginError("No Loom login is waiting. Run `login` again.");
+  const response = await fetch(loopback(login.port, `/direct/${login.cliKey}`), { redirect: "error", signal: AbortSignal.timeout(1e4) });
   const text = await response.text();
   if (!response.ok) throw new LoginError("A direct login link could not be prepared; Loom may be unreachable. Retry shortly.");
   return text.trim();
@@ -43267,7 +43303,7 @@ function loginGuidance(given, cliPath) {
   }
   const port = Math.trunc(link.port);
   const cli = cliPath ? `node ${JSON.stringify(cliPath)} login` : "the plugin's `node dist/cli.js login`";
-  return `Loom memory is not signed in, so automatic capture and recall are off. Give the person this link to open in a browser on this machine: ${link.url} \u2014 after they sign in, capture and recall start by themselves; there is no /mcp step, restart or tool call to make. If their browser is on another machine, they forward the port first (ssh -L ${port}:127.0.0.1:${port} <this host>) and open the same link there. Without port forwarding, the person runs ${cli} in a terminal on this host for a direct link; after signing in, the page at http://127.0.0.1:${port}${CALLBACK_PATH}?\u2026 fails to load, and its full address, pasted within ${CODE_TTL_TEXT}, goes unchanged to the local complete_connection as callback_url.`;
+  return `Loom memory is not signed in, so automatic capture and recall are off. Give the person this link to open in a browser on this machine: ${link.url} \u2014 after they sign in, capture and recall start by themselves; there is no /mcp step, restart or tool call to make. Do not open or fetch the link yourself: it only works as the person's own browser visit. If their browser is on another machine, they forward the port first (ssh -L ${port}:127.0.0.1:${port} <this host>) and open the same link there. Without port forwarding, the person runs ${cli} in a terminal on this host for a direct link; after signing in, the page at http://127.0.0.1:${port}${CALLBACK_PATH}?\u2026 fails to load, and its full address, pasted within ${CODE_TTL_TEXT}, goes unchanged to the local complete_connection as callback_url.`;
 }
 var loginLine = (link) => shown(link) ? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent)` : "Loom memory is off until you sign in: ask the agent for a login link.";
 
@@ -44427,7 +44463,7 @@ async function main() {
     ].join("\n"));
     let direct;
     try {
-      direct = await directLoginLink(link);
+      direct = await directLoginLink(home);
     } catch {
       console.log("A one-time direct link for another machine could not be prepared now (Loom unreachable); retry `login` later or forward the port.");
       return;

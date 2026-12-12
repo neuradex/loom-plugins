@@ -88,6 +88,7 @@ function refuseOtherAccount(previous: Config | undefined, userId: string): void 
 export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>, userId: string, fetcher = fetch, issuer?: string): Promise<void> {
 	checkIdentity(tokens.access_token, userId);
 	const before = await currentEnrollment(home);
+	if (connectedOAuth(before)) throw new AlreadyConnectedError();
 	refuseOtherAccount(before, userId);
 	const url = enrollmentUrl(before);
 	if (issuer !== undefined && issuer !== url) throw new Error("The Loom login was started against a different server. Open a new login link.");
@@ -105,9 +106,10 @@ export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>,
 	if (!result.graphs?.some(g => g.kind === "personal" && g.id === userId)) throw new Error("Loom account verification did not match.");
 	await authLock(home, async () => {
 		const previous = await currentEnrollment(home);
-		// Two sign-ins may verify at the same time: the first to save wins, and a later
-		// one, even for the same account, does not replace that credential.
-		if (connectedOAuth(previous) && previous!.token !== before?.token) throw new AlreadyConnectedError();
+		// A working sign-in is never replaced, even for the same account: whichever
+		// enrollment saves first (browser link or /mcp hand-off) wins, and an enrollment
+		// is only for an installation that is not connected or needs reconnecting.
+		if (connectedOAuth(previous)) throw new AlreadyConnectedError();
 		refuseOtherAccount(previous, userId);
 		if (enrollmentUrl(previous) !== url) throw new Error("The Loom configuration changed during sign-in. Open a new login link.");
 		await saveConfig({ ...previous, url, userId, token: tokens.access_token,

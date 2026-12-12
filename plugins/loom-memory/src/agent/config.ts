@@ -98,6 +98,15 @@ async function retireCredentials(home: string, next: Config): Promise<void> {
 	await atomicJson(join(home, RETIRED_CREDENTIALS), entries);
 }
 
+/** The browser login's link secret and CLI key (login.json), which are not
+ * credentials but must not leave the machine in captured text either. */
+function loginKeys(home: string): string[] {
+	try {
+		const login = JSON.parse(readFileSync(join(home, "login.json"), "utf8")) as { key?: unknown; cliKey?: unknown };
+		return [login.key, login.cliKey].filter((item): item is string => typeof item === "string" && item.length >= 32);
+	} catch { return []; }
+}
+
 /** How often the capture path re-checks the credential files for a rotation made
  * by another process. */
 const REDACTOR_RECHECK_MS = 1_000;
@@ -114,11 +123,11 @@ export function credentialRedactor(home: string, config: Config, now = Date.now(
 	const key = `${home}\0${digest(own.join("\0"))}`;
 	const cached = redactors.get(key);
 	if (cached && now - cached.checkedAt < REDACTOR_RECHECK_MS) return cached.redactor;
-	const stamp = `${fileStamp(join(home, "config.json"))}|${fileStamp(join(home, RETIRED_CREDENTIALS))}`;
+	const stamp = `${fileStamp(join(home, "config.json"))}|${fileStamp(join(home, RETIRED_CREDENTIALS))}|${fileStamp(join(home, "login.json"))}`;
 	if (cached && cached.stamp === stamp) { cached.checkedAt = now; return cached.redactor; }
 	let stored: unknown;
 	try { stored = JSON.parse(readFileSync(join(home, "config.json"), "utf8")); } catch { /* in-memory config still applies */ }
-	const redactor = new Redactor([...own, ...credentialsIn(stored), ...readRetired(home, now).map((entry) => entry.value)]);
+	const redactor = new Redactor([...own, ...credentialsIn(stored), ...readRetired(home, now).map((entry) => entry.value), ...loginKeys(home)]);
 	if (redactors.size > 32) redactors.clear();
 	redactors.set(key, { checkedAt: now, stamp, redactor });
 	return redactor;

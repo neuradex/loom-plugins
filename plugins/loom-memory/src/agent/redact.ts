@@ -37,12 +37,18 @@ const FORM_FIELD = new RegExp(String.raw`((?:refresh|access)_token|client_secret
 // Authorization: Bearer …, also as an escaped JSON header ("authorization":"Bearer …").
 const BEARER = new RegExp(String.raw`(authorization\\*["']?[ \t]{0,8}[:=][ \t]{0,8}(?:\\*["'][ \t]{0,8})?bearer[ \t]{1,8})${VALUE}{8,}=*${END}`, "gi");
 // The plugin's own sign-in addresses: a pasted loopback callback (one-time code and
-// state), a direct authorization link (state), and the login link's secret.
-const LOGIN_QUERY = /(127\.0\.0\.1:\d{1,5}\/callback\?|\/oauth\/authorize\?)([^\s"'\\<>\x60]{1,4096})/gi;
-const LOGIN_KEY = /(127\.0\.0\.1:\d{1,5}\/login\/)[A-Za-z0-9_-]{32,64}/g;
-const LOGIN_PARAM = /(^|&)(code|state|code_challenge)=[^&]*/g;
+// state) and a direct authorization link (state), whose whole query is replaced, and
+// the login link's secret. They are matched however the address was stored: with
+// localhost or [::1], percent-encoded (%3A %2F %3F), or with JSON-escaped slashes.
+const SLASH = String.raw`(?:\\{0,8}\/|%2F)`;
+const LOOPBACK = String.raw`(?:127\.0\.0\.1|localhost|\[::1\]|%5B%3A%3A1%5D)(?::|%3A)\d{1,5}`;
+// A query runs until whitespace, a quote, markup or an escaped quote (\" at any depth);
+// escaped separators such as \u0026 or \\u0026 are part of it.
+const QUERY = String.raw`(?:[^\s"'<>\x60\\]|\\{1,8}(?![\\"'])){1,4096}`;
+const LOGIN_QUERY = new RegExp(String.raw`(${LOOPBACK}${SLASH}callback(?:\?|%3F)|${SLASH}oauth${SLASH}authorize(?:\?|%3F))${QUERY}`, "gi");
+const LOGIN_KEY = new RegExp(String.raw`(${LOOPBACK}${SLASH}(?:login|direct)${SLASH})[A-Za-z0-9_-]{32,64}`, "gi");
 // One scan decides whether the patterns above need to run at all.
-const HINT = /(?:refresh|access)_?token|client_?secret|authorization|\/callback\?|\/login\/|\/oauth\/authorize\?/i;
+const HINT = /(?:refresh|access)_?token|client_?secret|authoriz|callback|login|direct/i;
 
 /** An unquoted assignment can be code (refresh_token=self.refresh_token): take its
  * value only when it looks generated, carrying a digit or a base64/URL symbol, or
@@ -90,7 +96,7 @@ export class Redactor {
 			.replace(QUOTED_FIELD, (_, key: string, separator: string, bearer: string) => `${key}${separator}${bearer}${REDACTED}`)
 			.replace(FORM_FIELD, (match: string, key: string, value: string) => generated(value) ? `${key}=${REDACTED}` : match)
 			.replace(BEARER, (_, prefix: string) => `${prefix}${REDACTED}`)
-			.replace(LOGIN_QUERY, (_, prefix: string, query: string) => `${prefix}${query.replace(LOGIN_PARAM, (__, lead: string, name: string) => `${lead}${name}=${REDACTED}`)}`)
+			.replace(LOGIN_QUERY, (_, prefix: string) => `${prefix}${REDACTED}`)
 			.replace(LOGIN_KEY, (_, prefix: string) => `${prefix}${REDACTED}`);
 	}
 
