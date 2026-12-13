@@ -13,7 +13,6 @@ export const SIGNED_OUT: LoomStatus = {
   destination: { known: true, graph: null, source: 'installation' },
   picked: null,
   graphMode: 'env',
-  writeTarget: null,
   graphs: null,
   graphsError: null,
   queue: { events: null, allEvents: null, lastUpload: null }

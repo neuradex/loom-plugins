@@ -2,12 +2,11 @@
 // loom-memory's modules. This checks each copy against loom-memory's own function, so the two
 // cannot drift apart unnoticed.
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { accountKey as memoryAccountKey, validateConfig } from "../plugins/loom-memory/src/agent/config.js";
-import { resolveProject as memoryResolve, writeProjectGraph } from "../plugins/loom-memory/src/agent/project.js";
-import { captureLock } from "../plugins/loom-memory/src/agent/capture-lock.js";
+import { resolveProject as memoryResolve } from "../plugins/loom-memory/src/agent/project.js";
 // The Orca plugin is outside the root TypeScript project; vitest loads it as written.
 import * as orca from "../plugins/orca-loom/src/loom.ts";
 
@@ -44,29 +43,6 @@ describe("orca-loom matches loom-memory", () => {
 		}
 	});
 
-	it("writes .loom.yml the same way", async () => {
-		const home = temp();
-		for (const source of ["", "graph: acme\n", '# team\n"graph": acme # c\nnotifications:\n  recall_errors: true\n', "notifications:\n  session_start: false\n"]) {
-			for (const graph of [null, "acme-research", "true", "acme/x"]) {
-				const a = temp(); const b = temp();
-				if (source) { writeFileSync(join(a, ".loom.yml"), source); writeFileSync(join(b, ".loom.yml"), source); }
-				writeProjectGraph(join(a, ".loom.yml"), graph);
-				if (graph === null || orca.GRAPH_SLUG.test(graph)) {
-					await orca.writeWorkspaceGraph(home, b, graph);
-					expect(readFileSync(join(b, ".loom.yml"), "utf8"), `${source} → ${graph}`).toBe(readFileSync(join(a, ".loom.yml"), "utf8"));
-				}
-			}
-		}
-	});
-
-	it("waits for loom-memory's capture.lock", async () => {
-		const home = temp(); const workspace = temp();
-		await captureLock(home, async () => {
-			await expect(orca.writeWorkspaceGraph(home, workspace, "acme")).rejects.toThrow(/busy/);
-		});
-		await orca.writeWorkspaceGraph(home, workspace, "acme");
-		expect(memoryResolve(workspace).graph).toBe("acme");
-	});
 	it("accepts and refuses the same config.json", () => {
 		const good = { token: "t", userId: USER, oauth: { refreshToken: "r", expiresAt: 1 }, url: "https://loom.test" };
 		const configs: unknown[] = [good, { token: "t" }, {}, null, [], "x", { token: "" }, { token: 1 },
@@ -86,29 +62,5 @@ describe("orca-loom matches loom-memory", () => {
 			try { validateConfig(structuredClone(config)); expected = true; } catch { expected = false; }
 			expect(orca.acceptedConfig(config), JSON.stringify(config)).toBe(expected);
 		}
-	});
-
-	it("leaves a .loom.yml loom-memory can still read, or refuses the write", async () => {
-		const home = temp();
-		for (const size of [1_000, 65_500, 65_536 - 20, 65_535]) {
-			const workspace = temp();
-			const source = `# ${"x".repeat(size - 3)}\n`;
-			writeFileSync(join(workspace, ".loom.yml"), source);
-			let wrote = true;
-			try { await orca.writeWorkspaceGraph(home, workspace, "acme-research"); } catch { wrote = false; }
-			expect(memoryResolve(workspace).graph, `${size}`).toBe(wrote ? "acme-research" : null);
-			if (!wrote) expect(readFileSync(join(workspace, ".loom.yml"), "utf8")).toBe(source);
-		}
-	});
-
-	it("publishes its lock the way loom-memory's own captureLock reads one", async () => {
-		const home = temp(); const workspace = temp();
-		await orca.withCaptureLock(home, () => {
-			expect(Number(readFileSync(join(home, "capture.lock", "pid"), "utf8"))).toBe(process.pid);
-			expect(readFileSync(join(home, "capture.lock", "owner"), "utf8")).toMatch(/^[0-9a-f-]{36}$/);
-		});
-		// And loom-memory takes the lock right after the plugin let it go.
-		await expect(captureLock(home, () => "memory", { waitMs: 100 })).resolves.toBe("memory");
-		await orca.writeWorkspaceGraph(home, workspace, "acme");
 	});
 });

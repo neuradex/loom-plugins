@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { addStore, FAKE_REFRESH, FAKE_TOKEN, fakeLoom, makeHome, USER_ID, writeConfig, type Seen } from './fixtures/home.ts'
 import {
@@ -11,9 +11,7 @@ import {
   readQueue,
   resolveProject,
   safeText,
-  validApiUrl,
-  WriteRefusedError,
-  writeWorkspaceGraph
+  validApiUrl
 } from './loom.ts'
 
 const leaks = (value: unknown) => {
@@ -174,61 +172,6 @@ test('reads .loom.yml with YAML rules, as loom-memory does', () => {
   }
 })
 
-test('writes only <workspace>/.loom.yml, quoted and with its comments', async () => {
-  const { root, home, workspace } = makeHome()
-  const parent = join(root, '.loom.yml')
-  writeFileSync(parent, '# shared\ngraph: acme\n')
-  const file = await writeWorkspaceGraph(home, workspace, 'acme-research')
-  assert.equal(file, join(workspace, '.loom.yml'))
-  assert.equal(readFileSync(parent, 'utf8'), '# shared\ngraph: acme\n', 'an ancestor .loom.yml was changed')
-  assert.equal(resolveProject(workspace).graph, 'acme-research')
-
-  writeFileSync(file, '# team\n"graph": acme # the team graph\nnotifications:\n  recall_errors: true\n')
-  await writeWorkspaceGraph(home, workspace, null)
-  assert.equal(
-    readFileSync(file, 'utf8'),
-    '# team\n"graph": "" # the team graph\nnotifications:\n  recall_errors: true\n',
-    'comments, the quoted key and other settings must stay, with no second graph key'
-  )
-  assert.equal(resolveProject(workspace).graph, null)
-  assert.equal(resolveProject(workspace).error, undefined)
-})
-
-test('refuses a symlink, a broken file or a bad slug, leaving the file as it was', async () => {
-  const { root, home, workspace } = makeHome()
-  const target = join(root, 'elsewhere.yml')
-  writeFileSync(target, 'graph: acme\n')
-  const link = join(workspace, '.loom.yml')
-  symlinkSync(target, link)
-  await assert.rejects(writeWorkspaceGraph(home, workspace, 'acme-research'), /symlink/)
-  assert.ok(lstatSync(link).isSymbolicLink())
-  assert.equal(readFileSync(target, 'utf8'), 'graph: acme\n')
-
-  const other = join(root, 'w2')
-  mkdirSync(other)
-  writeFileSync(join(other, '.loom.yml'), 'graph: [broken\n')
-  await assert.rejects(writeWorkspaceGraph(home, other, 'acme'), /Repair/)
-  assert.equal(readFileSync(join(other, '.loom.yml'), 'utf8'), 'graph: [broken\n')
-  await assert.rejects(writeWorkspaceGraph(home, other, 'Not A Slug'), /slug/)
-})
-
-test('waits for loom-memory’s capture.lock and gives up without writing', async () => {
-  const { home, workspace } = makeHome()
-  const lock = join(home, 'capture.lock')
-  mkdirSync(lock)
-  writeFileSync(join(lock, 'pid'), String(process.pid)) // a live owner
-  await assert.rejects(writeWorkspaceGraph(home, workspace, 'acme'), /busy/)
-  assert.throws(() => lstatSync(join(workspace, '.loom.yml')))
-
-  writeFileSync(join(lock, 'pid'), '999999999') // a dead owner is evicted, as loom-memory does
-  await writeWorkspaceGraph(home, workspace, 'acme')
-  assert.equal(resolveProject(workspace).graph, 'acme')
-  assert.throws(() => lstatSync(lock)) // the lock was released
-  chmodSync(join(workspace, '.loom.yml'), 0o600)
-  await writeWorkspaceGraph(home, workspace, 'acme-research')
-  assert.equal(lstatSync(join(workspace, '.loom.yml')).mode & 0o777, 0o600, 'the file mode was not kept')
-})
-
 // --- Round 2 of the review: each test below failed before its fix. ---
 
 test('a graph slug that reflects a legacy bearer is dropped (codex 2.1)', async () => {
@@ -246,30 +189,6 @@ test('a graph slug that reflects a legacy bearer is dropped (codex 2.1)', async 
   const result = await fetchGraphs(secret!, fakeLoom({ calls: [] }, { text }))
   assert.deepEqual(result.graphs.map((g) => g.slug), ['acme'])
   assert.ok(!JSON.stringify(result).includes(token))
-})
-
-test('a dangling capture.lock symlink is refused at once, without wedging the worker (codex 2.2)', () => {
-  // In a child process with a time limit: the old loop never yielded, so it would hang this one.
-  const { home, workspace } = makeHome()
-  symlinkSync(join(home, 'nowhere'), join(home, 'capture.lock'))
-  const script = `import { writeWorkspaceGraph } from ${JSON.stringify(new URL('./loom.ts', import.meta.url).href)}
-writeWorkspaceGraph(${JSON.stringify(home)}, ${JSON.stringify(workspace)}, 'acme', ).then(() => console.log('wrote'), (e) => console.log('refused', e.constructor.name))`
-  const run = spawnSync(process.execPath, [...process.execArgv, '--input-type=module', '-e', script], { timeout: 5000, encoding: 'utf8' })
-  assert.equal(run.signal, null, 'the write hung on the dangling lock')
-  assert.match(run.stdout, /refused WriteRefusedError/)
-  assert.ok(!existsSync(join(workspace, '.loom.yml')))
-  assert.ok(lstatSync(join(home, 'capture.lock')).isSymbolicLink(), 'the symlink was left as it is')
-})
-
-test('a write that would grow .loom.yml past 64 KiB is refused (codex 2.3)', async () => {
-  const { home, workspace } = makeHome()
-  const file = join(workspace, '.loom.yml')
-  const source = `# ${'x'.repeat(65_535 - 3)}\n`
-  assert.equal(Buffer.byteLength(source), 65_535)
-  writeFileSync(file, source)
-  await assert.rejects(writeWorkspaceGraph(home, workspace, 'acme-research'), (e: unknown) => e instanceof WriteRefusedError)
-  assert.equal(readFileSync(file, 'utf8'), source)
-  assert.equal(resolveProject(workspace).error, undefined)
 })
 
 test('only configs loom-memory accepts count as signed in (codex 2.7)', () => {
@@ -300,25 +219,6 @@ console.log(JSON.stringify(resolveProject(${JSON.stringify(workspace)})))`
   const run = spawnSync(process.execPath, [...process.execArgv, '--input-type=module', '-e', script], { timeout: 5000, encoding: 'utf8' })
   assert.equal(run.signal, null, 'reading the FIFO blocked')
   assert.ok(JSON.parse(run.stdout).error)
-})
-
-test('a new workspace .loom.yml keeps the settings it inherited from a parent (codex 2.8, grok 2.2)', async () => {
-  const { home, root, workspace } = makeHome()
-  const parent = '# team\ngraph: acme\nnotifications:\n  recall_errors: true\n'
-  writeFileSync(join(root, '.loom.yml'), parent)
-  await writeWorkspaceGraph(home, workspace, 'acme-research')
-  const written = readFileSync(join(workspace, '.loom.yml'), 'utf8')
-  assert.match(written, /recall_errors: true/)
-  assert.match(written, /graph: acme-research/)
-  assert.equal(readFileSync(join(root, '.loom.yml'), 'utf8'), parent, 'the parent file was changed')
-})
-
-test('a graph value with an anchor is refused, since an alias elsewhere would change too (codex 2.8)', async () => {
-  const { home, workspace } = makeHome()
-  const source = 'graph: &old acme\nother: *old\n'
-  writeFileSync(join(workspace, '.loom.yml'), source)
-  await assert.rejects(writeWorkspaceGraph(home, workspace, 'acme-research'), (e: unknown) => e instanceof WriteRefusedError)
-  assert.equal(readFileSync(join(workspace, '.loom.yml'), 'utf8'), source)
 })
 
 test('an unreadable accounts folder is an error, not an empty queue (codex 2.9)', async () => {

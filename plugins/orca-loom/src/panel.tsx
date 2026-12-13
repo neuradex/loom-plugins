@@ -100,11 +100,6 @@ function connectionText(s: LoomStatus): { text: string; tone: 'success' | 'warni
 }
 
 function modeText(s: LoomStatus): string {
-  if (s.graphMode === 'loom-yml') {
-    return s.writeTarget
-      ? `Writes graph into ${s.writeTarget} (only that file; a new one copies the parent folder's .loom.yml). New sessions here use it; running ones keep theirs.`
-      : 'Writes the workspace .loom.yml, which needs a workspace on this machine.'
-  }
   if (s.graphMode === 'env') return 'Should start new agents here with LOOM_MEMORY_GRAPH set (not yet checked on a real Orca launch). loom-memory does not read it yet.'
   return 'Graph selection is off in Settings.'
 }
@@ -229,7 +224,7 @@ export default function Panel() {
           ) : null}
           <Row gap="xs">
             <Button disabled={blocked} onPress={() => pick()}>
-              {s.graphMode === 'loom-yml' && s.writeTarget ? 'Write .loom.yml' : 'Use for this workspace'}
+              Use for this workspace
             </Button>
             {s.picked ? (
               <Button variant="ghost" onPress={() => pick(true)}>

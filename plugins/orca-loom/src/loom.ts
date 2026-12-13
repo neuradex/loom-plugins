@@ -1,24 +1,15 @@
 // Reads what the loom-memory plugin keeps on this machine, the way loom-memory itself does
-// (plugins/loom-memory/src/agent/config.ts, project.ts, store.ts, routing.ts, graphs.ts,
-// capture-lock.ts). Worker-only: it uses node:fs. tests/orca-loom-parity.test.ts (run by the
+// (plugins/loom-memory/src/agent/config.ts, project.ts, store.ts, routing.ts, graphs.ts).
+// Read-only: it writes nothing of loom-memory's. Worker-only: it uses node:fs. tests/orca-loom-parity.test.ts (run by the
 // repository's CI) checks the copied rules against loom-memory's own functions.
 //
 // The access token lives only in a `Secret`, which nothing returns to a panel, stores or logs.
 // Text from Loom's answers passes `safeText` before it can reach a panel or the status bar.
-import { createHash, randomUUID } from 'node:crypto'
-import {
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync
-} from 'node:fs'
+import { createHash } from 'node:crypto'
+import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { parse, parseDocument } from '../vendor/yaml.js'
+import { parse } from '../vendor/yaml.js'
 
 export const DEFAULT_API_URL = 'https://api.neuradex.ai'
 /** Same rule as loom-memory's graphs.ts: what .loom.yml may hold. */
@@ -207,185 +198,6 @@ export function resolveProject(cwd: string): ProjectFile {
     }
     if (dirname(dir) === dir) return { file: null, graph: null }
   }
-}
-
-// --- loom-memory's capture.lock (capture-lock.ts): graph switches write .loom.yml under it. ---
-const STALE_HOLD_MS = 120_000
-const UNPUBLISHED_GRACE_MS = 30_000
-
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
-  }
-}
-
-function evictIfStale(path: string): boolean {
-  let info
-  try {
-    info = lstatSync(path)
-  } catch {
-    return true
-  }
-  const age = Date.now() - info.mtimeMs
-  let pid = NaN
-  try {
-    pid = Number(readFileSync(join(path, 'pid'), 'utf8'))
-  } catch {
-    /* not published yet */
-  }
-  const published = Number.isInteger(pid) && pid > 0
-  if (published ? alive(pid) && age <= STALE_HOLD_MS : age <= UNPUBLISHED_GRACE_MS) return false
-  const again = (() => {
-    try {
-      return lstatSync(path)
-    } catch {
-      return undefined
-    }
-  })()
-  if (!again || again.ino !== info.ino) return true
-  const tomb = `${path}.${randomUUID()}.evicted`
-  try {
-    renameSync(path, tomb)
-  } catch {
-    return true
-  }
-  rmSync(tomb, { recursive: true, force: true })
-  return true
-}
-
-/** The same directory lock, pid and owner files as loom-memory's captureLock(). */
-export async function withCaptureLock<T>(home: string, fn: () => T, waitMs = 3000): Promise<T> {
-  const path = join(home, 'capture.lock')
-  const owner = randomUUID()
-  const deadline = Date.now() + waitMs
-  mkdirSync(home, { recursive: true, mode: 0o700 })
-  for (;;) {
-    try {
-      mkdirSync(path, { mode: 0o700 })
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      // mkdir says EEXIST for a dangling symlink too; nothing but loom-memory's directory is a
-      // lock, and something else in its place is not this plugin's to remove.
-      let held
-      try {
-        held = lstatSync(path)
-      } catch {
-        held = undefined
-      }
-      if (held && !held.isDirectory()) {
-        throw new WriteRefusedError(`${path} is not loom-memory's lock directory; nothing was changed.`)
-      }
-      const evicted = evictIfStale(path)
-      // Every retry checks the deadline and yields, so nothing here can hold the worker.
-      if (Date.now() >= deadline) throw new LockBusyError()
-      await new Promise((done) => setTimeout(done, evicted ? 0 : 25))
-      continue
-    }
-    try {
-      writeFileSync(join(path, 'pid'), String(process.pid))
-      writeFileSync(join(path, 'owner'), owner)
-    } catch (error) {
-      rmSync(path, { recursive: true, force: true })
-      throw error
-    }
-    break
-  }
-  try {
-    return fn()
-  } finally {
-    let current: string | undefined
-    try {
-      current = readFileSync(join(path, 'owner'), 'utf8')
-    } catch {
-      current = undefined
-    }
-    if (current === owner) rmSync(path, { recursive: true, force: true })
-  }
-}
-
-/** A refusal whose message is this file's own sentence (a path at most): safe to show. */
-export class WriteRefusedError extends Error {}
-
-export class LockBusyError extends WriteRefusedError {
-  constructor() {
-    super('loom-memory is busy (capture.lock); try again shortly. Nothing was changed.')
-  }
-}
-
-/** Reads a .loom.yml this plugin may edit or copy: a regular file (never a symlink, FIFO or
- * device) that loom-memory can read. Returns its text and mode, or null when there is none. */
-function readEditable(file: string): { source: string; mode: number } | null {
-  let info
-  try {
-    info = lstatSync(file)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-    throw new WriteRefusedError(`${file} cannot be read; nothing was changed.`)
-  }
-  if (!info.isFile()) throw new WriteRefusedError(`${file} is not a regular file (a symlink?); it was left as it is.`)
-  if (info.size > PROJECT_FILE_MAX) throw new WriteRefusedError(`${file} is larger than loom-memory reads; it was left as it is.`)
-  try {
-    return { source: readFileSync(file, 'utf8'), mode: info.mode & 0o777 }
-  } catch {
-    throw new WriteRefusedError(`${file} cannot be read; nothing was changed.`)
-  }
-}
-
-/** Sets `graph` in `<workspace>/.loom.yml` with the yaml library, as loom-memory's
- * writeProjectGraph() does (comments and other keys kept, the value quoted where YAML needs it;
- * null writes "", personal memory). Only that file is written: never an ancestor's .loom.yml,
- * never through a symlink. When the workspace has no file of its own but a parent folder's
- * .loom.yml applies, the new file starts as a copy of that one, so the settings the workspace
- * inherited still apply there; the parent file is not changed. /loom-memory:switch instead edits
- * the nearest file wherever it is. Refused, leaving everything as it is, when loom-memory could
- * not read the result (a broken file, over 64 KiB) or when `graph` carries a YAML anchor that
- * another key reuses. Under loom-memory's capture.lock. */
-export async function writeWorkspaceGraph(home: string, workspace: string, graph: string | null): Promise<string> {
-  if (!isAbsolute(workspace)) throw new WriteRefusedError('The workspace path is not absolute.')
-  if (graph !== null && !GRAPH_SLUG.test(graph)) throw new WriteRefusedError('That is not a graph slug.')
-  const file = join(workspace, '.loom.yml')
-  return withCaptureLock(home, () => {
-    let own = readEditable(file)
-    let from = file
-    let mode = own?.mode ?? 0o644
-    if (!own) {
-      const inherited = resolveProject(workspace).file
-      if (inherited && inherited !== file) {
-        own = readEditable(inherited)
-        from = inherited
-      }
-    }
-    const source = own?.source ?? ''
-    const doc = parseDocument(source, { maxAliasCount: 20 })
-    if (doc.errors.length) throw new WriteRefusedError(`Repair ${from} before picking a graph; it was left as it is.`)
-    let value: unknown
-    try {
-      value = doc.toJS({ maxAliasCount: 20 }) ?? {}
-    } catch {
-      throw new WriteRefusedError(`Repair ${from} before picking a graph; it was left as it is.`)
-    }
-    if (typeof value !== 'object' || Array.isArray(value)) throw new WriteRefusedError(`${from} is not a mapping; it was left as it is.`)
-    const current = doc.get('graph', true) as { anchor?: string } | undefined
-    if (current && typeof current === 'object' && current.anchor) {
-      throw new WriteRefusedError(`${from} names its graph with a YAML anchor (&${current.anchor}); edit it by hand. Nothing was changed.`)
-    }
-    doc.set('graph', graph ?? '')
-    const text = doc.toString()
-    if (Buffer.byteLength(text) > PROJECT_FILE_MAX) {
-      throw new WriteRefusedError(`${file} would grow past the 64 KiB loom-memory reads; nothing was changed.`)
-    }
-    const temporary = `${file}.${randomUUID()}.tmp`
-    try {
-      writeFileSync(temporary, text, { flag: 'wx', mode })
-      renameSync(temporary, file)
-    } finally {
-      rmSync(temporary, { force: true })
-    }
-    return file
-  })
 }
 
 export interface Queue {

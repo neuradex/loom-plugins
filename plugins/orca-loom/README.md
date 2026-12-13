@@ -18,26 +18,29 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
 - **Graph pick** (setting `graphMode`):
   - `env` (default): an `agent.launch.before` hook starts new agents in that workspace with
     `LOOM_MEMORY_GRAPH=<slug>` (`""` = personal). loom-memory does not read it yet. The pick is
-    found by the id the launch carries; for an identity-keyed workspace (listed as
-    `identity:…`) Orca passes the raw worktree id `<repo id>::<path>`, which is matched to the
-    one listed row with that path (Orca 1.4.302's source; not yet seen on a real launch). With
-    no match, or two, the launch is left unchanged.
-  - `loom-yml`: writes `graph` into `<workspace>/.loom.yml` only, with the same `yaml` library
-    and output as loom-memory (comments kept, values quoted), under loom-memory's
-    `capture.lock`. When the workspace has no file of its own but a parent folder's
-    `.loom.yml` applies, the new file starts as a copy of it, so the inherited settings keep
-    applying there (the parent file is not changed; `/loom-memory:switch` would edit the
-    parent file itself). Refuses symlinks, broken files, a result over loom-memory's 64 KiB,
-    a `graph` value with a YAML anchor, and workspaces on another host.
+    found by the id the launch carries. For an identity-keyed workspace (listed as
+    `identity:…`), Orca passes the raw worktree id `<repo id>::<path>` and no host (Orca
+    1.4.302's source; not yet seen on a real launch). The pick is then used only when the
+    workspace list is complete, the id holds exactly one `::`, exactly one listed row on any
+    host has that path, and that row is identity-keyed and on this machine. Otherwise the
+    launch is left unchanged.
   - `off`.
-  A pick is stored only after it applied, and only for a graph Loom lists for this account.
-  It is kept with the account that made it (API URL and account id, nothing from the token)
-  and applies only while that account is signed in; a token-only sign-in with no account id
-  cannot pick.
+
+  A pick is stored only after it is checked, and only for a graph Loom lists for this account.
+  It is kept with the account that made it, as a SHA-256 of the API URL and account id (no URL,
+  nothing from the token), and applies only while that account is signed in. A token-only
+  sign-in with no account id cannot pick.
+- **No `.loom.yml` writing.** The panel shows which `.loom.yml` applies and its graph, read
+  only. An earlier version could write the workspace's `.loom.yml`. Review kept finding edge
+  cases in it: a private parent file copied with wider permissions, an account switch while
+  the write waited for loom-memory's lock, and symlinked folders that inherit different
+  parent files. It was removed. Choosing the graph belongs in loom-memory, which should read
+  `LOOM_MEMORY_GRAPH` when a session starts. An old `graphMode: loom-yml` setting now reads
+  as `off`.
 - `vendor/yaml.js` is the `yaml` package loom-memory uses, bundled by
   `scripts/build-orca-loom-vendor.mjs` (`npm run build`; CI checks it is current).
 - `tests/orca-loom-parity.test.ts` (repository root, run by CI) checks the rules copied from
-  loom-memory (`config.json` rules, queue key, `.loom.yml` reading and writing, the lock) against
+  loom-memory (`config.json` rules, API URL, queue key, `.loom.yml` reading) against
   loom-memory's own functions.
 
 ## Check locally

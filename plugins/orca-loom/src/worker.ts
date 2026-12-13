@@ -6,7 +6,6 @@
 // message below is a fixed sentence (at most with a file path or a slug in it).
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createHash } from 'node:crypto'
-import { join } from 'node:path'
 import {
   dataHome,
   fetchGraphs,
@@ -15,8 +14,6 @@ import {
   readEnrollment,
   readQueue,
   resolveProject,
-  writeWorkspaceGraph,
-  WriteRefusedError,
   type Graphs,
   type Secret
 } from './loom.ts'
@@ -31,7 +28,7 @@ const GRAPHS_TTL_MS = 5 * 60_000
 const POLL_MS = 60_000
 
 type Mode = LoomStatus['graphMode']
-type Picked = { applied: 'none' | 'env' | 'loom-yml'; file?: string; message: string; status: LoomStatus }
+type Picked = { applied: 'none' | 'env'; message: string; status: LoomStatus }
 type Workspace = NonNullable<LoomStatus['workspace']>
 
 /** Storage key of the pick for one workspace, by the id workspace.list gives it. Its value is
@@ -39,11 +36,13 @@ type Workspace = NonNullable<LoomStatus['workspace']>
  * it, and `account` (see accountOf) is who picked it. */
 export const pickKey = (workspaceId: string) => `pick:${workspaceId}`
 
-/** Which Loom account a pick belongs to: the API URL and the account id, nothing derived from
- * the token. null for an enrollment with no account id (an old token-only one): it cannot pick,
- * since its picks could not be told apart from another such account's. */
+/** Which Loom account a pick belongs to: a SHA-256 of the API URL and the account id, so
+ * storage holds neither (a URL can carry a gateway credential in its path) and nothing
+ * derived from the token. null for an enrollment with no account id (an old token-only one):
+ * it cannot pick, since its picks could not be told apart from another such account's. */
 function accountOf(secret: Secret | null): string | null {
-  return secret?.userId ? JSON.stringify([secret.url, secret.userId]) : null
+  if (!secret?.userId) return null
+  return createHash('sha256').update(JSON.stringify(['loom-orca pick account', secret.url, secret.userId])).digest('hex')
 }
 
 /** The stored pick, only when it is well formed and was made by `account`. */
@@ -65,15 +64,20 @@ function currentAccount(): string | null {
 
 type Row = { id: string; name: string; path: string; hostId: string | null }
 
-/** The workspace.list row a launch belongs to. Orca gives launches the raw worktree id
- * (`<repo id>::<path>`, Orca 1.4.302), which is also the listed id unless the workspace is
- * identity-keyed (`identity:<key>`); then the row is the one whose path ends the raw id. Only
- * an exact id, or exactly one row by path: never a guess between two. */
-export function launchRow(rows: Row[], launchId: string): Row | null {
-  const exact = rows.find((r) => r.id === launchId)
-  if (exact) return exact
-  const byPath = rows.filter((r) => r.path && launchId.endsWith(`::${r.path}`))
-  return byPath.length === 1 ? byPath[0]! : null
+/** The identity-keyed workspace.list row a launch belongs to, or null. Orca gives launches the
+ * raw worktree id (`<repo id>::<path>`, Orca 1.4.302) and no host; the list names an
+ * identity-keyed workspace `identity:<key>`. The row is used only when nothing is in doubt:
+ * the list is complete, the raw id holds exactly one `::`, exactly one row anywhere has that
+ * path, and that row is identity-keyed and on this machine. Anything else: null, and the
+ * launch is left unchanged. */
+export function launchRow(list: { workspaces: Row[]; truncated: boolean }, launchId: string): Row | null {
+  if (list.truncated) return null
+  const parts = launchId.split('::')
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null
+  const same = list.workspaces.filter((r) => r.path === parts[1])
+  if (same.length !== 1) return null
+  const row = same[0]!
+  return row.id.startsWith('identity:') && isLocal(row) ? row : null
 }
 
 /** A path Orca's desktop worker can read: the workspace is on this machine. */
@@ -111,8 +115,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function mode(): Promise<Mode> {
+    // Only env and off: the plugin never writes .loom.yml (see README). An old `loom-yml`
+    // value is read as off, so nothing changes behind the user's back.
     const value = await setting<string>('graphMode', 'env')
-    return value === 'off' || value === 'loom-yml' ? value : 'env'
+    return value === 'off' || value === 'loom-yml' ? 'off' : 'env'
   }
 
   async function loginUrl(): Promise<string> {
@@ -215,7 +221,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       destination,
       picked,
       graphMode,
-      writeTarget: graphMode === 'loom-yml' && workspace?.local && workspace.path ? join(workspace.path, '.loom.yml') : null,
       graphs: listed?.graphs ?? null,
       graphsError,
       queue: await readQueue(home, secret, enrollment.graph, destination.known ? destination.graph : undefined)
@@ -261,8 +266,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       await orca.storage.delete(pickKey(workspace.id))
       return { applied: 'none', message: 'The pick for this workspace was cleared.', status: await status() }
     }
-    const how = await mode()
-    if (how === 'off') return refuse("Graph selection is off in this plugin's settings; nothing was changed.")
+    if ((await mode()) === 'off') return refuse("Graph selection is off in this plugin's settings; nothing was changed.")
     if (graph !== null && !GRAPH_SLUG.test(graph)) return refuse('That is not a graph slug; nothing was changed.')
     // Only a graph Loom lists for the signed-in account, checked against a fresh-enough list.
     const { secret, enrollment } = readEnrollment(dataHome())
@@ -280,37 +284,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       return now.enrollment.connection === 'connected' && accountOf(now.secret) === account
     }
     if (!still()) return refuse('The Loom sign-in changed while the graph list loaded; nothing was changed.')
-    let file: string | undefined
-    if (how === 'loom-yml') {
-      if (!workspace.local || !workspace.path) {
-        return refuse('This workspace is not on this machine, so its .loom.yml cannot be written from here; nothing was changed.')
-      }
-      try {
-        file = await writeWorkspaceGraph(dataHome(), workspace.path, graph)
-      } catch (error) {
-        // loom.ts's own sentences (a path at most); anything else gets a fixed one.
-        return refuse(error instanceof WriteRefusedError ? error.message : '.loom.yml could not be written; nothing was changed.')
-      }
-      orca.log('wrote the graph to a workspace .loom.yml')
-    }
-    if (!still()) {
-      return refuse(
-        file
-          ? `Wrote ${file}, but the Loom sign-in changed meanwhile, so the pick was not kept for launches.`
-          : 'The Loom sign-in changed meanwhile; nothing was changed.'
-      )
-    }
-    // Stored only once it applied, so a refused pick never reaches a later launch.
+    // Stored only once it is checked, so a refused pick never reaches a later launch.
     await orca.storage.set(pickKey(workspace.id), { graph, account })
-    const label = graph ?? 'personal memory'
-    if (file) {
-      return {
-        applied: 'loom-yml',
-        file,
-        message: `Wrote ${file}. New agent sessions here capture to ${label}; running sessions keep the graph they started with.`,
-        status: await status()
-      }
-    }
     return {
       applied: 'env',
       message: `New agents in this workspace should start with ${GRAPH_ENV}=${graph ?? ''} (not yet checked on a real Orca launch). loom-memory does not read it yet, so capture is unchanged.`,
@@ -330,7 +305,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!account) return next(event)
       pick = storedPick(await orca.storage.get(pickKey(event.workspaceId)), account)
       if (!pick) {
-        const row = launchRow((await orca.host.call('workspace.list', {})).workspaces, event.workspaceId)
+        const row = launchRow(await orca.host.call('workspace.list', {}), event.workspaceId)
         if (row && row.id !== event.workspaceId) pick = storedPick(await orca.storage.get(pickKey(row.id)), account)
       }
     } catch {

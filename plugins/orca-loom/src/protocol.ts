@@ -29,7 +29,8 @@ declare global {
       /** False when the workspace is on another host (SSH, WSL, runtime:) or not listed. */
       local: boolean
     } | null
-    /** Nearest .loom.yml at or above the workspace, as loom-memory finds it. */
+    /** Nearest .loom.yml at or above the workspace, as loom-memory finds it. Shown only; the
+     * plugin never writes it. */
     loomYml: { file: string | null; graph: string | null; error?: string } | null
     /** Where new sessions in this workspace capture, when it can be known from here. */
     destination:
@@ -37,9 +38,7 @@ declare global {
       | { known: false; reason: string }
     /** The graph picked in this panel for this workspace (null graph = personal memory). */
     picked: { graph: string | null } | null
-    graphMode: 'off' | 'env' | 'loom-yml'
-    /** The file the loom-yml mode would write: always `<workspace>/.loom.yml`. */
-    writeTarget: string | null
+    graphMode: 'off' | 'env'
     graphs: { slug: string | null; label: string; isOrgDefault: boolean }[] | null
     /** Why `graphs` is missing: a fixed sentence, never server text. */
     graphsError: string | null
@@ -55,7 +54,7 @@ declare module 'orca' {
      * focus has moved since. `clear` forgets the pick. */
     'loom.pickGraph': {
       input: { workspaceId: string; graph: string | null; clear?: boolean }
-      output: { applied: 'none' | 'env' | 'loom-yml'; file?: string; message: string; status: LoomStatus }
+      output: { applied: 'none' | 'env'; message: string; status: LoomStatus }
     }
   }
   interface PluginPanelEvents {
