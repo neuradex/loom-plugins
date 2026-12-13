@@ -124,9 +124,9 @@ export function compactCandidateLine(line: string, snippetChars = RECALL_SNIPPET
 	const before = (name: string) => { const m = attrMatch(attrs, name); return !m || m.index + m[0].length <= tag!.start; };
 	const trusted = tag && tag.role === role && before("id") && before("role") && before("date") && (attr(attrs, "date") !== undefined || before("last"));
 	const label = trusted ? speakerName(decodeLabel(tag.label)).trim() : "";
-	// ` · ` ends a card's header, so a · the speaker would set off with spaces prints
-	// as a look-alike.
-	const speaker = label ? labelledSpeaker(label, speakerName(role!)).replace(/(^|\s)·(?=\s|$)/g, "$1・") : role;
+	// ` · ` ends a card's header, so every · in a labelled speaker prints as a
+	// look-alike.
+	const speaker = label ? labelledSpeaker(label, speakerName(role!)).replace(/·/g, "・") : role;
 	return { ref, line: `${[ref, kind, speaker, date].filter(Boolean).join(" ")} · ${snippet(text, snippetChars)}` };
 }
 

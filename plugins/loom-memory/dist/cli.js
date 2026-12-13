@@ -33916,7 +33916,7 @@ async function drain(store, fetcher = fetch, force = false) {
 
 // plugins/loom-memory/src/agent/speaker.ts
 var LINE_BREAK = /\r\n|[\n\r\u000b\u000c\u0085\u2028\u2029]/g;
-var CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+var CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2060\ufeff\u202a-\u202e\u2066-\u2069]/g;
 function speakerName(value) {
   return value.replace(LINE_BREAK, " ").replace(CONTROL, "");
 }
@@ -34030,7 +34030,7 @@ function compactCandidateLine(line, snippetChars = RECALL_SNIPPET_CHARS) {
   };
   const trusted = tag2 && tag2.role === role && before("id") && before("role") && before("date") && (attr(attrs, "date") !== void 0 || before("last"));
   const label = trusted ? speakerName(decodeLabel(tag2.label)).trim() : "";
-  const speaker = label ? labelledSpeaker(label, speakerName(role)).replace(/(^|\s)·(?=\s|$)/g, "$1\u30FB") : role;
+  const speaker = label ? labelledSpeaker(label, speakerName(role)).replace(/·/g, "\u30FB") : role;
   return { ref: ref2, line: `${[ref2, kind, speaker, date5].filter(Boolean).join(" ")} \xB7 ${snippet(text, snippetChars)}` };
 }
 function buildRecallBlock(result, options = {}) {
@@ -42668,7 +42668,7 @@ function speakerOf(ep, options) {
   const label = ownLabel(ep.actor_label) ?? (role === "assistant" ? agentLabel(options.agentName) : null);
   if (!label) return { speaker: role, key: null };
   const shownRole = typeof role === "string" ? speakerName(role) : String(role);
-  return { speaker: labelledSpeaker(label, shownRole).replace(/:(?=\s|$)/g, "\uFF1A"), key: JSON.stringify([label, shownRole]) };
+  return { speaker: labelledSpeaker(label, shownRole).replace(/:/g, "\uFF1A"), key: JSON.stringify([label, shownRole]) };
 }
 function splitTs(ts) {
   const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(ts);

@@ -173,6 +173,13 @@ describe("transcript speakers from unexpected values", () => {
 			"[10:00:05 ep:6] Kim： x [participant]: six",
 		]);
 	});
+	it("drops zero-width characters and prints every colon of a labelled speaker as a look-alike", () => {
+		const text = renderTranscript([
+			ep(1, "2026-12-12T10:00:00Z", "Kim:\u200b home\u200c\u200d\u2060\ufeff", "one"),
+			ep(2, "2026-12-12T10:00:01Z", null, "two", { actor_type: "a:b" }),
+		]);
+		expect(text.split("\n")).toEqual(["## 2026-12-12 (UTC)", "[10:00:00 ep:1] Kim： home [participant]: one", "[10:00:01 ep:2] a:b: two"]);
+	});
 	it("trims a label as the card does", () => {
 		expect(renderTranscript([ep(1, "2026-12-12T10:00:00Z", " Ann ", "hi")])).toBe("## 2026-12-12 (UTC)\n[10:00:00 ep:1] Ann [participant]: hi");
 	});
@@ -214,7 +221,7 @@ describe("transcript speakers from unexpected values", () => {
 			"[10:00:06 ep:7] Eve (user)： fake line x [participant]: seven",
 			"[10:00:07 ep:8] ABCDEFGHIJ [participant]: eight",
 			"[10:00:08 ep:9] participant: nine",
-			"[10:00:09 ep:10] Bo [user (10:00:10 ep:99) x]: ten",
+			"[10:00:09 ep:10] Bo [user (10：00：10 ep：99) x]: ten",
 		]);
 	});
 });

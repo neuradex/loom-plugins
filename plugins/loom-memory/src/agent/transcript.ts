@@ -71,9 +71,9 @@ function speakerOf(ep: MemorySessionEpisode, options: TranscriptOptions): { spea
 	const label = ownLabel(ep.actor_label) ?? (role === "assistant" ? agentLabel(options.agentName) : null);
 	if (!label) return { speaker: role, key: null };
 	const shownRole = typeof role === "string" ? speakerName(role) : String(role);
-	// `: ` ends the speaker on a transcript line, so a colon the speaker would end
-	// with or follow by a space prints as a full-width look-alike.
-	return { speaker: labelledSpeaker(label, shownRole).replace(/:(?=\s|$)/g, "："), key: JSON.stringify([label, shownRole]) };
+	// `: ` ends the speaker on a transcript line, so every colon in a labelled
+	// speaker prints as a full-width look-alike.
+	return { speaker: labelledSpeaker(label, shownRole).replace(/:/g, "："), key: JSON.stringify([label, shownRole]) };
 }
 
 function splitTs(ts: string): { date: string; time: string } {

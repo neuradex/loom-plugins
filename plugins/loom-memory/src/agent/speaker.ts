@@ -3,11 +3,11 @@
  * The name comes from the server (an episode's actor_label, a session's agent name)
  * and ultimately from a harness or a person's display name, so it is printed as it
  * is, with only what would break the line taken out: a line break becomes a space,
- * and other control characters (C0, C1) and bidirectional controls and marks are
- * dropped. */
+ * and other control characters (C0, C1), bidirectional controls and marks, and
+ * zero-width characters (U+200B-200D, U+2060, U+FEFF) are dropped. */
 const LINE_BREAK = /\r\n|[\n\r\u000b\u000c\u0085\u2028\u2029]/g;
 // eslint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2060\ufeff\u202a-\u202e\u2066-\u2069]/g;
 
 export function speakerName(value: string): string {
 	return value.replace(LINE_BREAK, " ").replace(CONTROL, "");
