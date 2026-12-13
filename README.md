@@ -97,6 +97,24 @@ http://127.0.0.1:<port>/login/<secret>`, and the same link is in `memory_status`
 `/loom-memory:graph` and every tool refusal. Opening it and signing in is all it takes: capture
 and recall start by themselves in the running session.
 
+Claude Code shows a SessionStart hook's `systemMessage` under its banner (`SessionStart:startup
+says: …`) and a UserPromptSubmit one above the reply. The hook waits up to 8 seconds for the
+login listener it starts. A first start can be slow (a cold Node start of the bundle, macOS
+scanning a new process, a fresh home), so the hook keeps waiting while the process it spawned is
+still alive. Before, it gave up after 2 seconds if `login.json` was not written yet, and the
+session then started with no link line at all, only the host's "MCP server needs authentication"
+notice. If the link still is not ready at session start, or it changed since, the first prompt
+shows it, once per session and link (`login-notice.json` keeps a digest per session, never the
+link).
+
+That host notice is about the remote `loom` server, which Claude Code connects to by itself.
+Its `.mcp.json` entry now has a `headersHelper` (`cli.js mcp-headers`) that gives Claude Code the
+plugin's own credential, a token Loom issued for its MCP endpoint. It gives it only for exactly
+the enrolled Loom's `/mcp` URL (`CLAUDE_CODE_MCP_SERVER_URL`), and never on any error. Once the
+plugin is signed in, `loom` connects with no second login: from the next session, or right away
+after Reconnect in `/mcp`. Before sign-in the notice remains, and the login line says the plugin
+sign-in clears it. Codex, which has no `headersHelper`, keeps its own login for `loom`.
+
 The plugin runs the OAuth itself, as a public client of Loom's existing authorization server
 (Dynamic Client Registration, authorization code with S256 PKCE, `resource` set to the MCP
 endpoint). A small detached listener on `127.0.0.1` serves every session on the machine. Its

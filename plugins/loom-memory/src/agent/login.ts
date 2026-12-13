@@ -144,11 +144,13 @@ const isConnected = (config: Awaited<ReturnType<typeof currentEnrollment>> | und
 const linkOf = (login: LoginFile): LoginLink => ({ url: loopback(login.port, `${LOGIN_PATH}/${login.key}`), port: login.port, expiresAt: login.expiresAt });
 
 /** A child process that keeps the loopback listener open after the caller exits. */
-export function detachedListener(cliPath: string): () => void {
+export function detachedListener(cliPath: string): () => number | undefined {
 	return () => {
 		const child = spawn(process.execPath, [cliPath, "login-listener"], { detached: true, stdio: "ignore", env: process.env, windowsHide: true });
 		child.on("error", () => { /* No link this time; the /mcp path still works. */ });
 		child.unref();
+		// Its pid: a caller keeps waiting while it is still starting.
+		return child.pid;
 	};
 }
 
@@ -158,12 +160,12 @@ export function detachedListener(cliPath: string): () => void {
  * replaced under it by another session asking. Undefined when no listener can be
  * started within `waitMs`.
  */
-export async function loginLink(home = dataHome(), options: { launch?: (() => void) | undefined; waitMs?: number | undefined } = {}): Promise<LoginLink | undefined> {
+export async function loginLink(home = dataHome(), options: { launch?: (() => number | undefined | void) | undefined; waitMs?: number | undefined } = {}): Promise<LoginLink | undefined> {
 	const existing = await readLogin(home);
 	const live = existing && await probe(existing, true);
 	if (live) return linkOf(live);
 	if (!options.launch) return undefined;
-	options.launch();
+	const child = options.launch();
 	const started = Date.now();
 	const deadline = started + (options.waitMs ?? 5_000);
 	while (Date.now() < deadline) {
@@ -171,8 +173,11 @@ export async function loginLink(home = dataHome(), options: { launch?: (() => vo
 		const login = await readLogin(home);
 		const ready = login && await probe(login, true);
 		if (ready) return linkOf(ready);
-		// The listener publishes right after binding; one that has not by now could not start.
-		if (Date.now() - started > 2_000 && !(login && pidAlive(login.pid))) return undefined;
+		// The listener publishes right after binding. A cold start (a first run, a slow
+		// disk, macOS scanning a new process) can take seconds, so the wait goes on while
+		// the process just started, or the one login.json names, is alive; only when
+		// neither is does it end early.
+		if (Date.now() - started > 2_000 && !(login && pidAlive(login.pid)) && !(typeof child === "number" && pidAlive(child))) return undefined;
 	}
 	return undefined;
 }
@@ -591,4 +596,5 @@ export function loginGuidance(given: LoginLink | undefined, cliPath?: string): s
 
 /** The one line shown to the person. */
 export const loginLine = (link: LoginLink) => shown(link)
-	? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent)` : "Loom memory is off until you sign in: ask the agent for a login link.";
+	? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent). This also signs in the \`loom\` server that /mcp lists as needing authentication, from the next session or after Reconnect in /mcp.`
+	: "Loom memory is off until you sign in: ask the agent for a login link.";

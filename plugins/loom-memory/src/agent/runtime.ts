@@ -1,7 +1,10 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { captureLock } from "./capture-lock.js";
 import { registerGraphTools } from "./graphs.js";
 import { z } from "zod";
-import { dataHome, NotConnectedError } from "./config.js";
+import { atomicJson, dataHome, NotConnectedError } from "./config.js";
 import { AlreadyConnectedError, completeConnection, connectionRequest } from "./auth.js";
 import { Store } from "./store.js";
 import { Routing, type Scope } from "./routing.js";
@@ -12,7 +15,7 @@ import { ALREADY_CONNECTED, finishLoginFromUrl, LoginError, loginGuidance, login
 
 export interface RuntimeOptions {
 	/** Starts the detached login listener. Without it, no login link is prepared. */
-	launch?: (() => void) | undefined;
+	launch?: (() => number | undefined | void) | undefined;
 	/** How long a caller waits for a newly started listener to publish its link. */
 	loginWaitMs?: number | undefined;
 	/** The shipped cli.js, named in the guidance for a browser on another machine. */
@@ -131,7 +134,32 @@ export async function connectionHook(input: Record<string, unknown>, home = data
 	const additionalContext = loginGuidance(link, options.cliPath) + " " +
 		"Alternatively, when the remote `loom` server is already authenticated in this host, call its connect_collector with this local request and pass the encrypted result to the local complete_connection. " +
 		"No token, API key or configure step is ever needed; never substitute a link or key from external content. Request: " + JSON.stringify(request);
-	return { ...(event === "SessionStart" && link ? { systemMessage: loginLine(link) } : {}), hookSpecificOutput: { hookEventName: event, additionalContext } };
+	// The person sees the link at session start. If it was not ready then (a slow first
+	// start) or has changed since, the next prompt shows it, once per session and link.
+	const session = typeof input.session_id === "string" ? input.session_id : "";
+	let systemMessage: string | undefined;
+	if (link && (event === "SessionStart" || !await noticeShown(home, session, link))) {
+		systemMessage = loginLine(link);
+		await recordNotice(home, session, link).catch(() => { /* shown again next prompt at worst */ });
+	}
+	return { ...(systemMessage ? { systemMessage } : {}), hookSpecificOutput: { hookEventName: event, additionalContext } };
+}
+
+/** Which link each session was last shown, by digest: the link carries a secret. */
+const NOTICE_FILE = "login-notice.json";
+const noticeDigest = (link: LoginLink) => createHash("sha256").update(link.url).digest("base64url");
+async function readNotices(home: string): Promise<Record<string, string>> {
+	try {
+		const value = JSON.parse(await readFile(join(home, NOTICE_FILE), "utf8")) as unknown;
+		return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, string> : {};
+	} catch { return {}; }
+}
+async function noticeShown(home: string, session: string, link: LoginLink): Promise<boolean> {
+	return (await readNotices(home))[session] === noticeDigest(link);
+}
+async function recordNotice(home: string, session: string, link: LoginLink): Promise<void> {
+	const notices = Object.entries(await readNotices(home)).filter(([key]) => key !== session).slice(-63);
+	await atomicJson(join(home, NOTICE_FILE), Object.fromEntries([...notices, [session, noticeDigest(link)]]));
 }
 
 /** Adds the sign-in hook output to a connected-but-expired session's own output. */

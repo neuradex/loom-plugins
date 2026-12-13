@@ -3,13 +3,14 @@ import { createServer, request as httpRequest, type Server } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SignJWT } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { credentialRedactor, readConfig, retireLoginKeys, saveConfig } from "../src/agent/config.js";
-import { enroll } from "../src/agent/auth.js";
+import { enroll, mcpHeaders } from "../src/agent/auth.js";
 import { Redactor } from "../src/agent/redact.js";
 import { ALREADY_CONNECTED, CLIENT_FILE, directLoginLink, finishLoginFromUrl, LOGIN_FILE, loginGuidance, loginLink, runLoginListener, shellQuote } from "../src/agent/login.js";
 import { connectionHook, createRuntime, mergeHookOutput } from "../src/agent/runtime.js";
@@ -850,5 +851,53 @@ describe("the plugin's own browser login", () => {
 		await retireLoginKeys(home, giving);
 		const retired = (JSON.parse(await readFile(join(home, "retired-credentials.json"), "utf8")) as Array<{ value: string }>).map(entry => entry.value);
 		expect(retired).toEqual(expect.arrayContaining([...giving, "credential-retired-earlier"]));
+	});
+
+	it("keeps waiting for a listener that is still starting, instead of giving up after two seconds", async () => {
+		const { home, listeners } = await setup();
+		const slowStart = (pid: boolean) => () => {
+			// A cold start: the process is up, but publishes its link only after 3 seconds.
+			const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 6000)"], { stdio: "ignore" });
+			cleanup.push(() => child.kill());
+			setTimeout(() => listeners.push(runLoginListener(home)), 3_000);
+			return pid ? child.pid : undefined;
+		};
+		// Without the new process's pid the wait ends early, as before.
+		const began = Date.now();
+		expect(await loginLink(home, { launch: slowStart(false), waitMs: 8_000 })).toBeUndefined();
+		expect(Date.now() - began).toBeLessThan(3_000);
+		await new Promise(resolve => setTimeout(resolve, 1_500));
+		await rm(join(home, LOGIN_FILE), { force: true }); await Promise.allSettled(listeners.splice(0));
+		const link = await loginLink(home, { launch: slowStart(true), waitMs: 8_000 });
+		expect(link?.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/login\//);
+	}, 20_000);
+
+	it("shows the link on the first prompt when session start could not, once per session and link", async () => {
+		const { home, launch } = await setup();
+		const start = await connectionHook({ hook_event_name: "SessionStart", session_id: "s1" }, home, { launch: () => undefined, loginWaitMs: 300 });
+		expect(start.systemMessage).toBeUndefined();
+		const first = await connectionHook({ hook_event_name: "UserPromptSubmit", session_id: "s1" }, home, { launch });
+		expect(first.systemMessage).toMatch(/^Loom memory is off until you sign in: http:\/\/127\.0\.0\.1:\d+\/login\//);
+		expect(first.systemMessage).toContain("/mcp");
+		expect((await connectionHook({ hook_event_name: "UserPromptSubmit", session_id: "s1" }, home, { launch })).systemMessage).toBeUndefined();
+		expect((await connectionHook({ hook_event_name: "UserPromptSubmit", session_id: "s2" }, home, { launch })).systemMessage).toBeDefined();
+		expect((await connectionHook({ hook_event_name: "SessionStart", session_id: "s1" }, home, { launch })).systemMessage).toBeDefined();
+		// The record keeps no part of the link's secret.
+		const key = new URL(String(first.systemMessage).match(/sign in: (\S+)/)![1]!).pathname.split("/")[2]!;
+		expect(await readFile(join(home, "login-notice.json"), "utf8")).not.toContain(key);
+	});
+
+	it("lets the host's remote loom server use the plugin's sign-in, only for the enrolled Loom's MCP endpoint", async () => {
+		const { home, fake } = await setup();
+		expect(await mcpHeaders(home, `${fake.url}/mcp`)).toEqual({});
+		const token = await sign();
+		await saveConfig({ token, userId: USER_ID, url: fake.url, oauth: { refreshToken: "r", expiresAt: Date.now() + 3_600_000 } }, home);
+		expect(await mcpHeaders(home, `${fake.url}/mcp`)).toEqual({ Authorization: `Bearer ${token}` });
+		expect(await mcpHeaders(home, `${fake.url}/mcp/`)).toEqual({ Authorization: `Bearer ${token}` });
+		for (const other of [undefined, "https://evil.example/mcp", `${fake.url}/other`, `${fake.url}/mcp?x=1`]) expect(await mcpHeaders(home, other)).toEqual({});
+		await saveConfig({ token, userId: USER_ID, url: fake.url, oauth: { refreshToken: "r", expiresAt: Date.now() + 3_600_000, needsReconnect: true } }, home);
+		expect(await mcpHeaders(home, `${fake.url}/mcp`)).toEqual({});
+		await saveConfig({ token: "legacy-static", url: fake.url }, home);
+		expect(await mcpHeaders(home, `${fake.url}/mcp`)).toEqual({});
 	});
 });

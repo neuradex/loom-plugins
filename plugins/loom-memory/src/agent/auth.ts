@@ -168,3 +168,21 @@ export async function accessToken(home: string, current: Config, fetcher = fetch
 		await saveConfig(updated, home); Object.assign(current, { ...updated, graph: current.graph }); return updated.token;
 	});
 }
+
+/**
+ * Headers for the host's own connection to the remote `loom` MCP server (its
+ * headersHelper), so that server uses the plugin's sign-in instead of asking for a
+ * second one. Only the plugin's OAuth credential, whose token is issued for Loom's MCP
+ * endpoint, and only when the host names exactly that endpoint of the enrolled Loom.
+ * Anything else, any error included, gives no header: the host then falls back to
+ * its own MCP login.
+ */
+export async function mcpHeaders(home: string, serverUrl: string | undefined, fetcher = fetch): Promise<Record<string, string>> {
+	try {
+		const config = await readConfig(home);
+		if (!config.oauth || config.oauth.needsReconnect || !serverUrl) return {};
+		const trim = (url: string) => url.replace(/\/+$/, "");
+		if (trim(serverUrl) !== `${trim(config.url)}/mcp`) return {};
+		return { Authorization: `Bearer ${await accessToken(home, config, fetcher)}` };
+	} catch { return {}; }
+}
