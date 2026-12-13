@@ -5,7 +5,7 @@ import { captureLock } from "./capture-lock.js";
 import { registerGraphTools } from "./graphs.js";
 import { z } from "zod";
 import { dataHome, NotConnectedError } from "./config.js";
-import { AlreadyConnectedError, AuthBusyError, AuthLockFaultError, completeConnection, connectionRequest } from "./auth.js";
+import { AlreadyConnectedError, AuthBusyError, AuthLockFaultError, AuthLockReleaseError, completeConnection, connectionRequest } from "./auth.js";
 import { Store } from "./store.js";
 import { Routing, RoutingError, type Scope } from "./routing.js";
 import { readSettings } from "./settings.js";
@@ -46,9 +46,14 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 	/** The host path's input. Only a lock held elsewhere (a refresh) is worth retrying soon;
 	 * a data directory that cannot be written, something else at connection.json or a key
 	 * that cannot be generated fails the same way every time, and is said to. */
-	async function prepareRequest(lockWaitMs?: number): Promise<{ request: unknown } | { request: null; request_error: string }> {
+	async function prepareRequest(lockWaitMs?: number): Promise<{ request: unknown; request_note?: string } | { request: null; request_error: string }> {
 		try { return { request: await connectionRequest(home, lockWaitMs) }; }
 		catch (error) {
+			// The request was prepared and saved (connection.json); only releasing the auth
+			// lock failed, which the next attempt recovers from. It is passed on as prepared.
+			const prepared = preparedDespiteRelease(error);
+			if (prepared) return { request: prepared, request_note: releaseNote(error as AuthLockReleaseError) };
+			if (error instanceof AuthLockReleaseError) return { request: null, request_error: `The connect_collector request could not be returned: ${error.message} Read memory_status again shortly for it.` };
 			if (error instanceof AuthBusyError) return { request: null, request_error: "The connect_collector request could not be prepared because Loom authentication is busy; read memory_status again shortly for it." };
 			if (error instanceof AuthLockFaultError) return { request: null, request_error: `The connect_collector request could not be prepared: ${error.message} Retrying will not help until that is fixed.` };
 			return { request: null, request_error: `The connect_collector request could not be prepared: Loom's local data directory (${home}) could not be written, or a sign-in key could not be generated. Retrying will not help until that is fixed: check that the directory and its connection.json are writable files the current user owns.` };
@@ -156,6 +161,7 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 			await completeConnection(encrypted!, home, fetcher);
 		} catch (error) {
 			if (error instanceof AlreadyConnectedError) return { isError: true, content: [{ type: "text" as const, text: error.message }] };
+			if (error instanceof AuthLockReleaseError) return { isError: true, content: [{ type: "text" as const, text: `The Loom credential was verified and saved, but ${error.message} Read memory_status to confirm the sign-in; do not call connect_collector again.` }] };
 			// Crypto/validation errors can embed key material. Never return them.
 			return { isError: true, content: [{ type: "text" as const, text: "Connection could not be completed. Read memory_status, call the authenticated Loom connect_collector with its request, and pass the fresh encrypted result here. Existing capture queues are retained." }] };
 		}
@@ -187,7 +193,8 @@ export async function connectionHook(input: Record<string, unknown>, home = data
 	try { link = await loginLink(home, { launch: options.launch, waitMs }); } catch { /* the hand-off path below still works */ }
 	// Another process may hold the auth lock (a refresh): the hook does not wait past its
 	// deadline for it; the request is then left to memory_status.
-	const request = await connectionRequest(home, Math.max(200, Math.min(2_000, left() - 500))).catch(() => undefined);
+	const request = await connectionRequest(home, Math.max(200, Math.min(2_000, left() - 500)))
+		.catch((error: unknown) => preparedDespiteRelease(error));
 	// The guidance names a request only when one was prepared: without a link, loginGuidance
 	// already gives the host path and says to wait for memory_status's request.
 	const hostPath = request ? "call its connect_collector with this local request and pass the encrypted result to the local complete_connection."
@@ -202,6 +209,19 @@ export async function connectionHook(input: Record<string, unknown>, home = data
 	let systemMessage: string | undefined;
 	if (link && await claimNotice(home, session, link)) systemMessage = loginLine(link);
 	return { ...(systemMessage ? { systemMessage } : {}), hookSpecificOutput: { hookEventName: event, additionalContext } };
+}
+
+/** The connect_collector request an AuthLockReleaseError carries: connectionRequest saved
+ * it to connection.json before the lock's release failed, so it is a prepared request. */
+function preparedDespiteRelease(error: unknown): { nonce: string; public_key: unknown } | undefined {
+	if (!(error instanceof AuthLockReleaseError)) return undefined;
+	const result = error.result as { nonce?: unknown; public_key?: unknown } | undefined;
+	return result && typeof result.nonce === "string" && result.public_key ? { nonce: result.nonce, public_key: result.public_key } : undefined;
+}
+function releaseNote(error: AuthLockReleaseError): string {
+	return `The connect_collector request was prepared and saved, but Loom's authentication lock could not be released (another process held its guard busy, or the guard could not be opened). ${error.marked
+		? "It is marked released, so the next attempt (complete_connection or memory_status) takes it over at once."
+		: "It is reclaimed after 30 s; if complete_connection then reports authentication busy, retry it shortly."} The data directory is not at fault.`;
 }
 
 /** Which links each session was shown: one empty marker per session and link, named by

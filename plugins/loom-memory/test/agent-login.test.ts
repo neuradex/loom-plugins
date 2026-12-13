@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,7 @@ import { SignJWT } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { credentialRedactor, readConfig, retireLoginKeys, saveConfig } from "../src/agent/config.js";
-import { enroll } from "../src/agent/auth.js";
+import { AuthLockReleaseError, enroll } from "../src/agent/auth.js";
 import { Redactor } from "../src/agent/redact.js";
 import { ALREADY_CONNECTED, CLIENT_FILE, directLoginLink, finishLoginFromUrl, LOGIN_FILE, loginGuidance, loginLink, runLoginListener, shellQuote } from "../src/agent/login.js";
 import { connectionHook, createRuntime, mergeHookOutput } from "../src/agent/runtime.js";
@@ -716,6 +717,30 @@ describe("the plugin's own browser login", () => {
 		await enroll(home, { access_token: await sign(), refresh_token: "saved", expires_in: 3600, scope: "memory:read memory:write" }, USER_ID, fetch, fake.url);
 		expect((await readConfig(home)).oauth?.refreshToken).toBe("saved");
 	});
+
+	it("reports a saved enrollment as saved when its lock could not be released but is marked released", async () => {
+		const { home, fake } = await setup();
+		// Another process holds auth.guard for the whole release wait.
+		const other = new DatabaseSync(join(home, "auth.guard")); other.exec("BEGIN IMMEDIATE");
+		cleanup.push(() => { other.exec("ROLLBACK"); other.close(); });
+		await enroll(home, { access_token: await sign(), refresh_token: "saved", expires_in: 3600, scope: "memory:read memory:write" }, USER_ID, fetch, fake.url);
+		expect((await readConfig(home)).oauth?.refreshToken).toBe("saved");
+	}, 10_000);
+
+	it.skipIf(process.getuid?.() === 0)("does not report success when the lock could neither be released nor marked released", async () => {
+		const { home, fake } = await setup();
+		const other = new DatabaseSync(join(home, "auth.guard")); other.exec("BEGIN IMMEDIATE");
+		cleanup.push(() => { other.exec("ROLLBACK"); other.close(); });
+		// The lock directory turns read-only as soon as it is taken: no marker can be written.
+		const lock = join(home, "auth.lock");
+		const watch = setInterval(() => { if (existsSync(lock)) { chmodSync(lock, 0o500); clearInterval(watch); } }, 1);
+		cleanup.push(() => { clearInterval(watch); if (existsSync(lock)) chmodSync(lock, 0o700); });
+		const refused = enroll(home, { access_token: await sign(), refresh_token: "saved", expires_in: 3600, scope: "memory:read memory:write" }, USER_ID, fetch, fake.url);
+		await expect(refused).rejects.toBeInstanceOf(AuthLockReleaseError);
+		await expect(refused).rejects.toMatchObject({ marked: false });
+		// The credential itself stays saved.
+		expect((await readConfig(home)).oauth?.refreshToken).toBe("saved");
+	}, 10_000);
 
 	it("scrubs sign-in addresses written with JSON unicode escapes", () => {
 		const redactor = new Redactor([]);

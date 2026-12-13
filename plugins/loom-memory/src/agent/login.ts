@@ -5,7 +5,7 @@ import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { decodeJwt } from "jose";
 import { z } from "zod";
-import { AlreadyConnectedError, authLock, currentEnrollment, enroll, enrollmentUrl, tokensSchema } from "./auth.js";
+import { AlreadyConnectedError, AuthLockReleaseError, authLock, currentEnrollment, enroll, enrollmentUrl, tokensSchema } from "./auth.js";
 import { atomicJson, dataHome, LOGIN_SECRET_LIMIT, retireLoginKeys } from "./config.js";
 
 /**
@@ -371,6 +371,7 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		try { await enroll(home, tokens, userId, fetcher, issuer); }
 		catch (error) {
 			if (error instanceof AlreadyConnectedError) return false;
+			if (error instanceof AuthLockReleaseError) throw new LoginError(`Your Loom sign-in was saved, but ${error.message}`);
 			throw new LoginError(error instanceof Error && error.name === "Error" ? error.message : "Loom account verification failed.");
 		}
 		return true;

@@ -26,13 +26,15 @@ export class AuthLockFaultError extends Error {
 }
 
 /** The work under the lock finished, but the lock could not be released: another process
- * held auth.guard for the whole release wait. The lock is marked released when that is
- * possible, so the next waiter that gets the guard takes it over at once; otherwise it is
- * reclaimed as stale after 30 s. Either way the call does not report success. */
+ * held auth.guard for the whole release wait, the guard could not be opened, or the
+ * owner could not be checked. The lock is marked released when that is possible, so the
+ * next waiter that gets the guard takes it over at once; otherwise it is reclaimed as
+ * stale after 30 s. Either way the call does not report success. `result` is what the
+ * work under the lock returned: it completed, and what it saved stays saved. */
 export class AuthLockReleaseError extends Error {
 	override name = "AuthLockReleaseError";
-	constructor(readonly marked: boolean) {
-		super(`Loom's authentication lock could not be released because another process held it busy${marked ? "; it is marked released for the next waiter" : "; it is reclaimed after 30 s"}. Retry shortly.`);
+	constructor(readonly marked: boolean, readonly result: unknown = undefined) {
+		super(`Loom's authentication lock could not be released${marked ? "; it is marked released, so the next attempt takes it over at once" : "; it is reclaimed after 30 s"}. Retry shortly.`);
 	}
 }
 
@@ -76,7 +78,7 @@ const GUARD_BUSY = Symbol("busy");
 
 /** Stale holders: older than 30 s (a crashed holder cannot leave authentication locked
  * for good), one that published its PID and has exited, or one whose holder marked it
- * released (`released` names the owner token) when it could not get the guard to remove
+ * released (a `released.<owner token>` file) when it could not get the guard to remove
  * it. Anything at the path that is not a real directory (a file, a symlink, dangling or
  * not) is a fault, not contention, and so is a stale lock that cannot be renamed aside. Returns true when the caller
  * should try to take the lock again. */
@@ -107,12 +109,20 @@ async function evictIfStale(home: string, path: string): Promise<boolean> {
 	return result === GUARD_BUSY ? false : result;
 }
 
-/** Whether the lock's holder marked it released: the marker names the owner token, so one
- * written into a lock that has since been replaced does not release the replacement. */
+/** An owner token as this version writes it: 32 hex digits, so a marker name built from
+ * one read back from disk cannot leave the lock directory. */
+const OWNER = /^[0-9a-f]{32}$/;
+/** The released marker of one owner. Each holder has its own file, created exclusively
+ * and never rewritten: a holder evicted as stale that marks the replacement's lock adds a
+ * file naming its own token, which neither releases the replacement nor erases the
+ * replacement's own marker. */
+const marker = (path: string, owner: string) => join(path, `released.${owner}`);
+
+/** Whether the lock's current holder marked it released. */
 async function released(path: string): Promise<boolean> {
-	const [marker, owner] = await Promise.all([readFile(join(path, "released"), "utf8"), readFile(join(path, "owner"), "utf8")]
-		.map(read => read.catch(() => undefined)));
-	return marker !== undefined && marker === owner;
+	const owner = await readFile(join(path, "owner"), "utf8").catch(() => undefined);
+	if (owner === undefined || !OWNER.test(owner)) return false;
+	return lstat(marker(path, owner)).then(info => info.isFile(), () => false);
 }
 
 /** Polling stops this far before the wait ends, so a late timer does not carry it past. */
@@ -156,22 +166,40 @@ export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 1
 		await release().catch(() => {});
 		throw error;
 	}
-	await release();
+	await release(result);
 	return result;
 
-	async function release(): Promise<void> {
-		const done = await guarded(home, async () => {
-			const ours = published
-				? await readFile(join(path, "owner"), "utf8").then(current => current === owner, () => false)
-				: await lstat(path).then(info => info.ino === mine, () => false);
-			if (ours) await rm(path, { recursive: true, force: true });
-		}, RELEASE_WAIT_MS);
-		if (done !== GUARD_BUSY) return;
+	/** Removes the lock when it is still this holder's. Any release that cannot say so
+	 * (the guard is busy or cannot be opened, the owner cannot be read, the removal fails)
+	 * marks the lock released and throws; it never returns as if the lock were gone. */
+	async function release(result?: unknown): Promise<void> {
+		let settled = false;
+		try {
+			const done = await guarded(home, async () => {
+				const info = await lstat(path).catch((error: unknown) => { if (code(error) === "ENOENT") return undefined; throw error; });
+				let ours = false;
+				if (info?.isDirectory()) {
+					// An owner file not there yet is a replacement's that has not published its
+					// token (this holder's was written before `fn` ran); one that cannot be read
+					// is not known to be someone else's, and the release is not reported done.
+					ours = published ? await readFile(join(path, "owner"), "utf8")
+						.then(current => current === owner, (error: unknown) => { if (code(error) === "ENOENT") return false; throw error; })
+						: info.ino === mine;
+				}
+				if (ours) await rm(path, { recursive: true, force: true });
+				settled = true;
+			}, RELEASE_WAIT_MS);
+			if (done !== GUARD_BUSY) return;
+		} catch {
+			// Closing the guard failed after the lock was removed (or found not ours): released.
+			if (settled) return;
+		}
 		// Without the guard the lock cannot be removed safely (a waiter may be replacing it).
 		// Marking it with this owner's token lets the next waiter that gets the guard take
 		// it over at once; a marker that lands in a replacement names the wrong owner.
-		const marked = published && await writeFile(join(path, "released"), owner).then(() => true, () => false);
-		throw new AuthLockReleaseError(marked);
+		const marked = published && await writeFile(marker(path, owner), "", { flag: "wx", mode: 0o600 })
+			.then(() => true, (error: unknown) => code(error) === "EEXIST");
+		throw new AuthLockReleaseError(marked, result);
 	}
 }
 
@@ -269,9 +297,10 @@ export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>,
 		// listener sees the enrollment and winds itself down.
 		await rm(join(home, "connection.json"), { force: true }).catch(() => {});
 	}).catch((error: unknown) => {
-		// The credential is saved, so sign-in succeeded even if the lock could not be
-		// released: that lock is marked released for the next waiter (AuthLockReleaseError).
-		if (!saved) throw error;
+		// The credential is saved and the lock is marked released for the next waiter, so
+		// sign-in succeeded. A lock left unmarked keeps authentication busy for up to 30 s:
+		// that is not reported as success.
+		if (!saved || !(error instanceof AuthLockReleaseError) || !error.marked) throw error;
 	});
 }
 

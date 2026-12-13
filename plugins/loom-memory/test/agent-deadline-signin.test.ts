@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
@@ -7,11 +7,12 @@ import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { NotConnectedError, saveConfig } from "../src/agent/config.js";
+import { accountKey, NotConnectedError, saveConfig, validateConfig } from "../src/agent/config.js";
 import { createAgentServer, HEARTBEAT_META } from "../src/agent/server.js";
 import { connectionHook, createRuntime } from "../src/agent/runtime.js";
 import { AuthBusyError, AuthLockFaultError, AuthLockReleaseError, authLock } from "../src/agent/auth.js";
-import { resolveProject } from "../src/agent/project.js";
+import { projectFileSnapshot, resolveProject, writeProjectGraph } from "../src/agent/project.js";
+import { Store } from "../src/agent/store.js";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
@@ -270,6 +271,116 @@ describe("releasing the auth lock", () => {
 	});
 });
 
+describe("a release that cannot be completed", () => {
+	const hex = (c: string) => c.repeat(32);
+	it("takes over at once a lock whose holder marked it released, even when an evicted holder marked it too", async () => {
+		const home = scratch();
+		const lock = join(home, "auth.lock");
+		mkdirSync(lock);
+		writeFileSync(join(lock, "pid"), String(process.pid));
+		writeFileSync(join(lock, "owner"), hex("b"));
+		// The replacement's own marker, then a late marker from the holder it replaced.
+		writeFileSync(join(lock, `released.${hex("b")}`), "");
+		writeFileSync(join(lock, `released.${hex("a")}`), "");
+		expect(await authLock(home, async () => "taken", 200)).toBe("taken");
+	});
+	it("does not take over a live lock marked only by another owner", async () => {
+		const home = scratch();
+		const lock = join(home, "auth.lock");
+		mkdirSync(lock);
+		writeFileSync(join(lock, "pid"), String(process.pid));
+		writeFileSync(join(lock, "owner"), hex("b"));
+		writeFileSync(join(lock, `released.${hex("a")}`), "");
+		await expect(authLock(home, async () => "taken", 200)).rejects.toBeInstanceOf(AuthBusyError);
+		expect(existsSync(lock)).toBe(true);
+	});
+	it("marks the lock released and does not report success when the guard cannot be opened", async () => {
+		const home = scratch();
+		const refused = authLock(home, async () => { mkdirSync(join(home, "auth.guard")); return "done"; });
+		await expect(refused).rejects.toBeInstanceOf(AuthLockReleaseError);
+		await expect(refused).rejects.toMatchObject({ marked: true, result: "done" });
+		expect(existsSync(join(home, "auth.lock"))).toBe(true);
+		rmSync(join(home, "auth.guard"), { recursive: true });
+		const began = Date.now();
+		expect(await authLock(home, async () => "taken", 1_000)).toBe("taken");
+		expect(Date.now() - began).toBeLessThan(500);
+	});
+	it.skipIf(process.getuid?.() === 0)("does not report success when the owner cannot be read", async () => {
+		const home = scratch();
+		const owner = join(home, "auth.lock", "owner");
+		cleanup.push(() => { if (existsSync(owner)) chmodSync(owner, 0o600); });
+		const refused = authLock(home, async () => { chmodSync(owner, 0o000); });
+		await expect(refused).rejects.toBeInstanceOf(AuthLockReleaseError);
+		expect(existsSync(join(home, "auth.lock"))).toBe(true);
+	});
+	it("memory_status passes on the request that was saved, and does not call the directory broken", async () => {
+		const home = scratch();
+		const other = new DatabaseSync(join(home, "auth.guard")); other.exec("BEGIN IMMEDIATE");
+		cleanup.push(() => { other.exec("ROLLBACK"); other.close(); });
+		const runtime = createRuntime(home); cleanup.push(() => runtime.close());
+		const client = await connect(runtime.server);
+		const status = body(await client.callTool({ name: "memory_status", arguments: {} }));
+		const saved = JSON.parse(readFileSync(join(home, "connection.json"), "utf8"));
+		expect(status.request).toEqual({ nonce: saved.nonce, public_key: saved.public_key });
+		expect(status.request_error).toBeUndefined();
+		expect(status.request_note).toContain("prepared and saved");
+		expect(status.request_note).toContain("next attempt");
+		expect(status.request_note).not.toContain("Retrying will not help");
+		expect(status.login).not.toContain("only once memory_status returns a request");
+	}, 10_000);
+	it("the session hook passes on the request that was saved", async () => {
+		const home = scratch();
+		const other = new DatabaseSync(join(home, "auth.guard")); other.exec("BEGIN IMMEDIATE");
+		cleanup.push(() => { other.exec("ROLLBACK"); other.close(); });
+		const hook = await connectionHook({ hook_event_name: "SessionStart" }, home);
+		const context = String((hook.hookSpecificOutput as { additionalContext: string }).additionalContext);
+		const saved = JSON.parse(readFileSync(join(home, "connection.json"), "utf8"));
+		expect(context).toContain(`Request: ${JSON.stringify({ nonce: saved.nonce, public_key: saved.public_key })}`);
+	}, 10_000);
+});
+
+describe("putting .loom.yml back after a failed write", () => {
+	it("restores a regular file's bytes and permissions", () => {
+		const home = scratch(); const file = join(home, ".loom.yml");
+		writeFileSync(file, "# mine\ngraph: a\n"); chmodSync(file, 0o640);
+		const snapshot = projectFileSnapshot(file);
+		writeProjectGraph(file, "b"); snapshot.written();
+		chmodSync(file, 0o600);
+		snapshot.undo();
+		expect(readFileSync(file, "utf8")).toBe("# mine\ngraph: a\n");
+		expect(statSync(file).mode & 0o777).toBe(0o640);
+	});
+	it("restores a symlink the write replaced", () => {
+		const home = scratch(); const file = join(home, ".loom.yml");
+		writeFileSync(join(home, "shared.yml"), "graph: a\n"); symlinkSync("shared.yml", file);
+		const snapshot = projectFileSnapshot(file);
+		writeProjectGraph(file, "b"); snapshot.written();
+		expect(lstatSync(file).isSymbolicLink()).toBe(false);
+		snapshot.undo();
+		expect(readlinkSync(file)).toBe("shared.yml");
+		expect(readFileSync(join(home, "shared.yml"), "utf8")).toBe("graph: a\n");
+	});
+	it("removes a file the write created, and leaves one changed since alone", () => {
+		const home = scratch(); const file = join(home, ".loom.yml");
+		const created = projectFileSnapshot(file);
+		writeProjectGraph(file, "b"); created.written();
+		created.undo();
+		expect(existsSync(file)).toBe(false);
+		const later = projectFileSnapshot(file);
+		writeProjectGraph(file, "b"); later.written();
+		writeFileSync(`${file}.new`, "graph: edited\n"); renameSync(`${file}.new`, file);
+		later.undo();
+		expect(readFileSync(file, "utf8")).toBe("graph: edited\n");
+	});
+	it("undoes nothing when the write did not land", () => {
+		const home = scratch(); const file = join(home, ".loom.yml");
+		writeFileSync(file, "graph: a\n");
+		const snapshot = projectFileSnapshot(file);
+		snapshot.undo();
+		expect(readFileSync(file, "utf8")).toBe("graph: a\n");
+	});
+});
+
 describe("the session hook when the connect_collector request cannot be prepared", () => {
 	it("names no request when there is no link and none was prepared", async () => {
 		const home = scratch();
@@ -441,6 +552,65 @@ describe("graph tools against the tool deadline", () => {
 		expect(base.db.prepare("SELECT graph FROM project_sessions WHERE session='s'").get()).toEqual({ graph: "neuradex" });
 		expect(resolveProject(home).graph).toBe("neuradex");
 	});
+	/** A session captured before project routing: a source with two transcript lines and no binding. */
+	async function legacy() {
+		const { home, runtime } = await unbound();
+		const base = await runtime.routing.base();
+		const transcript = join(home, "t.jsonl");
+		writeFileSync(transcript, `${JSON.stringify({ type: "user", message: { role: "user", content: "a" } })}\n${JSON.stringify({ type: "user", message: { role: "user", content: "b" } })}\n`);
+		const source = base.source("s", transcript);
+		const caught = () => ({ offset: (base.db.prepare("SELECT offset FROM sources WHERE id=?").get(source.id) as { offset: number }).offset,
+			rows: (base.db.prepare("SELECT count(*) n FROM outbox").get() as { n: number }).n });
+		return { home, runtime, base, caught };
+	}
+	it("a journaled switch of a legacy session commits no catch-up when another process bound the session elsewhere meanwhile", async () => {
+		const { home, runtime, base, caught } = await legacy();
+		await expect(runtime.routing.switchGraph({ session: "s", cwd: home }, "neuradex", bindsMeanwhile(home, "other"))).rejects.toThrow("Nothing was changed");
+		expect(caught()).toEqual({ offset: 0, rows: 0 });
+		expect(base.db.prepare("SELECT session FROM graph_switches").all()).toEqual([]);
+	});
+	it("a journaled switch of a legacy session catches up and switches when the session was bound the same way meanwhile", async () => {
+		const { home, runtime, caught } = await legacy();
+		expect(await runtime.routing.switchGraph({ session: "s", cwd: home }, "neuradex", bindsMeanwhile(home, null))).toMatchObject({ switched: true });
+		expect(caught().rows).toBe(2);
+		expect(resolveProject(home).graph).toBe("neuradex");
+	});
+	it("a switch whose catch-up waits on another SQLite writer stops at the deadline, without SQLite's 3 s wait", async () => {
+		const { home, runtime, untouched } = await unbound();
+		await runtime.routing.select({ session: "s", cwd: home });
+		const base = await runtime.routing.base();
+		const transcript = join(home, "t.jsonl");
+		writeFileSync(transcript, `${JSON.stringify({ type: "user", message: { role: "user", content: "a" } })}\n`);
+		base.source("s", transcript);
+		const accounts = join(home, "accounts");
+		const db = join(accounts, readdirSync(accounts)[0]!, "capture.sqlite");
+		const holder = spawn(process.execPath, ["--no-warnings", "-e",
+			"const d=new (require('node:sqlite').DatabaseSync)(process.argv[1]);d.exec('PRAGMA busy_timeout=3000;BEGIN IMMEDIATE');console.log('held');setTimeout(()=>d.exec('ROLLBACK'),2500)", db]);
+		cleanup.push(() => holder.kill());
+		await new Promise(resolve => holder.stdout.once("data", resolve));
+		const deadline = Date.now() + 150;
+		const began = Date.now();
+		await expect(runtime.routing.switchGraph({ session: "s", cwd: home }, "neuradex", () => { if (Date.now() >= deadline) throw new Error("deadline passed"); }))
+			.rejects.toThrow("deadline passed");
+		expect(Date.now() - began).toBeLessThan(1_000);
+		await new Promise(resolve => holder.once("exit", resolve));
+		expect(base.db.prepare("SELECT session FROM graph_switches").all()).toEqual([]);
+		expect(resolveProject(home).graph).not.toBe("neuradex");
+		void untouched;
+	}, 10_000);
+	it("a store set up while another process holds its write lock gives up when told to, without SQLite's 3 s wait", async () => {
+		const home = scratch();
+		const config = validateConfig({ token: "fixture", url: "http://127.0.0.1:9", graph: "fresh" });
+		const dir = join(home, "accounts", accountKey(config)); mkdirSync(dir, { recursive: true });
+		const holder = spawn(process.execPath, ["--no-warnings", "-e",
+			"const d=new (require('node:sqlite').DatabaseSync)(process.argv[1]);d.exec('PRAGMA journal_mode=DELETE;BEGIN EXCLUSIVE');console.log('held');setTimeout(()=>d.exec('ROLLBACK'),2500)", join(dir, "capture.sqlite")]);
+		cleanup.push(() => holder.kill());
+		await new Promise(resolve => holder.stdout.once("data", resolve));
+		const deadline = Date.now() + 150;
+		const began = Date.now();
+		await expect(Store.opening(home, config, () => { if (Date.now() >= deadline) throw new Error("deadline passed"); })).rejects.toThrow("deadline passed");
+		expect(Date.now() - began).toBeLessThan(1_000);
+	}, 10_000);
 	it("switch_graph still switches when the capture lock is let go before the deadline", async () => {
 		const home = scratch(); await saveConfig({ token: "fixture", url: "http://127.0.0.1:9" }, home);
 		writeFileSync(join(home, ".loom.yml"), "# settings\n");
