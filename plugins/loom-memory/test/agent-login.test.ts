@@ -11,6 +11,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { credentialRedactor, readConfig, retireLoginKeys, saveConfig } from "../src/agent/config.js";
 import { enroll } from "../src/agent/auth.js";
+import { MCP_HEADERS_BUDGET_MS, mcpHeaders, refreshForHelper } from "../src/agent/mcp-headers.js";
 import { Redactor } from "../src/agent/redact.js";
 import { ALREADY_CONNECTED, CLIENT_FILE, directLoginLink, finishLoginFromUrl, LOGIN_FILE, loginGuidance, loginLink, runLoginListener, shellQuote } from "../src/agent/login.js";
 import { connectionHook, createRuntime, mergeHookOutput } from "../src/agent/runtime.js";
@@ -26,11 +27,13 @@ const sign = (sub = USER_ID) => new SignJWT({ scope: "memory:read memory:write" 
 interface Fake { url: string; registrations: Array<{ redirect_uris: string[] }>; tokenRequests: URLSearchParams[]; accountId: string; tokenGate?: Promise<void>;
 	/** Refresh tokens the token endpoint accepts (once each), and how long it holds a
 	 * refresh answer's body after sending its headers. */
-	refreshTokens: Set<string>; slowRefreshBodyMs?: number; close(): Promise<void> }
+	refreshTokens: Set<string>; slowRefreshBodyMs?: number; refreshStatus?: number;
+	/** /mcp: tokens it answers with 401 (`rejectAll`: every token), a delay and a status for every answer. */
+	rejected: Set<string>; rejectAll?: boolean; mcpDelayMs?: number; mcpStatus?: number; close(): Promise<void> }
 async function fakeLoom(): Promise<Fake> {
 	const clients = new Map<string, string[]>();
 	const codes = new Map<string, { challenge: string; clientId: string; redirectUri: string }>();
-	const fake = { registrations: [] as Array<{ redirect_uris: string[] }>, tokenRequests: [] as URLSearchParams[], accountId: USER_ID, refreshTokens: new Set<string>() } as Fake;
+	const fake = { registrations: [] as Array<{ redirect_uris: string[] }>, tokenRequests: [] as URLSearchParams[], accountId: USER_ID, refreshTokens: new Set<string>(), rejected: new Set<string>() } as Fake;
 	const server: Server = createServer(async (req, res) => {
 		const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk as Buffer);
 		const body = Buffer.concat(chunks).toString();
@@ -56,6 +59,7 @@ async function fakeLoom(): Promise<Fake> {
 			const form = new URLSearchParams(body); fake.tokenRequests.push(form);
 			await fake.tokenGate;
 			if (form.get("grant_type") === "refresh_token") {
+				if (fake.refreshStatus) return json(fake.refreshStatus, { error: "temporarily_unavailable" });
 				// Rotating: a refresh token works once.
 				if (!fake.refreshTokens.delete(form.get("refresh_token")!)) return json(400, { error: "invalid_grant" });
 				const refresh = `refresh-${randomUUID()}`; fake.refreshTokens.add(refresh);
@@ -70,6 +74,10 @@ async function fakeLoom(): Promise<Fake> {
 			return json(200, { access_token: await sign(fake.accountId), token_type: "Bearer", expires_in: 3600, refresh_token: `refresh-${randomUUID()}`, scope: "memory:read memory:write" });
 		}
 		if (url.pathname === "/mcp") {
+			if (fake.mcpDelayMs) await new Promise(resolve => setTimeout(resolve, fake.mcpDelayMs));
+			if (fake.mcpStatus) { res.writeHead(fake.mcpStatus); return res.end(); }
+			const bearer = String(req.headers.authorization ?? "").replace(/^Bearer /, "");
+			if (fake.rejectAll || fake.rejected.has(bearer)) { res.writeHead(401); return res.end(); }
 			return json(200, { result: { content: [{ type: "text", text: JSON.stringify({ graphs: [{ kind: "personal", id: fake.accountId }] }) }] } });
 		}
 		json(404, {});
@@ -931,5 +939,104 @@ describe("the plugin's own browser login", () => {
 		expect(first.every(output => output.systemMessage)).toBe(true);
 		const again = await Promise.all(sessions.map(session => connectionHook({ hook_event_name: "UserPromptSubmit", session_id: session }, home, { launch })));
 		expect(again.filter(output => output.systemMessage)).toHaveLength(0);
+	});
+
+	describe("the remote loom server's headersHelper", () => {
+		/** A signed-in home whose token expires in `expiresIn`, and an in-process stand-in
+		 * for the detached refresher with its pending work. */
+		const signedIn = async (expiresIn = 3_600_000) => {
+			const { home, fake } = await setup();
+			const refreshToken = `refresh-${randomUUID()}`; fake.refreshTokens.add(refreshToken);
+			const token = `${await sign()}.${randomUUID().slice(0, 8)}`;
+			await saveConfig({ token, userId: USER_ID, url: fake.url, oauth: { refreshToken, expiresAt: Date.now() + expiresIn } }, home);
+			const pending: Array<Promise<void>> = [];
+			const refresh = (rejected?: string) => { pending.push(refreshForHelper(home, rejected).catch(() => {})); };
+			cleanup.push(() => Promise.all(pending));
+			return { home, fake, token, refreshToken, refresh, pending, endpoint: `${fake.url}/mcp` };
+		};
+
+		it("hands out an accepted token, only for the exact registered endpoint", async () => {
+			const { home, token, refresh, endpoint } = await signedIn();
+			expect(await mcpHeaders(home, endpoint, { refresh })).toEqual({ Authorization: `Bearer ${token}` });
+			expect(await mcpHeaders(home, `${endpoint}/`, { refresh })).toEqual({ Authorization: `Bearer ${token}` });
+			for (const other of [undefined, `${endpoint}//`, `${endpoint}/x`, `${endpoint}?x=1`, endpoint.replace("/mcp", "//mcp"), endpoint.toUpperCase(), "https://evil.example/mcp"]) {
+				expect(await mcpHeaders(home, other, { refresh })).toEqual({});
+			}
+		});
+
+		it("never refreshes in its own process: a token near expiry is refreshed by the background refresher first", async () => {
+			const { home, fake, token, refreshToken, refresh, endpoint } = await signedIn(30_000);
+			expect(await mcpHeaders(home, endpoint)).toEqual({}); // no refresher: no header
+			expect(fake.tokenRequests).toHaveLength(0);
+			const headers = await mcpHeaders(home, endpoint, { refresh });
+			const saved = await readConfig(home);
+			expect(saved.token).not.toBe(token);
+			expect(saved.oauth?.refreshToken).not.toBe(refreshToken);
+			expect(headers).toEqual({ Authorization: `Bearer ${saved.token}` });
+		});
+
+		it("answers {} within its budget when the refresh answer is slow, and the refresh still saves the rotated token", async () => {
+			const { home, fake, refreshToken, refresh, pending, endpoint } = await signedIn(30_000);
+			fake.slowRefreshBodyMs = MCP_HEADERS_BUDGET_MS + 500;
+			const began = Date.now();
+			expect(await mcpHeaders(home, endpoint, { refresh })).toEqual({});
+			expect(Date.now() - began).toBeLessThan(7_000);
+			await Promise.all(pending);
+			const saved = await readConfig(home);
+			expect(saved.oauth?.refreshToken).not.toBe(refreshToken);
+			expect(fake.refreshTokens.has(saved.oauth!.refreshToken)).toBe(true);
+			expect(saved.oauth?.needsReconnect).toBeUndefined();
+			// The next call hands out the refreshed token.
+			expect(await mcpHeaders(home, endpoint, { refresh })).toEqual({ Authorization: `Bearer ${saved.token}` });
+		}, 20_000);
+
+		it("refreshes a token Loom rejects before its expiry, and hands out the fresh one", async () => {
+			const { home, fake, token, refresh, endpoint } = await signedIn();
+			fake.rejected.add(token);
+			const headers = await mcpHeaders(home, endpoint, { refresh });
+			const saved = await readConfig(home);
+			expect(saved.token).not.toBe(token);
+			expect(headers).toEqual({ Authorization: `Bearer ${saved.token}` });
+		});
+
+		it("asks for a new sign-in when even a fresh token is rejected, and a browser sign-in may then replace it", async () => {
+			const { home, fake, refresh, endpoint } = await signedIn();
+			fake.rejectAll = true;
+			expect(await mcpHeaders(home, endpoint, { refresh })).toEqual({});
+			expect((await readConfig(home)).oauth?.needsReconnect).toBe(true);
+			const requests = fake.tokenRequests.length;
+			expect(await mcpHeaders(home, endpoint, { refresh })).toEqual({});
+			expect(fake.tokenRequests).toHaveLength(requests);
+			fake.rejectAll = false;
+			await enroll(home, { access_token: await sign(), refresh_token: "after-relogin", expires_in: 3600, scope: "memory:read memory:write" }, USER_ID, fetch, fake.url);
+			expect((await readConfig(home)).oauth).toMatchObject({ refreshToken: "after-relogin" });
+		});
+
+		it("treats a slow or failing endpoint and a failing refresh as unknown: {} and nothing marked", async () => {
+			const { home, fake, token, refresh, pending, endpoint } = await signedIn();
+			fake.mcpDelayMs = 3_000;
+			let began = Date.now();
+			expect(await mcpHeaders(home, endpoint, { refresh })).toEqual({});
+			expect(Date.now() - began).toBeLessThan(2_500);
+			fake.mcpDelayMs = 0; fake.mcpStatus = 503;
+			expect(await mcpHeaders(home, endpoint, { refresh })).toEqual({});
+			fake.mcpStatus = 0; fake.rejected.add(token); fake.refreshStatus = 503;
+			began = Date.now();
+			expect(await mcpHeaders(home, endpoint, { refresh })).toEqual({});
+			expect(Date.now() - began).toBeLessThan(7_000);
+			await Promise.all(pending);
+			const saved = await readConfig(home);
+			expect(saved.token).toBe(token);
+			expect(saved.oauth?.needsReconnect).toBeUndefined();
+		}, 20_000);
+
+		it("stays within its budget while another process holds the auth lock", async () => {
+			const { home, refresh, endpoint } = await signedIn(30_000);
+			await mkdir(join(home, "auth.lock"));
+			const began = Date.now();
+			expect(await mcpHeaders(home, endpoint, { refresh })).toEqual({});
+			expect(Date.now() - began).toBeLessThan(7_000);
+			await rm(join(home, "auth.lock"), { recursive: true });
+		}, 20_000);
 	});
 });
