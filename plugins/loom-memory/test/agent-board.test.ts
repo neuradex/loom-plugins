@@ -11,12 +11,17 @@ import { createRuntime } from "../src/agent/runtime.js";
 import { handleHook } from "../src/agent/hooks.js";
 import { createAgentServer } from "../src/agent/server.js";
 import { drain } from "../src/agent/delivery.js";
-import { boardBudget, boardHookAcross, moveOpenInquiries, BOARD_REQUESTS_PER_PUMP, BOARD_TAG_OPEN, promptKey, BUDGET_CHARS, closeInquiry, deliverBoard, groundingKey, openInquiry, rememberGrounding, renderBoardBlock, snapshot, toRepoRelative, TURN_SKEW_MS } from "../src/agent/board.js";
+import { boardBudget, boardHookAcross, BOARD_REQUESTS_PER_PUMP, BOARD_TAG_OPEN, promptKey, BUDGET_CHARS, closeInquiry, deliverBoard, groundingKey, openInquiry, rememberGrounding, renderBoardBlock, snapshot, toRepoRelative, TURN_SKEW_MS } from "../src/agent/board.js";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => { vi.useRealTimers(); vi.restoreAllMocks(); for (const fn of cleanup.splice(0).reverse()) await fn(); });
 const unlimited = { requests: 1_000, budgetMs: 60_000 };
 const inquiriesSent = (requests: Request[]) => requests.filter((request) => request.path === "/ingest/inquiries");
+/** An acknowledged-batch row for a typed prompt, as the collector shapes it. */
+function typedPrompt(key: string, at: number, text: string, session = "host-session") {
+	return { id: key, body: JSON.stringify({ actor_type: "user", type: "message", created_at: new Date(at).toISOString(),
+		content: JSON.stringify({ type: "user", message: { role: "user", content: text } }), metadata: { source_session_id: session, part: 1, parts: 1 } }) };
+}
 /** Resolves when released; for holding a request in flight. */
 function gate() { let open!: () => void; const opened = new Promise<void>((resolve) => { open = resolve; }); return { opened, open }; }
 
@@ -275,7 +280,7 @@ describe("working board: landing", () => {
 		const { store, fetcher, requests, hook } = fixture();
 		vi.useFakeTimers({ toFake: ["Date"] });
 		const t0 = Date.parse("2026-12-01T00:00:00Z");
-		const message = (key: string, at: number) => ({ id: key, body: JSON.stringify({ actor_type: "user", type: "message", created_at: new Date(at).toISOString(), metadata: { source_session_id: "host-session", part: 1 } }) });
+		const message = (key: string, at: number, text: string) => typedPrompt(key, at, text);
 		const at = (ms: number) => vi.setSystemTime(t0 + ms);
 		const land = async () => { at(1_000_000); await deliverBoard(store, fetcher, boardBudget(unlimited)); };
 		// Two prompts 4 s apart: turn 1's message is acknowledged, turn 2's is still queued
@@ -284,7 +289,7 @@ describe("working board: landing", () => {
 		at(0); await hook({ hook_event_name: "UserPromptSubmit", prompt: "turn 1" });
 		at(4_000); await hook({ hook_event_name: "UserPromptSubmit", prompt: "turn 2" });
 		at(5_000); openInquiry(store, "host-session", "asked in turn 2");
-		rememberGrounding(store, [message("m1", 0 + t0)], new Map([["m1", 501]]));
+		rememberGrounding(store, [message("m1", 0 + t0, "turn 1")], new Map([["m1", 501]]));
 		await land();
 		expect(inquiriesSent(requests).at(-1)!.body).toMatchObject({ question: "asked in turn 2" });
 		expect(inquiriesSent(requests).at(-1)!.body.grounded_by).toBeUndefined();
@@ -294,7 +299,7 @@ describe("working board: landing", () => {
 		// Turn 4 follows; both messages are acknowledged in one batch.
 		at(200_000); await hook({ hook_event_name: "UserPromptSubmit", prompt: "turn 4" });
 		at(201_000); closeInquiry(store, "host-session", asked.id, { answer: "settled in turn 4" });
-		rememberGrounding(store, [message("m3", t0 + 100_000 - TURN_SKEW_MS / 2), message("m4", t0 + 200_300)], new Map([["m3", 503], ["m4", 504]]));
+		rememberGrounding(store, [message("m3", t0 + 100_000 - TURN_SKEW_MS / 2, "turn 3"), message("m4", t0 + 200_300, "turn 4")], new Map([["m3", 503], ["m4", 504]]));
 		await land();
 		// Pending in one pump: the closed row carries both turns' messages.
 		expect(inquiriesSent(requests).at(-1)!.body).toMatchObject({ question: "asked in turn 3", status: "resolved", grounded_by: [503, 504] });
@@ -310,7 +315,7 @@ describe("working board: landing", () => {
 		const t0 = Date.parse("2026-12-01T00:00:00Z");
 		vi.setSystemTime(t0); await hook({ hook_event_name: "UserPromptSubmit", prompt: "ask" });
 		const item = openInquiry(store, "host-session", "q");
-		rememberGrounding(store, [{ id: "m", body: JSON.stringify({ actor_type: "user", type: "message", created_at: new Date(t0).toISOString(), metadata: { source_session_id: "host-session", part: 1 } }) }], new Map([["m", 700]]));
+		rememberGrounding(store, [typedPrompt("m", t0, "ask")], new Map([["m", 700]]));
 		await deliverBoard(store, fetcher);
 		expect(inquiriesSent(requests)[0]!.body).toMatchObject({ status: "open", grounded_by: [700] });
 		vi.setSystemTime(t0 + 300_000); await hook({ hook_event_name: "UserPromptSubmit", prompt: "answer it" });
@@ -357,11 +362,59 @@ describe("working board: landing", () => {
 		vi.setSystemTime(t0 + 1_000); const item = openInquiry(store, "host-session", "q");
 		vi.setSystemTime(t0 + 100_000); await deliverBoard(store, fetcher);
 		expect(inquiriesSent(requests)[0]!.body.grounded_by).toBeUndefined();
-		rememberGrounding(store, [{ id: "m", body: JSON.stringify({ actor_type: "user", type: "message", created_at: new Date(t0 + 200).toISOString(), metadata: { source_session_id: "host-session", part: 1 } }) }], new Map([["m", 910]]));
+		rememberGrounding(store, [typedPrompt("m", t0 + 200, "ask")], new Map([["m", 910]]));
 		vi.setSystemTime(t0 + 200_000); await hook({ hook_event_name: "UserPromptSubmit", prompt: "close it" });
 		closeInquiry(store, "host-session", item.id, { answer: "a" });
 		vi.setSystemTime(t0 + 300_000); await deliverBoard(store, fetcher);
 		expect(inquiriesSent(requests)[1]!.body).toMatchObject({ status: "resolved", grounded_by: [910] });
+	});
+	it("scrubs an unknown OAuth field split across lines in an answer, and keeps ordinary lines", async () => {
+		const { store, fetcher, requests } = fixture();
+		const value = "Q7vLm2Rk9TzXw4Hp8NcB6YdJ3FsG";
+		openInquiry(store, "host-session", "where is it read?"); openInquiry(store, "host-session", "steps?");
+		closeInquiry(store, "host-session", "q1", { answer: `config.json has "accessToken":\n"${value}" there` });
+		closeInquiry(store, "host-session", "q2", { answer: "Steps:\n1. read\n2. parse" });
+		await deliverBoard(store, fetcher);
+		expect(JSON.stringify(inquiriesSent(requests).map((request) => request.body))).not.toContain(value.slice(0, 6));
+		expect(JSON.stringify(snapshot(store, "host-session"))).not.toContain(value.slice(0, 6));
+		expect(snapshot(store, "host-session").inquiries[1]!.answer).toBe("Steps:\n1. read\n2. parse");
+	});
+	it("does not cite an unkeyed or same-text earlier prompt recorded after a slow hook", async () => {
+		const { store, fetcher, requests, hook } = fixture();
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const t0 = Date.parse("2026-12-01T00:00:00Z");
+		const at = (ms: number) => vi.setSystemTime(t0 + ms);
+		const split = (key: string, ms: number) => ({ id: key, body: JSON.stringify({ actor_type: "user", type: "message", created_at: new Date(t0 + ms).toISOString(),
+			content: '{"type":"user","message":{"role":"user","content":"a long pro', metadata: { source_session_id: "host-session", part: 1, parts: 2 } }) });
+		// A prompt split across capture parts has no key; recorded 12 s after its hook.
+		at(0); await hook({ hook_event_name: "UserPromptSubmit", prompt: "a long prompt" });
+		at(15_000); await hook({ hook_event_name: "UserPromptSubmit", prompt: "next" });
+		at(16_000); openInquiry(store, "host-session", "asked after split");
+		rememberGrounding(store, [split("a", 12_000)], new Map([["a", 821]]));
+		at(200_000); await deliverBoard(store, fetcher);
+		expect(inquiriesSent(requests).at(-1)!.body.grounded_by).toBeUndefined();
+		// The same text twice: the first is recorded late, past the second's floor.
+		at(300_000); await hook({ hook_event_name: "UserPromptSubmit", prompt: "continue" });
+		at(325_000); await hook({ hook_event_name: "UserPromptSubmit", prompt: "continue" });
+		at(326_000); openInquiry(store, "host-session", "asked after the second continue");
+		rememberGrounding(store, [typedPrompt("c1", t0 + 316_000, "continue")], new Map([["c1", 822]]));
+		at(500_000); await deliverBoard(store, fetcher);
+		expect(inquiriesSent(requests).at(-1)!.body).toMatchObject({ question: "asked after the second continue" });
+		expect(inquiriesSent(requests).at(-1)!.body.grounded_by).toBeUndefined();
+	});
+	it("renews its lease before each request, so a long flush keeps it", async () => {
+		const { store, fetcher } = fixture();
+		vi.useFakeTimers({ toFake: ["Date"] });
+		for (let i = 0; i < 4; i++) openInquiry(store, "host-session", `q${i}`);
+		const margins: number[] = [];
+		const slow = (async (url, init) => {
+			vi.setSystemTime(Date.now() + 30_000);
+			margins.push(store.get<{ until: number }>("boardUploader", { until: 0 }).until - Date.now());
+			return fetcher(url, init);
+		}) as typeof fetch;
+		await deliverBoard(store, slow, boardBudget({ requests: 10, budgetMs: 600_000, final: true }));
+		expect(margins).toHaveLength(4);
+		for (const margin of margins) expect(margin).toBeGreaterThan(0);
 	});
 	it("scrubs a configured token that the question's shortening would cut", async () => {
 		const token = "Zx9".repeat(16);
@@ -499,10 +552,19 @@ describe("working board: landing", () => {
 		for (let i = 0; i < 10; i++) openInquiry(store, "host-session", `q${i}`);
 		await deliverBoard(store, fetcher);
 		expect(inquiriesSent(requests)).toHaveLength(BOARD_REQUESTS_PER_PUMP);
-		const slow = (async (url, init) => { await new Promise((resolve) => setTimeout(resolve, 40)); return fetcher(url, init); }) as typeof fetch;
-		await deliverBoard(store, slow, boardBudget({ requests: 100, budgetMs: 60 }));
-		expect(inquiriesSent(requests).length).toBeLessThanOrEqual(BOARD_REQUESTS_PER_PUMP + 2);
-		expect(inquiriesSent(requests).length).toBeGreaterThan(BOARD_REQUESTS_PER_PUMP);
+		// A request starts only if it can finish, refresh retry included, before the deadline.
+		const ends: number[] = [];
+		const slow = (async (url, init) => { await new Promise((resolve) => setTimeout(resolve, 40)); ends.push(Date.now()); return fetcher(url, init); }) as typeof fetch;
+		const budget = boardBudget({ requests: 100, budgetMs: 150, requestMs: 25 });
+		await deliverBoard(store, slow, budget);
+		expect(ends.length).toBeGreaterThan(0);
+		expect(Math.max(...ends)).toBeLessThanOrEqual(budget.deadline);
+		// A request that hangs is cut at the budget's request timeout.
+		const other = fixture(); openInquiry(other.store, "host-session", "q");
+		const hanging = (async (_url, init) => new Promise((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason)))) as typeof fetch;
+		const started = Date.now();
+		await deliverBoard(other.store, hanging, boardBudget({ requests: 1, budgetMs: 5_000, requestMs: 30 }));
+		expect(Date.now() - started).toBeLessThan(1_000);
 	});
 	it("waits for the session's episodes queued in an older segment", async () => {
 		const { store, fetcher, requests } = fixture();
@@ -598,47 +660,52 @@ describe("working board: MCP tools", () => {
 		expect(a.store.get("boardHeld:host-session", false)).toBe(false);
 		expect(boardHookAcross(b.store, [a.store, b.store], { session_id: "host-session", hook_event_name: "Stop", stop_hook_active: true }).heldTurnEnds).toBeUndefined();
 	});
-	it("moves a session's open questions to the graph it switches to", async () => {
-		const home = mkdtempSync(join(tmpdir(), "loom-board-move-")); cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+	it("keeps questions in the graph where they were opened; the board after a switch is the new graph's", async () => {
+		const home = mkdtempSync(join(tmpdir(), "loom-board-stay-")); cleanup.push(() => rmSync(home, { recursive: true, force: true }));
 		await saveConfig({ token: "fixture" }, home);
 		const file = join(home, ".loom.yml"); writeFileSync(file, "graph: acme/a\n");
-		const runtime = createRuntime(home); cleanup.push(() => runtime.close());
-		const old = (await runtime.routing.select({ session: "moved", cwd: home })).store;
-		openInquiry(old, "moved", "never sent");
-		openInquiry(old, "moved", "landed open"); old.db.prepare("UPDATE inquiries SET ref=7, landed='open' WHERE id='q2'").run();
-		openInquiry(old, "moved", "answered"); closeInquiry(old, "moved", "q3", { answer: "a" });
-		openInquiry(old, "other", "another session's");
-		const base = await runtime.routing.base();
-		const journal = JSON.stringify({ id: "sw", session: "moved", from: "acme/a", graph: "acme/b", cwd: home, file, sources: [], phase: "prepared" });
-		base.db.prepare("INSERT INTO graph_switches VALUES (?,?)").run("moved", journal);
-		await runtime.routing.recover();
-		const next = (await runtime.routing.select({ session: "moved" })).store;
-		expect(next.config.graph).toBe("acme/b");
-		expect(snapshot(next, "moved").inquiries.map((item) => [item.id, item.title, item.state, item.ref])).toEqual([["q1", "never sent", "open", null], ["q2", "landed open", "open", null]]);
-		expect(snapshot(old, "moved").inquiries.map((item) => [item.id, item.state])).toEqual([["q2", "abandoned"], ["q3", "resolved"]]);
-		expect(snapshot(old, "other").inquiries).toHaveLength(1);
-		// A crash after the copy repeats the step: nothing is copied twice.
-		base.db.prepare("INSERT INTO graph_switches VALUES (?,?)").run("moved", journal);
-		await runtime.routing.recover();
-		expect(snapshot(next, "moved").inquiries).toHaveLength(2);
-		// The old graph's landed row is closed through the ordinary landing, by its id.
-		const sent: any[] = [];
-		await deliverBoard(old, (async (_url, init) => { const body = JSON.parse(String(init!.body)); sent.push(body); return Response.json({ ok: true, id: body.id ?? 50 }); }) as typeof fetch, boardBudget(unlimited));
-		expect(sent.find((body) => body.id === 7)).toMatchObject({ status: "abandoned", answer: expect.stringContaining("moved to another Loom graph") });
+		const recall = (async () => Response.json({ candidate_lines: [], candidates: [] })) as typeof fetch;
+		const runtime = createRuntime(home, recall); cleanup.push(() => runtime.close());
+		const a = (await runtime.routing.select({ session: "s", cwd: home })).store;
+		const prompt = await handleHook(a, { session_id: "s", cwd: home, hook_event_name: "UserPromptSubmit", prompt: "work" }, recall);
+		const receipt = String((prompt.hookSpecificOutput as any).additionalContext).match(/Receipt: ([\w-]+)/)![1]!;
+		const [x, y] = InMemoryTransport.createLinkedPair(); const client = new Client({ name: "t", version: "1" });
+		await runtime.server.connect(x); await client.connect(y); cleanup.push(() => client.close());
+		const call = async (name: string, args: Record<string, unknown>) => { const r = await client.callTool({ name, arguments: args }); return { isError: r.isError, value: JSON.parse((r.content as any)[0].text) }; };
+		expect((await call("inquiry_open", { question: "asked in A", receipt })).value).toMatchObject({ id: "q1" });
+		await runtime.routing.switchGraph({ receipt }, "acme/b");
+		const b = (await runtime.routing.select({ session: "s" })).store;
+		expect(b.config.graph).toBe("acme/b");
+		// The same receipt now reaches the session's board in B.
+		expect((await call("inquiry_open", { question: "asked in B", receipt })).value).toMatchObject({ id: "q1" });
+		expect((await call("inquiry_list", { receipt })).value.inquiries.map((item: any) => item.title)).toEqual(["asked in B"]);
+		expect(snapshot(b, "s").inquiries.map((item) => item.title)).toEqual(["asked in B"]);
+		// A keeps its question as it was, open, to land there.
+		expect(snapshot(a, "s").inquiries).toEqual([expect.objectContaining({ id: "q1", title: "asked in A", state: "open", landing_error: null })]);
 	});
-	it("copies moved questions once when the switch is interrupted between graphs", () => {
-		const from = fixture().store; const to = fixture().store;
-		openInquiry(from, "s", "q");
-		const transaction = from.transaction.bind(from); let crash = true;
-		vi.spyOn(from, "transaction").mockImplementation(<T,>(fn: () => T): T => {
-			if (crash) { crash = false; throw new Error("killed"); }
-			return transaction(fn);
-		});
-		expect(() => moveOpenInquiries(from, to, "s", "sw")).toThrow("killed");
-		expect(snapshot(from, "s").inquiries[0]).toMatchObject({ state: "open" });
-		moveOpenInquiries(from, to, "s", "sw");
-		expect(snapshot(to, "s").inquiries).toHaveLength(1);
-		expect(snapshot(from, "s").inquiries).toHaveLength(0);
+	it("assigns the next id past the highest, not the count", () => {
+		const { store } = fixture();
+		openInquiry(store, "s", "one"); openInquiry(store, "s", "two");
+		store.db.prepare("DELETE FROM inquiries WHERE id='q1'").run();
+		expect(openInquiry(store, "s", "three").id).toBe("q3");
+	});
+	it("lets the board's forced follow-up close with its turn's receipt after a reported Stop sealed it", async () => {
+		const { store, hook, cwd, fetcher } = fixture();
+		// Two live sessions: without a receipt the call is ambiguous.
+		store.source("session-b", join(store.home, "b.jsonl"));
+		const prompt = await hook({ hook_event_name: "UserPromptSubmit", prompt: "work" });
+		const receipt = String((prompt.hookSpecificOutput as any).additionalContext).match(/Receipt: ([\w-]+)/)![1]!;
+		store.source("host-session", join(store.home, "a.jsonl"));
+		const call = await mcp(store, fetcher);
+		await call("report_memory_use", { receipt, picked: [] });
+		openInquiry(store, "host-session", "hunted");
+		await hook({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: join(cwd, "a.ts") } });
+		expect((await hook({ hook_event_name: "Stop" })).decision).toBe("block");
+		expect((await call("inquiry_close", { id: "q1", answer: "found" })).isError).toBe(true);
+		expect((await call("inquiry_close", { id: "q1", answer: "found", receipt })).isError).toBeUndefined();
+		// Once the follow-up ends, the sealed receipt is refused again.
+		await hook({ hook_event_name: "Stop", stop_hook_active: true });
+		expect((await call("inquiry_list", { receipt })).isError).toBe(true);
 	});
 	it("carries an e95b35e ledger's pending rows forward", () => {
 		const { store } = fixture();
@@ -756,5 +823,28 @@ describe("working board: the pump", () => {
 		const sent = log.filter((entry) => entry.path === "/ingest/inquiries");
 		expect(sent).toHaveLength(13);
 		for (const store of stores) expect(snapshot(store, "host-session").inquiries.every((item) => item.landed === item.state)).toBe(true);
+	});
+	it("drains every capture batch on the final flush, and waits for a busy board lease", async () => {
+		const home = mkdtempSync(join(tmpdir(), "loom-board-flush-")); cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+		await saveConfig({ token: "fixture", batchEvents: 1 }, home);
+		const log: string[] = [];
+		const fetcher = (async (url, init) => {
+			const path = new URL(String(url)).pathname; const body = JSON.parse(String(init?.body ?? "{}")); log.push(path);
+			if (path === "/ingest/inquiries") return Response.json({ ok: true, id: body.id ?? 100 });
+			if (path.endsWith("/batch")) return Response.json({ results: body.episodes.map((ep: any, i: number) => ({ idempotency_key: ep.idempotency_key, episode_id: 900 + i })) });
+			return Response.json({ ok: true });
+		}) as typeof fetch;
+		const runtime = createRuntime(home, fetcher); cleanup.push(() => runtime.close());
+		const store = await runtime.routing.base();
+		const source = store.source("host-session", "");
+		for (let i = 0; i < 3; i++) store.transaction(() => store.append(source, { idempotency_key: `ep${i}`, actor_type: "assistant", type: "message", content: "x", metadata: {} }));
+		const item = openInquiry(store, "host-session", "q"); closeInquiry(store, "host-session", item.id, { answer: "a" });
+		// Another uploader holds the board lease and releases it shortly.
+		store.set("boardUploader", { owner: "other", until: Date.now() + 60_000, pid: process.pid });
+		setTimeout(() => store.set("boardUploader", { owner: "", until: 0 }), 300);
+		await runtime.pump(true);
+		expect(log.filter((path) => path.endsWith("/batch"))).toHaveLength(3);
+		expect(log.filter((path) => path === "/ingest/inquiries")).toHaveLength(1);
+		expect(snapshot(store, "host-session").inquiries[0]).toMatchObject({ landed: "resolved" });
 	});
 });

@@ -8,7 +8,7 @@ import { Routing, type Scope } from "./routing.js";
 import { readSettings } from "./settings.js";
 import { createAgentServer, deliverUsage } from "./server.js";
 import { drain } from "./delivery.js";
-import { boardBudget, deliverBoard, flushBudget } from "./board.js";
+import { boardBudget, deliverBoard, FLUSH_BUDGET_MS, flushBudget } from "./board.js";
 
 /** Keep stdio available before authentication and adopt enrollment without restarting. */
 export function createRuntime(home = dataHome(), fetcher = fetch) {
@@ -56,11 +56,22 @@ export function createRuntime(home = dataHome(), fetcher = fetch) {
 			try {
 				await captureLock(home, () => routing.recover());
 				const stores = await routing.all();
-				for (const current of stores) { await drain(current, fetcher, force); await deliverUsage(current, fetcher); }
+				const flushUntil = Date.now() + FLUSH_BUDGET_MS;
+				for (const current of stores) {
+					await drain(current, fetcher, force);
+					// The flush drains every batch, not one: a question waits for its
+					// session's queued episodes, and nothing runs after the flush.
+					const queued = () => Number(current.db.prepare("SELECT count(*) n FROM outbox").get()!.n);
+					for (let left = queued(); force && left > 0 && Date.now() < flushUntil;) {
+						await drain(current, fetcher, true);
+						const now = queued(); if (now >= left) break; left = now;
+					}
+					await deliverUsage(current, fetcher);
+				}
 				// The board goes last, under one allowance for the whole pump, so no graph's
 				// backlog delays another graph's capture or usage. A forced pump is the
 				// SessionEnd/explicit flush: nothing follows it, so it lands everything.
-				const budget = force ? flushBudget() : boardBudget();
+				const budget = force ? { ...flushBudget(), deadline: flushUntil } : boardBudget();
 				for (const current of stores) await deliverBoard(current, fetcher, budget);
 			}
 			catch (error) { if (!(error instanceof NotConnectedError)) console.error("Loom collector is waiting for recovery; queued experience is retained."); }

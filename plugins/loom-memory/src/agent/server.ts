@@ -9,7 +9,7 @@ import { SERVER_INSTRUCTIONS } from "./hooks.js";
 import { createMemoryClient } from "../memory.js";
 import { registerBugReportTools } from "./bug-report.js";
 import { readSession, SESSION_DEFAULT_CHARS, SESSION_DEFAULT_LIMIT, SESSION_MAX_CHARS, SESSION_MAX_LIMIT, SESSION_MIN_CHARS, SESSION_REF } from "./session.js";
-import { closeInquiry, openInquiry, openInquiries, snapshot } from "./board.js";
+import { closeInquiry, openInquiry, openInquiries, snapshot, turnHeld } from "./board.js";
 
 const ref = z.string().regex(/^(kn|tp|ep):\d+$/);
 const receiptArg = z.string().uuid().optional().describe("Receipt from the current Loom hook context. Omit only when hooks are unavailable.");
@@ -31,10 +31,7 @@ const LIVE_SESSION_MS = 6 * 3_600_000;
  * SessionEnd), within LIVE_SESSION_MS; a session whose every source has ended or
  * moved is not live even if it touched files. Board history (inquiries) is not
  * activity: an ended session's questions stay in the ledger. */
-function boardSession(store: Store, receipt: string | undefined): string {
-	// Only the current turn's receipt: an earlier one would bypass the ambiguity
-	// check below and act on another session's board.
-	if (receipt) return active(store, receipt).session;
+function liveSession(store: Store): string {
 	const recent = store.db.prepare(`SELECT session, MAX(at) at FROM (
 	 SELECT session, last_seen at FROM sources WHERE ended=0 AND sealed=0 UNION ALL SELECT session, at FROM touches)
 	 WHERE at>? AND session NOT LIKE '%:agent:%'
@@ -63,6 +60,25 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	const run = async (fn: (store: Store) => Promise<unknown> | unknown, scope: Scope = {}) => {
 		try { return json(await fn(await getStore(scope))); }
 		catch (error) { return { ...json({ error: error instanceof Error && !["ZodError", "SyntaxError"].includes(error.name) ? error.message : "Invalid Loom configuration or response." }), isError: true }; }
+	};
+	/** The session a board call acts on, and its board: the graph the session is in
+	 * now. Questions stay in the graph where they were opened (they land there); after
+	 * a switch the board shows the new graph's, and a receipt from before the switch
+	 * reaches the session, not the graph it left. Only the current turn's receipt is
+	 * accepted: an earlier one would bypass the live-session check and act on another
+	 * session's board. The one exception is the board's own forced follow-up: its Stop
+	 * sealed a receipt whose use was already reported, and that receipt is still the
+	 * turn's only one. */
+	const boardTarget = async (store: Store, receipt: string | undefined): Promise<{ store: Store; session: string }> => {
+		if (!receipt) return { store, session: liveSession(store) };
+		const row = store.db.prepare("SELECT * FROM receipts WHERE id=?").get(receipt) as unknown as Receipt | undefined;
+		if (!row) throw new Error("This Loom receipt was not found in the current account.");
+		const current = typeof source === "function" ? await source({ session: row.session }) : store;
+		if (row.state !== "open") {
+			const latest = store.db.prepare("SELECT id FROM receipts WHERE session=? ORDER BY rowid DESC LIMIT 1").get(row.session) as { id: string } | undefined;
+			if (latest?.id !== receipt || !turnHeld(current, row.session)) throw new Error("This receipt is not active. Use the receipt from the current turn's Loom context.");
+		}
+		return { store: current, session: row.session };
 	};
 	server.registerTool("memory_search", {
 		description: "Search past experiences, decisions and knowledge in Loom. A result being read is not proof it was used. " +
@@ -140,8 +156,9 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 		description: "Register a question whose answer will take a hunt — a grep, several files, tracing a call path. Open it before you start digging, or the moment you notice you are already digging; if you only realize afterwards, open it then and close it right away with what you found. You are expected to answer it yourself. Closed questions are written to the graph and come back to later sessions, so the next one skips your hunt.",
 		inputSchema: { question: z.string().trim().min(1).max(2000).describe("The question, one self-contained sentence"), why: z.string().max(2000).optional().describe("What it would decide / what you would do differently (optional)"), receipt: receiptArg, cwd: cwdArg },
 		annotations: { readOnlyHint: false, destructiveHint: false },
-	}, async ({ question, why, receipt, cwd }) => run((store) => {
-		const item = openInquiry(store, boardSession(store, receipt), question, why);
+	}, async ({ question, why, receipt, cwd }) => run(async (scoped) => {
+		const { store, session } = await boardTarget(scoped, receipt);
+		const item = openInquiry(store, session, question, why);
 		return { id: item.id, title: item.title, anchors: item.anchors, next: `Close it with inquiry_close("${item.id}", answer, grounded) the moment you learn the answer.` };
 	}, { receipt, cwd }));
 	server.registerTool("inquiry_close", {
@@ -152,8 +169,8 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 			status: z.enum(["resolved", "abandoned"]).optional(), receipt: receiptArg, cwd: cwdArg,
 		},
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
-	}, async ({ id, answer, grounded, status, receipt, cwd }) => run((store) => {
-		const session = boardSession(store, receipt);
+	}, async ({ id, answer, grounded, status, receipt, cwd }) => run(async (scoped) => {
+		const { store, session } = await boardTarget(scoped, receipt);
 		const result = closeInquiry(store, session, id, { answer, grounded, status });
 		if (!result.ok) {
 			const open = openInquiries(store, session).map((item) => `"${item.id}" (${item.title.slice(0, 50)})`).join(", ");
@@ -164,8 +181,9 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	server.registerTool("inquiry_list", {
 		description: "Show this session's working board: open and closed inquiries with their grounding and graph refs, and the mirrored task list.",
 		inputSchema: { receipt: receiptArg, cwd: cwdArg }, annotations: { readOnlyHint: true },
-	}, async ({ receipt, cwd }) => run((store) => {
-		const board = snapshot(store, boardSession(store, receipt));
+	}, async ({ receipt, cwd }) => run(async (scoped) => {
+		const { store, session } = await boardTarget(scoped, receipt);
+		const board = snapshot(store, session);
 		return { todos: board.todos, inquiries: board.inquiries.map((item) => ({
 			id: item.id, state: item.state, title: item.title, why: item.why, answer: item.answer, grounded: item.grounded,
 			ref: item.ref ? `kn:${item.ref}` : null, landed: item.landed === item.state, ...(item.landing_error ? { landing_error: item.landing_error } : {}),

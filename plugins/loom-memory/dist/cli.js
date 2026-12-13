@@ -33793,14 +33793,16 @@ var AUTO_GROUNDED_MAX = 8;
 var LANDING_GROUNDING_WAIT_MS = 6e4;
 var TURN_SKEW_MS = 1e4;
 var BOARD_REQUESTS_PER_PUMP = 3;
-var BOARD_PUMP_BUDGET_MS = 15e3;
+var BOARD_PUMP_BUDGET_MS = 35e3;
 var FLUSH_BUDGET_MS = 12e4;
+var BOARD_REQUEST_TIMEOUT_MS = 1e4;
 function boardBudget(limits = { requests: BOARD_REQUESTS_PER_PUMP, budgetMs: BOARD_PUMP_BUDGET_MS }) {
-  return { requests: limits.requests, deadline: Date.now() + limits.budgetMs };
+  return { requests: limits.requests, deadline: Date.now() + limits.budgetMs, requestMs: limits.requestMs ?? BOARD_REQUEST_TIMEOUT_MS, final: limits.final ?? false };
 }
 function flushBudget() {
-  return boardBudget({ requests: Infinity, budgetMs: FLUSH_BUDGET_MS });
+  return boardBudget({ requests: Infinity, budgetMs: FLUSH_BUDGET_MS, final: true });
 }
+var fits = (budget) => budget.requests > 0 && Date.now() + 2 * budget.requestMs <= budget.deadline;
 var GROUNDING_HISTORY = 16;
 var SERVER_ANSWER_MAX = 32e3;
 var SERVER_TEXT_MAX = 2e3;
@@ -33876,16 +33878,24 @@ function currentTurn(store, session) {
 function groundingFloor(store, session) {
   const turn = currentTurn(store, session);
   if (!turn) return null;
+  if (turn.prompt && turn.prompt === turn.prevPrompt) return null;
   return Math.max(turn.at - TURN_SKEW_MS - 1, turn.prev === null ? -Infinity : turn.prev + TURN_SKEW_MS);
 }
 function scrubFlat(store, text) {
   const redactor = store.redactor();
   return redactor.text(redactor.text(text).replace(/\s+/g, " ").trim());
 }
+function scrubLines(store, text) {
+  const redactor = store.redactor();
+  const scrubbed = redactor.text(text);
+  const joined = scrubbed.replace(/[ \t]*\r?\n\s*:/g, ":").replace(/:[ \t]*\r?\n\s*/g, ": ");
+  const rescrubbed = redactor.text(joined);
+  return rescrubbed === joined ? scrubbed : rescrubbed;
+}
 function openInquiry(store, session, question, why) {
   return store.transaction(() => {
-    const count = Number(store.db.prepare("SELECT COUNT(*) n FROM inquiries WHERE session=?").get(session).n);
-    const id = `q${count + 1}`;
+    const highest = Number(store.db.prepare("SELECT COALESCE(MAX(CAST(SUBSTR(id,2) AS INTEGER)),0) n FROM inquiries WHERE session=? AND id LIKE 'q%'").get(session).n);
+    const id = `q${highest + 1}`;
     const here = currentFile(store, session);
     const anchors = here ? [`file:${here}`] : [];
     const title = gist(scrubFlat(store, question), SERVER_TEXT_MAX);
@@ -33904,7 +33914,7 @@ function closeInquiry(store, session, id, input) {
     const item = getInquiry(store, session, id);
     if (!item) return { ok: false, reason: "not_found" };
     if (item.state !== "open") return { ok: false, reason: "already_closed" };
-    const answer = store.redactor().text(String(input.answer ?? "").trim());
+    const answer = scrubLines(store, String(input.answer ?? "").trim());
     if (!answer) return { ok: false, reason: "empty_answer" };
     const narrowed = normalizeAnchors(input.grounded);
     const since = touchedFiles(store, session, item.opened_seq, AUTO_GROUNDED_MAX);
@@ -33986,6 +33996,9 @@ function renderBoardBlock(snap, opts = {}) {
 function heldKey(session) {
   return `boardHeld:${session}`;
 }
+function turnHeld(store, session) {
+  return store.get(heldKey(session), false);
+}
 function sealReported(store, session) {
   store.db.prepare("UPDATE receipts SET state='ready' WHERE session=? AND state='open' AND picked IS NOT NULL").run(session);
 }
@@ -34013,7 +34026,8 @@ function boardHook(store, input) {
   if (event === "PostToolUse" && input.tool_name === "TodoWrite") mirrorTodos(store, session, input.tool_input);
   if (event === "UserPromptSubmit") {
     const prompt = typeof input.prompt === "string" ? promptKey(store.redactor().text(input.prompt)) : null;
-    store.set(turnKey(session), { at: Date.now(), prev: currentTurn(store, session)?.at ?? null, prompt });
+    const previous = currentTurn(store, session);
+    store.set(turnKey(session), { at: Date.now(), prev: previous?.at ?? null, prompt, prevPrompt: previous?.prompt ?? null });
     const block = renderBoardBlock(snapshot(store, session), { promptOpen: touchSeq(store, session) > 0 });
     return block ? { context: block } : {};
   }
@@ -34040,26 +34054,6 @@ function boardHook(store, input) {
     store.db.prepare("DELETE FROM settings WHERE key IN (?,?)").run(turnKey(session), heldKey(session));
   }
   return {};
-}
-var MOVED_ANSWER = "The session moved to another Loom graph; this question continues there.";
-function moveOpenInquiries(from, to, session, switchId) {
-  const open2 = openInquiries(from, session);
-  if (!open2.length) return;
-  to.transaction(() => {
-    const flag = `boardMoved:${switchId}`;
-    if (to.get(flag, false)) return;
-    let count = Number(to.db.prepare("SELECT COUNT(*) n FROM inquiries WHERE session=?").get(session).n);
-    for (const item of open2) {
-      to.db.prepare(`INSERT INTO inquiries(session,id,title,why,anchors,opened_at,opened_seq,open_floor,open_prompt) VALUES (?,?,?,?,?,?,?,?,?)`).run(session, `q${++count}`, item.title, item.why, JSON.stringify(item.anchors), item.opened_at, 0, item.open_floor, item.open_prompt);
-    }
-    to.set(flag, true);
-  });
-  from.transaction(() => {
-    for (const item of open2) {
-      if (item.ref === null && !item.open_attempted) from.db.prepare("DELETE FROM inquiries WHERE session=? AND id=? AND state='open'").run(session, item.id);
-      else from.db.prepare("UPDATE inquiries SET state='abandoned',answer=?,closed_at=?,close_floor=NULL,close_prompt=NULL,landing_error=NULL WHERE session=? AND id=? AND state='open'").run(MOVED_ANSWER, Date.now(), session, item.id);
-    }
-  });
 }
 function groundingKey(session) {
   return `userEpisodes:${session}`;
@@ -34106,7 +34100,7 @@ function rememberGrounding(store, rows, acknowledged) {
 }
 function groundingFor(store, session, floor, prompt, eventAt) {
   if (floor === null || floor === void 0) return [];
-  const match = store.get(groundingKey(session), []).filter((candidate) => candidate.at > floor && candidate.at <= eventAt && !(prompt && candidate.prompt && candidate.prompt !== prompt)).at(-1);
+  const match = store.get(groundingKey(session), []).filter((candidate) => candidate.at > floor && candidate.at <= eventAt && (!prompt || candidate.prompt === prompt)).at(-1);
   return match ? [match.id] : [];
 }
 function openGrounding(store, item) {
@@ -34124,6 +34118,13 @@ function claimBoardLease(store) {
     return owner;
   });
 }
+function renewBoardLease(store, owner) {
+  return store.transaction(() => {
+    if (store.get(BOARD_LEASE, { owner: "" }).owner !== owner) return false;
+    store.set(BOARD_LEASE, { owner, until: Date.now() + 6e4, pid: process.pid });
+    return true;
+  });
+}
 function releaseBoardLease(store, owner) {
   store.transaction(() => {
     if (store.get(BOARD_LEASE, { owner: "" }).owner === owner) store.set(BOARD_LEASE, { owner: "", until: 0 });
@@ -34131,20 +34132,24 @@ function releaseBoardLease(store, owner) {
 }
 var rejected = (error51) => error51 instanceof DeliveryError && [400, 404, 413, 422].includes(error51.status);
 async function deliverBoard(store, fetcher = fetch, budget = boardBudget()) {
-  if (budget.requests <= 0 || Date.now() >= budget.deadline) return;
-  const owner = claimBoardLease(store);
+  if (!fits(budget)) return;
+  let owner = claimBoardLease(store);
+  while (!owner && budget.final && store.get("boardRetryAt", 0) <= Date.now() && fits(budget)) {
+    await new Promise((resolve4) => setTimeout(resolve4, 250));
+    owner = claimBoardLease(store);
+  }
   if (!owner) return;
   try {
-    await landPending(store, fetcher, budget);
+    await landPending(store, fetcher, budget, owner);
   } finally {
     releaseBoardLease(store, owner);
   }
 }
-async function landPending(store, fetcher, budget) {
-  const canSend = () => budget.requests > 0 && Date.now() < budget.deadline;
+async function landPending(store, fetcher, budget, owner) {
+  const canSend = () => fits(budget) && renewBoardLease(store, owner);
   const send = (body) => {
     budget.requests--;
-    return api(store, "/ingest/inquiries", body, fetcher);
+    return api(store, "/ingest/inquiries", body, fetcher, budget.requestMs);
   };
   const acknowledged = (result) => {
     if (!result?.ok || typeof result.id !== "number") throw new Error("Loom did not acknowledge the inquiry.");
@@ -34162,7 +34167,7 @@ async function landPending(store, fetcher, budget) {
     const eventAt = closing ? item.closed_at ?? item.opened_at : item.opened_at;
     const queued = store.db.prepare(`SELECT 1 FROM outbox WHERE segment IN
 		 (SELECT segments.id FROM segments JOIN sources ON sources.id=segments.source WHERE sources.session=?) LIMIT 1`).get(item.session);
-    if (queued && Date.now() < eventAt + LANDING_GROUNDING_WAIT_MS) continue;
+    if (queued && !budget.final && Date.now() < eventAt + LANDING_GROUNDING_WAIT_MS) continue;
     const redactor = store.redactor();
     const scrub2 = (text, max) => redactor.text(text).slice(0, max);
     const common = {
@@ -34785,7 +34790,6 @@ var Routing = class {
           }
           next.set(`switch:${change.id}`, true);
         });
-        moveOpenInquiries(old, next, change.session, change.id);
         writeProjectGraph(change.file, change.graph);
         base.transaction(() => {
           base.db.prepare("INSERT OR REPLACE INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(change.session, change.cwd, change.file, change.graph);
@@ -43180,8 +43184,7 @@ function active(store, id) {
   return receipt;
 }
 var LIVE_SESSION_MS = 6 * 36e5;
-function boardSession(store, receipt) {
-  if (receipt) return active(store, receipt).session;
+function liveSession(store) {
   const recent = store.db.prepare(`SELECT session, MAX(at) at FROM (
 	 SELECT session, last_seen at FROM sources WHERE ended=0 AND sealed=0 UNION ALL SELECT session, at FROM touches)
 	 WHERE at>? AND session NOT LIKE '%:agent:%'
@@ -43211,6 +43214,17 @@ function createAgentServer(source, fetcher = fetch, status) {
     } catch (error51) {
       return { ...json2({ error: error51 instanceof Error && !["ZodError", "SyntaxError"].includes(error51.name) ? error51.message : "Invalid Loom configuration or response." }), isError: true };
     }
+  };
+  const boardTarget = async (store, receipt) => {
+    if (!receipt) return { store, session: liveSession(store) };
+    const row = store.db.prepare("SELECT * FROM receipts WHERE id=?").get(receipt);
+    if (!row) throw new Error("This Loom receipt was not found in the current account.");
+    const current = typeof source === "function" ? await source({ session: row.session }) : store;
+    if (row.state !== "open") {
+      const latest = store.db.prepare("SELECT id FROM receipts WHERE session=? ORDER BY rowid DESC LIMIT 1").get(row.session);
+      if (latest?.id !== receipt || !turnHeld(current, row.session)) throw new Error("This receipt is not active. Use the receipt from the current turn's Loom context.");
+    }
+    return { store: current, session: row.session };
   };
   server.registerTool("memory_search", {
     description: 'Search past experiences, decisions and knowledge in Loom. A result being read is not proof it was used. Topic-like queries let topics and knowledge outrank single utterances; to find what someone said in a meeting or past conversation, search with the spoken phrase or pass types: ["episode"]. An ep: result is one utterance: pass its ref to read_session to read the meeting or conversation around it.',
@@ -43280,8 +43294,9 @@ function createAgentServer(source, fetcher = fetch, status) {
     description: "Register a question whose answer will take a hunt \u2014 a grep, several files, tracing a call path. Open it before you start digging, or the moment you notice you are already digging; if you only realize afterwards, open it then and close it right away with what you found. You are expected to answer it yourself. Closed questions are written to the graph and come back to later sessions, so the next one skips your hunt.",
     inputSchema: { question: external_exports.string().trim().min(1).max(2e3).describe("The question, one self-contained sentence"), why: external_exports.string().max(2e3).optional().describe("What it would decide / what you would do differently (optional)"), receipt: receiptArg, cwd: cwdArg },
     annotations: { readOnlyHint: false, destructiveHint: false }
-  }, async ({ question, why, receipt, cwd }) => run((store) => {
-    const item = openInquiry(store, boardSession(store, receipt), question, why);
+  }, async ({ question, why, receipt, cwd }) => run(async (scoped) => {
+    const { store, session } = await boardTarget(scoped, receipt);
+    const item = openInquiry(store, session, question, why);
     return { id: item.id, title: item.title, anchors: item.anchors, next: `Close it with inquiry_close("${item.id}", answer, grounded) the moment you learn the answer.` };
   }, { receipt, cwd }));
   server.registerTool("inquiry_close", {
@@ -43295,8 +43310,8 @@ function createAgentServer(source, fetcher = fetch, status) {
       cwd: cwdArg
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true }
-  }, async ({ id, answer, grounded, status: status2, receipt, cwd }) => run((store) => {
-    const session = boardSession(store, receipt);
+  }, async ({ id, answer, grounded, status: status2, receipt, cwd }) => run(async (scoped) => {
+    const { store, session } = await boardTarget(scoped, receipt);
     const result = closeInquiry(store, session, id, { answer, grounded, status: status2 });
     if (!result.ok) {
       const open2 = openInquiries(store, session).map((item) => `"${item.id}" (${item.title.slice(0, 50)})`).join(", ");
@@ -43308,8 +43323,9 @@ function createAgentServer(source, fetcher = fetch, status) {
     description: "Show this session's working board: open and closed inquiries with their grounding and graph refs, and the mirrored task list.",
     inputSchema: { receipt: receiptArg, cwd: cwdArg },
     annotations: { readOnlyHint: true }
-  }, async ({ receipt, cwd }) => run((store) => {
-    const board = snapshot(store, boardSession(store, receipt));
+  }, async ({ receipt, cwd }) => run(async (scoped) => {
+    const { store, session } = await boardTarget(scoped, receipt);
+    const board = snapshot(store, session);
     return { todos: board.todos, inquiries: board.inquiries.map((item) => ({
       id: item.id,
       state: item.state,
@@ -43420,11 +43436,19 @@ function createRuntime(home = dataHome(), fetcher = fetch) {
       try {
         await captureLock(home, () => routing.recover());
         const stores = await routing.all();
+        const flushUntil = Date.now() + FLUSH_BUDGET_MS;
         for (const current of stores) {
           await drain(current, fetcher, force);
+          const queued = () => Number(current.db.prepare("SELECT count(*) n FROM outbox").get().n);
+          for (let left = queued(); force && left > 0 && Date.now() < flushUntil; ) {
+            await drain(current, fetcher, true);
+            const now = queued();
+            if (now >= left) break;
+            left = now;
+          }
           await deliverUsage(current, fetcher);
         }
-        const budget = force ? flushBudget() : boardBudget();
+        const budget = force ? { ...flushBudget(), deadline: flushUntil } : boardBudget();
         for (const current of stores) await deliverBoard(current, fetcher, budget);
       } catch (error51) {
         if (!(error51 instanceof NotConnectedError)) console.error("Loom collector is waiting for recovery; queued experience is retained.");
