@@ -7,12 +7,12 @@ import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { accountKey, NotConnectedError, saveConfig, validateConfig } from "../src/agent/config.js";
+import { accountKey, NotConnectedError, readConfig, saveConfig, validateConfig } from "../src/agent/config.js";
 import { createAgentServer, HEARTBEAT_META } from "../src/agent/server.js";
 import { connectionHook, createRuntime } from "../src/agent/runtime.js";
 import { AuthBusyError, AuthLockFaultError, AuthLockReleaseError, authLock } from "../src/agent/auth.js";
 import { projectFileSnapshot, resolveProject, writeProjectGraph } from "../src/agent/project.js";
-import { Store } from "../src/agent/store.js";
+import { Store, WriterBusy } from "../src/agent/store.js";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
@@ -294,11 +294,14 @@ describe("a release that cannot be completed", () => {
 		await expect(authLock(home, async () => "taken", 200)).rejects.toBeInstanceOf(AuthBusyError);
 		expect(existsSync(lock)).toBe(true);
 	});
-	it("marks the lock released and does not report success when the guard cannot be opened", async () => {
+	it("does not report success, nor promise a takeover, when the guard cannot be opened", async () => {
 		const home = scratch();
 		const refused = authLock(home, async () => { mkdirSync(join(home, "auth.guard")); return "done"; });
 		await expect(refused).rejects.toBeInstanceOf(AuthLockReleaseError);
-		await expect(refused).rejects.toMatchObject({ marked: true, result: "done" });
+		// The next attempt needs the guard too: no immediate takeover is promised.
+		await expect(refused).rejects.toMatchObject({ marked: false, reason: "guard", result: "done" });
+		await expect(refused).rejects.not.toThrow("at once");
+		// The marker is still left, so the lock is taken over at once once the guard is fixed.
 		expect(existsSync(join(home, "auth.lock"))).toBe(true);
 		rmSync(join(home, "auth.guard"), { recursive: true });
 		const began = Date.now();
@@ -311,8 +314,33 @@ describe("a release that cannot be completed", () => {
 		cleanup.push(() => { if (existsSync(owner)) chmodSync(owner, 0o600); });
 		const refused = authLock(home, async () => { chmodSync(owner, 0o000); });
 		await expect(refused).rejects.toBeInstanceOf(AuthLockReleaseError);
+		// A marker was written, but the next waiter cannot read the owner it names.
+		await expect(refused).rejects.toMatchObject({ marked: false, reason: "check" });
+		await expect(refused).rejects.not.toThrow("at once");
 		expect(existsSync(join(home, "auth.lock"))).toBe(true);
 	});
+	it("treats its own lock with a missing owner file as its own: not released, but marked so the next waiter takes it at once", async () => {
+		const home = scratch();
+		const refused = authLock(home, async () => { rmSync(join(home, "auth.lock", "owner")); return "done"; });
+		await expect(refused).rejects.toBeInstanceOf(AuthLockReleaseError);
+		await expect(refused).rejects.toMatchObject({ marked: true, reason: "check", result: "done" });
+		expect(existsSync(join(home, "auth.lock"))).toBe(true);
+		const began = Date.now();
+		expect(await authLock(home, async () => "taken", 1_000)).toBe("taken");
+		expect(Date.now() - began).toBeLessThan(500);
+	});
+	it("does not call a lock marked when the marker path is taken by something the next waiter cannot use", async () => {
+		const home = scratch();
+		const other = new DatabaseSync(join(home, "auth.guard"));
+		cleanup.push(() => other.close());
+		const refused = authLock(home, async () => {
+			const lock = join(home, "auth.lock");
+			mkdirSync(join(lock, `released.${readFileSync(join(lock, "owner"), "utf8")}`));
+			other.exec("BEGIN IMMEDIATE");
+		});
+		await expect(refused).rejects.toMatchObject({ marked: false, reason: "busy" });
+		other.exec("ROLLBACK");
+	}, 10_000);
 	it("memory_status passes on the request that was saved, and does not call the directory broken", async () => {
 		const home = scratch();
 		const other = new DatabaseSync(join(home, "auth.guard")); other.exec("BEGIN IMMEDIATE");
@@ -336,6 +364,20 @@ describe("a release that cannot be completed", () => {
 		const context = String((hook.hookSpecificOutput as { additionalContext: string }).additionalContext);
 		const saved = JSON.parse(readFileSync(join(home, "connection.json"), "utf8"));
 		expect(context).toContain(`Request: ${JSON.stringify({ nonce: saved.nonce, public_key: saved.public_key })}`);
+		// Why the next complete_connection may meet the lock, true for this case.
+		expect(context).toContain("another process held its guard busy");
+		expect(context).toContain("takes it over at once");
+	}, 10_000);
+	it("the session hook passes on the request with a note that promises no takeover when the guard cannot be opened", async () => {
+		const home = scratch();
+		// Taking a free lock does not touch the guard; releasing it does, and cannot open it.
+		mkdirSync(join(home, "auth.guard"));
+		const hook = await connectionHook({ hook_event_name: "SessionStart" }, home);
+		const context = String((hook.hookSpecificOutput as { additionalContext: string }).additionalContext);
+		expect(context).toContain("Request:");
+		expect(context).toContain("could not be opened");
+		expect(context).not.toContain("at once");
+		expect(context).not.toContain("not at fault");
 	}, 10_000);
 });
 
@@ -344,17 +386,42 @@ describe("putting .loom.yml back after a failed write", () => {
 		const home = scratch(); const file = join(home, ".loom.yml");
 		writeFileSync(file, "# mine\ngraph: a\n"); chmodSync(file, 0o640);
 		const snapshot = projectFileSnapshot(file);
-		writeProjectGraph(file, "b"); snapshot.written();
-		chmodSync(file, 0o600);
+		snapshot.written(writeProjectGraph(file, "b"));
 		snapshot.undo();
 		expect(readFileSync(file, "utf8")).toBe("# mine\ngraph: a\n");
 		expect(statSync(file).mode & 0o777).toBe(0o640);
+		expect(readdirSync(home)).toEqual([".loom.yml"]);
+	});
+	it("leaves an edit made in place to the written file alone: rewritten, or its permissions changed", () => {
+		for (const edit of [(file: string) => writeFileSync(file, "graph: edited\n"), (file: string) => chmodSync(file, 0o600)]) {
+			const home = scratch(); const file = join(home, ".loom.yml");
+			writeFileSync(file, "# mine\ngraph: a\n"); chmodSync(file, 0o640);
+			const snapshot = projectFileSnapshot(file);
+			snapshot.written(writeProjectGraph(file, "b"));
+			const ino = statSync(file).ino;
+			edit(file);
+			const expected = { bytes: readFileSync(file, "utf8"), mode: statSync(file).mode & 0o777 };
+			snapshot.undo();
+			expect(statSync(file).ino).toBe(ino);
+			expect({ bytes: readFileSync(file, "utf8"), mode: statSync(file).mode & 0o777 }).toEqual(expected);
+			expect(readdirSync(home)).toEqual([".loom.yml"]);
+		}
+	});
+	it("does not take a replacement made right after the write for the write", () => {
+		const home = scratch(); const file = join(home, ".loom.yml");
+		const snapshot = projectFileSnapshot(file);
+		const write = writeProjectGraph(file, "b");
+		// Another editor atomically replaces it, with the same text, before written() runs.
+		writeFileSync(`${file}.new`, readFileSync(file)); renameSync(`${file}.new`, file);
+		snapshot.written(write);
+		snapshot.undo();
+		expect(resolveProject(home).graph).toBe("b");
 	});
 	it("restores a symlink the write replaced", () => {
 		const home = scratch(); const file = join(home, ".loom.yml");
 		writeFileSync(join(home, "shared.yml"), "graph: a\n"); symlinkSync("shared.yml", file);
 		const snapshot = projectFileSnapshot(file);
-		writeProjectGraph(file, "b"); snapshot.written();
+		snapshot.written(writeProjectGraph(file, "b"));
 		expect(lstatSync(file).isSymbolicLink()).toBe(false);
 		snapshot.undo();
 		expect(readlinkSync(file)).toBe("shared.yml");
@@ -363,11 +430,11 @@ describe("putting .loom.yml back after a failed write", () => {
 	it("removes a file the write created, and leaves one changed since alone", () => {
 		const home = scratch(); const file = join(home, ".loom.yml");
 		const created = projectFileSnapshot(file);
-		writeProjectGraph(file, "b"); created.written();
+		created.written(writeProjectGraph(file, "b"));
 		created.undo();
 		expect(existsSync(file)).toBe(false);
 		const later = projectFileSnapshot(file);
-		writeProjectGraph(file, "b"); later.written();
+		later.written(writeProjectGraph(file, "b"));
 		writeFileSync(`${file}.new`, "graph: edited\n"); renameSync(`${file}.new`, file);
 		later.undo();
 		expect(readFileSync(file, "utf8")).toBe("graph: edited\n");
@@ -611,6 +678,56 @@ describe("graph tools against the tool deadline", () => {
 		await expect(Store.opening(home, config, () => { if (Date.now() >= deadline) throw new Error("deadline passed"); })).rejects.toThrow("deadline passed");
 		expect(Date.now() - began).toBeLessThan(1_000);
 	}, 10_000);
+	it("Store.opening reports a schema setup still contended after its wait as WriterBusy", async () => {
+		const home = scratch();
+		const config = validateConfig({ token: "fixture", url: "http://127.0.0.1:9", graph: "fresh" });
+		const dir = join(home, "accounts", accountKey(config)); mkdirSync(dir, { recursive: true });
+		const holder = spawn(process.execPath, ["--no-warnings", "-e",
+			"const d=new (require('node:sqlite').DatabaseSync)(process.argv[1]);d.exec('PRAGMA journal_mode=DELETE;BEGIN EXCLUSIVE');console.log('held');setTimeout(()=>d.exec('ROLLBACK'),5000)", join(dir, "capture.sqlite")]);
+		cleanup.push(() => holder.kill());
+		await new Promise(resolve => holder.stdout.once("data", resolve));
+		await expect(Store.opening(home, config)).rejects.toBeInstanceOf(WriterBusy);
+	}, 15_000);
+	it("switch_graph answers by its deadline while the base store's first open is contended", async () => {
+		const home = scratch(); await saveConfig({ token: "fixture", url: "http://127.0.0.1:9" }, home);
+		writeFileSync(join(home, ".loom.yml"), "# settings\n");
+		const fast = (async () => Response.json({ result: { content: [{ type: "text", text: JSON.stringify({ graphs: LISTED }) }] } })) as typeof fetch;
+		// A cold runtime: no store is open, so switch_graph's first step sets up the schema.
+		const runtime = createRuntime(home, fast, { toolDeadlineMs: 300 }); cleanup.push(() => runtime.close());
+		const dir = join(home, "accounts", accountKey(await readConfig(home))); mkdirSync(dir, { recursive: true });
+		const holder = spawn(process.execPath, ["--no-warnings", "-e",
+			"const d=new (require('node:sqlite').DatabaseSync)(process.argv[1]);d.exec('PRAGMA journal_mode=DELETE;BEGIN EXCLUSIVE');console.log('held');setTimeout(()=>d.exec('ROLLBACK'),2500)", join(dir, "capture.sqlite")]);
+		cleanup.push(() => holder.kill());
+		await new Promise(resolve => holder.stdout.once("data", resolve));
+		const client = await connect(runtime.server);
+		const began = Date.now();
+		const result = await client.callTool({ name: "switch_graph", arguments: { session_id: "s", cwd: home, graph: "neuradex" } });
+		expect(Date.now() - began).toBeLessThan(1_000);
+		expect(result.isError).toBe(true);
+		expect(JSON.stringify(result.content)).toContain("within 0.3 s");
+		await new Promise(resolve => holder.once("exit", resolve));
+		await new Promise(resolve => setTimeout(resolve, 50));
+		expect(resolveProject(home).graph).not.toBe("neuradex");
+	}, 10_000);
+	it("a legacy session's catch-up stopped by the deadline keeps what it read, writes no journal, and a retry continues from there", async () => {
+		const { home, runtime, base } = await legacy();
+		const transcript = join(home, "t.jsonl");
+		// 1,200 lines: three reads of 500.
+		writeFileSync(transcript, Array.from({ length: 1_200 }, (_, i) => JSON.stringify({ type: "user", message: { role: "user", content: `m${i}` } })).join("\n") + "\n");
+		const offset = () => (base.db.prepare("SELECT offset FROM sources WHERE session='s'").get() as { offset: number }).offset;
+		// The deadline passes once the first read has committed: the second read, checked
+		// before it starts and again inside its transaction, commits nothing.
+		let checks = 0;
+		const stop = () => { if (offset() > 0 && ++checks > 2) throw new Error("deadline passed"); };
+		await expect(runtime.routing.switchGraph({ session: "s", cwd: home }, "neuradex", stop)).rejects.toThrow("deadline passed");
+		const first = offset();
+		expect(first).toBeGreaterThan(0);
+		expect(first).toBeLessThan(statSync(transcript).size);
+		expect(base.db.prepare("SELECT session FROM graph_switches").all()).toEqual([]);
+		expect(resolveProject(home).graph).not.toBe("neuradex");
+		expect(await runtime.routing.switchGraph({ session: "s", cwd: home }, "neuradex")).toMatchObject({ switched: true });
+		expect((base.db.prepare("SELECT count(*) n FROM outbox").get() as { n: number }).n).toBe(1_200);
+	});
 	it("switch_graph still switches when the capture lock is let go before the deadline", async () => {
 		const home = scratch(); await saveConfig({ token: "fixture", url: "http://127.0.0.1:9" }, home);
 		writeFileSync(join(home, ".loom.yml"), "# settings\n");

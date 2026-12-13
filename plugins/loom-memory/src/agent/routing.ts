@@ -2,7 +2,7 @@ import { accountKey, credentialKey, readConfig, type Config } from "./config.js"
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { collectWaiting, collectWithin } from "./collector.js";
+import { collectWaiting } from "./collector.js";
 import { captureLock } from "./capture-lock.js";
 import { Store, type Source } from "./store.js";
 import { projectFileSnapshot, resolveProject, writeProjectGraph, type Project } from "./project.js";
@@ -18,12 +18,13 @@ export class RoutingError extends Error {
 
 /** Re-reads a source after one catch-up read: true once its cursor is at the end of its
  * transcript (or the transcript is gone). Throws when it stopped for another reason, or
- * after the 100th read still behind. */
+ * after the 100th read still behind: each read has committed by then, so a retry starts
+ * where this one stopped. */
 function caughtUp(store: Store, source: Source, read: number): boolean {
 	Object.assign(source, store.db.prepare("SELECT * FROM sources WHERE id=?").get(source.id) as unknown as Source);
 	if (!source.path || !existsSync(source.path) || source.offset === statSync(source.path).size) return true;
 	if (source.error !== "Catching up with transcript.") throw new Error("Complete or repair the current transcript before switching; its cursor is retained.");
-	if (read >= 99) throw new Error("Transcript is still catching up. Retry the graph switch shortly.");
+	if (read >= 99) throw new Error("Transcript is still catching up. What was read so far is kept, so retrying the graph switch continues from there.");
 	return false;
 }
 
@@ -190,11 +191,13 @@ export class Routing {
 		}
 	}
 	/** `proceed` throws once the caller's answer has gone out (a tool deadline). It is
-	 * checked once the capture lock is held, while recovering and catching up, while
-	 * waiting for SQLite's write lock (polled, so the caller's deadline timer still fires),
-	 * and last inside the write transaction that records the binding or journals the
-	 * switch. Until then nothing of this call is written, so a call that runs past its
-	 * answer leaves no binding and changes no graph. */
+	 * checked once the capture lock is held, while recovering, before and inside every
+	 * catch-up read, while waiting for SQLite's write lock (polled, so the caller's deadline
+	 * timer still fires), and last inside the write transaction that records the binding or
+	 * journals the switch. A call that runs past its answer changes no graph and writes no
+	 * binding after it: the only thing it may have committed is, before the deadline, a new
+	 * session's binding to the graph it is already captured to, and the catch-up reads of
+	 * that graph, which capture would make anyway. */
 	async switchGraph(scope: Scope, graph: string | null, proceed: () => void = () => {}): Promise<unknown> {
 		return captureLock(this.home, async () => {
 			proceed();
@@ -239,8 +242,7 @@ export class Routing {
 						if (!unchanged()) bind(base, binding);
 						base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file, session);
 						snapshot = projectFileSnapshot(file);
-						writeProjectGraph(file, graph);
-						snapshot.written();
+						snapshot.written(writeProjectGraph(file, graph));
 					}, proceed);
 				} catch (error) {
 					snapshot?.undo();
@@ -250,33 +252,34 @@ export class Routing {
 			}
 			// Completed subagent sources stay with their original graph and drain there.
 			const sources = current.sources().filter(source => !source.sealed && source.session === session);
-			// A bounded catch-up ensures we never skip old experience to switch quickly. An
-			// existing binding cannot change under the capture lock, so its catch-up commits
-			// as it goes. A session with no binding yet (a legacy source) is caught up inside
-			// the transaction that accepts its binding, so nothing is committed for a binding
-			// that turns out to be another's.
-			if (existing) {
-				for (const source of sources) {
-					for (let i = 0; ; i++) {
-						await collectWaiting(current, source.id, proceed);
-						if (caughtUp(current, source, i)) break;
-					}
+			// A bounded catch-up ensures we never skip old experience to switch quickly. Its
+			// reads commit as they go, against an accepted binding: a session with no binding
+			// yet (a legacy source, or one already in its project graph's store) is bound
+			// first, to the graph it is already captured to, in a write transaction that runs
+			// the conflicting-binding check and the deadline check. That is the binding the
+			// session's own capture records; it changes no graph. So nothing is committed for
+			// a binding that turns out to be another's, a retry after the read cap continues
+			// where this call stopped, and each read is its own transaction that checks the
+			// clock before it reads and before it commits, with the event loop let go between
+			// reads so the deadline timer can fire.
+			let bound = existing;
+			if (!bound && sources.length) {
+				await base.writeTransaction(() => { if (!unchanged()) bind(base, binding); }, proceed);
+				bound = true;
+			}
+			for (const source of sources) {
+				for (let i = 0; ; i++) {
+					await new Promise(resolve => setImmediate(resolve));
+					proceed();
+					await collectWaiting(current, source.id, proceed);
+					if (caughtUp(current, source, i)) break;
 				}
 			}
 			// Recovery rewrites the session's binding from the journal; a new session is bound
 			// (to the graph it leaves) with the journal, so select() cannot bind it elsewhere.
 			await base.writeTransaction(() => {
-				const bound = unchanged();
-				if (!existing) {
-					for (const source of sources) {
-						for (let i = 0; ; i++) {
-							if (current === base) collectWithin(current, source.id);
-							else current.immediate(() => collectWithin(current, source.id));
-							if (caughtUp(current, source, i)) break;
-						}
-					}
-				}
-				if (!bound) bind(base, binding);
+				const accepted = unchanged() || bound;
+				if (!accepted) bind(base, binding);
 				const change: Switch = { id: randomUUID(), session: session!, from: binding.graph, graph, file, cwd: binding.cwd, sources, phase: "prepared" };
 				for (const destination of [change.from, graph]) base.db.prepare("INSERT OR IGNORE INTO project_graphs VALUES (?)").run(destination ?? "");
 				base.db.prepare("INSERT INTO graph_switches VALUES (?,?)").run(session, JSON.stringify(change));

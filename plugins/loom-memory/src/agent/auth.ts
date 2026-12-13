@@ -25,16 +25,28 @@ export class AuthLockFaultError extends Error {
 	constructor(path: string) { super(`Loom's authentication lock (${path}) is not a lock directory this plugin can use; remove it.`); }
 }
 
-/** The work under the lock finished, but the lock could not be released: another process
- * held auth.guard for the whole release wait, the guard could not be opened, or the
- * owner could not be checked. The lock is marked released when that is possible, so the
- * next waiter that gets the guard takes it over at once; otherwise it is reclaimed as
- * stale after 30 s. Either way the call does not report success. `result` is what the
- * work under the lock returned: it completed, and what it saved stays saved. */
+/** Why a release could not remove the lock. `busy`: another process held auth.guard for the
+ * whole release wait. `guard`: auth.guard could not be opened or locked, which the next
+ * attempt needs too. `check`: under the guard, the lock could not be checked or removed (its
+ * owner file unreadable or missing, the directory not movable). */
+export type ReleaseFailure = "busy" | "guard" | "check";
+
+/** The work under the lock finished, but the lock could not be released. The lock is
+ * marked released when that is possible, and `marked` is true only when the next waiter of
+ * this version can use that mark: auth.lock is still this holder's directory, its owner
+ * file names this holder and can be read, the marker is a regular file, and the failure was
+ * not the guard itself. Only then does the next waiter take it over at once; otherwise it
+ * waits for the 30 s staleness cutoff (or, with a broken guard, for the guard to be
+ * fixed). Either way the call does not report success. `result` is what the work under
+ * the lock returned: it completed, and what it saved stays saved. */
 export class AuthLockReleaseError extends Error {
 	override name = "AuthLockReleaseError";
-	constructor(readonly marked: boolean, readonly result: unknown = undefined) {
-		super(`Loom's authentication lock could not be released${marked ? "; it is marked released, so the next attempt takes it over at once" : "; it is reclaimed after 30 s"}. Retry shortly.`);
+	constructor(readonly marked: boolean, readonly result: unknown = undefined, readonly reason: ReleaseFailure = "busy", readonly guard = "auth.guard") {
+		super(`Loom's authentication lock could not be released (${reason === "busy" ? "another process held its guard busy"
+			: reason === "guard" ? `its guard, ${guard}, could not be opened` : "it could not be checked or removed"})${marked
+			? "; it is marked released, so the next attempt takes it over at once. Retry shortly."
+			: reason === "guard" ? `; sign-in and token refresh stay unavailable until ${guard} is a file the current user can open, or is removed.`
+			: "; it is reclaimed after 30 s, so retry after that."}`);
 	}
 }
 
@@ -171,35 +183,57 @@ export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 1
 
 	/** Removes the lock when it is still this holder's. Any release that cannot say so
 	 * (the guard is busy or cannot be opened, the owner cannot be read, the removal fails)
-	 * marks the lock released and throws; it never returns as if the lock were gone. */
+	 * marks the lock released where it can and throws; it never returns as if the lock were
+	 * gone. */
 	async function release(result?: unknown): Promise<void> {
-		let settled = false;
+		let entered = false, settled = false, busy = false;
 		try {
 			const done = await guarded(home, async () => {
+				entered = true;
 				const info = await lstat(path).catch((error: unknown) => { if (code(error) === "ENOENT") return undefined; throw error; });
-				let ours = false;
-				if (info?.isDirectory()) {
-					// An owner file not there yet is a replacement's that has not published its
-					// token (this holder's was written before `fn` ran); one that cannot be read
-					// is not known to be someone else's, and the release is not reported done.
-					ours = published ? await readFile(join(path, "owner"), "utf8")
-						.then(current => current === owner, (error: unknown) => { if (code(error) === "ENOENT") return false; throw error; })
-						: info.ino === mine;
-				}
-				if (ours) await rm(path, { recursive: true, force: true });
+				// Gone, something else, or a different directory (another inode): a replacement's.
+				if (!info?.isDirectory() || (mine !== undefined && info.ino !== mine)) { settled = true; return; }
+				if (published) {
+					const current = await readFile(join(path, "owner"), "utf8").catch((error: unknown) => { if (code(error) === "ENOENT") return undefined; throw error; });
+					if (current === undefined) {
+						// This holder's directory (same inode) without its owner file: the token is
+						// put back, exclusively, so the marker below can be matched to it. A
+						// replacement that reused the inode and writes its own token afterwards
+						// overwrites it, and the marker then names nobody.
+						if (mine === undefined) { settled = true; return; }
+						await writeFile(join(path, "owner"), owner, { flag: "wx", mode: 0o600 }).catch((error: unknown) => { if (code(error) !== "EEXIST") throw error; });
+						if (await readFile(join(path, "owner"), "utf8") !== owner) { settled = true; return; }
+						throw new Error("The lock's owner file was missing.");
+					}
+					if (current !== owner) { settled = true; return; }
+				} else if (mine === undefined) { settled = true; return; }
+				// Moved aside in one step, so a removal that fails part way never leaves this
+				// lock at auth.lock without its owner file.
+				const tomb = `${path}.${randomBytes(8).toString("hex")}.released`;
+				await rename(path, tomb);
 				settled = true;
+				await rm(tomb, { recursive: true, force: true }).catch(() => {});
 			}, RELEASE_WAIT_MS);
 			if (done !== GUARD_BUSY) return;
+			busy = true;
 		} catch {
 			// Closing the guard failed after the lock was removed (or found not ours): released.
 			if (settled) return;
 		}
-		// Without the guard the lock cannot be removed safely (a waiter may be replacing it).
-		// Marking it with this owner's token lets the next waiter that gets the guard take
-		// it over at once; a marker that lands in a replacement names the wrong owner.
-		const marked = published && await writeFile(marker(path, owner), "", { flag: "wx", mode: 0o600 })
-			.then(() => true, (error: unknown) => code(error) === "EEXIST");
-		throw new AuthLockReleaseError(marked, result);
+		const reason: ReleaseFailure = busy ? "busy" : entered ? "check" : "guard";
+		// The lock was not removed (without the guard it cannot be, safely: a waiter may be
+		// replacing it). Marking it with this owner's token lets the next waiter that gets the
+		// guard take it over at once; a marker that lands in a replacement names the wrong
+		// owner. Whether that will work is checked, not assumed: see AuthLockReleaseError.
+		if (published) await writeFile(marker(path, owner), "", { flag: "wx", mode: 0o600 }).catch(() => {});
+		throw new AuthLockReleaseError(reason !== "guard" && published && await takeover(), result, reason, join(home, "auth.guard"));
+	}
+	/** Whether the next waiter's released() check would pass on this holder's lock. */
+	async function takeover(): Promise<boolean> {
+		const info = await lstat(path).catch(() => undefined);
+		if (!info?.isDirectory() || (mine !== undefined && info.ino !== mine)) return false;
+		if (await readFile(join(path, "owner"), "utf8").catch(() => undefined) !== owner) return false;
+		return released(path);
 	}
 }
 

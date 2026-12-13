@@ -107,13 +107,18 @@ export class Store {
 		catch (error) { try { this.db.close(); } catch { /* already closed */ } throw error; }
 	}
 	/** As the constructor, but a schema setup or migration that meets another process's
-	 * write lock does not block the event loop: it is retried, for up to the usual 3 s, and
-	 * `waiting` runs before every retry and may throw to give up. */
+	 * write lock does not block the event loop: it is retried, for up to the usual 3 s (then
+	 * WriterBusy), and `waiting` runs before every retry and may throw to give up. */
 	static async opening(home: string, config: Config, waiting: () => void = () => {}): Promise<Store> {
 		const until = Date.now() + WRITER_WAIT_MS;
 		for (;;) {
 			try { return new Store(home, config, 0); }
-			catch (error) { if (!busy(error) || Date.now() >= until) throw error; }
+			catch (error) {
+				if (!busy(error)) throw error;
+				// Still contended after the usual wait: the same retryable error as every
+				// other writer wait on this path, not SQLite's raw busy error.
+				if (Date.now() >= until) throw new WriterBusy();
+			}
 			await pause();
 			waiting();
 		}

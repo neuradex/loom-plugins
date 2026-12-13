@@ -100,19 +100,21 @@ export function registerGraphTools(server: McpServer, routing: Routing, fetcher 
 		} finally { clearTimeout(timer); controller.abort(); }
 	};
 	server.registerTool("list_graphs", { description: "List accessible Loom graphs before switching. Each team organization has one team graph (isOrgDefault, label \"<org> (team)\") that every member can read and write without an owner creating anything — use it for work the team should share.", inputSchema: {}, annotations: { readOnlyHint: true } },
-		() => run(async deadline => graphs(await routing.base(), fetcher, deadline)));
+		() => run(async deadline => graphs(await routing.base(() => checkDeadline(deadline)), fetcher, deadline)));
 	server.registerTool("list_graph_organizations", { description: "List organizations, your role and each organization's team graph (defaultGraph). Members already have the team graph; only owners create additional graphs.", inputSchema: {}, annotations: { readOnlyHint: true } },
-		() => run(async deadline => request(await routing.base(), "/me/organizations", undefined, fetcher, deadline)));
+		() => run(async deadline => request(await routing.base(() => checkDeadline(deadline)), "/me/organizations", undefined, fetcher, deadline)));
 	server.registerTool("create_graph", {
 		description: "Create an additional graph when the user explicitly asks for a new one (organization owners only), using the same API as Loom CLI. To record work the team shares, switch to the organization's existing team graph instead. Creation does not switch sessions: call switch_graph next if requested. Check list_graphs after ambiguous failure before retrying.",
 		inputSchema: { organization_id: z.string().uuid(), slug, name: z.string().trim().min(1).max(200) }, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-	}, ({ organization_id, ...input }) => run(async deadline => request(await routing.base(), `/me/organizations/${organization_id}/graphs`, input, fetcher, deadline), "The graph may still be created: check list_graphs before retrying."));
+	}, ({ organization_id, ...input }) => run(async deadline => request(await routing.base(() => checkDeadline(deadline)), `/me/organizations/${organization_id}/graphs`, input, fetcher, deadline), "The graph may still be created: check list_graphs before retrying."));
 	server.registerTool("switch_graph", {
 		description: "Switch this running session and its .loom.yml to an accessible graph requested by the user. graph is a slug from list_graphs, an organization name (or \"org:<name>\") for that organization's team graph, or empty/\"personal\" for personal memory. Use its current receipt; if recall failed, pass the host session_id and absolute cwd. Old queued experience and receipts stay in their original graph; subsequent capture uses the selected graph. Other running sessions keep their graph.",
 		inputSchema: { graph: z.string().max(205), receipt: z.string().uuid().optional(), session_id: z.string().min(1).optional(), cwd: z.string().optional() },
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
 	}, ({ graph, receipt, session_id, cwd }) => run(async deadline => {
-		const base = await routing.base();
+		// A cold open (schema setup, migrations) polls for another process's write lock, as
+		// every later step does, so the deadline still answers while it is contended.
+		const base = await routing.base(() => checkDeadline(deadline));
 		const available = await graphs(base, fetcher, deadline);
 		const target = resolveGraphTarget(graph, available.graphs);
 		if (target !== null && !slug.safeParse(target).success) throw new Error("The requested graph has a slug .loom.yml cannot hold. No configuration was changed.");

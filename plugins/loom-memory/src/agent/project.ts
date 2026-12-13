@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync, renameSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parseDocument, parse } from "yaml";
@@ -28,25 +28,50 @@ export function resolveProject(cwd: string): Project {
 	}
 }
 
+/** What one write of .loom.yml put at the path: the inode, bytes and permissions of the
+ * file it renamed into place, taken from that file before the rename. */
+export interface ProjectWrite { ino: bigint; bytes: Buffer; mode: number }
+
 /** Edit the YAML document, preserving comments and unrelated settings. */
-export function writeProjectGraph(file: string, graph: string | null): void {
+export function writeProjectGraph(file: string, graph: string | null): ProjectWrite {
 	if (existsSync(file)) readProjectFile(file);
 	const source = existsSync(file) ? readFileSync(file, "utf8") : "";
 	const doc = parseDocument(source);
 	if (doc.errors.length) throw new Error("Repair .loom.yml before switching graphs.");
 	doc.set("graph", graph ?? "");
 	const temporary = `${file}.${randomUUID()}.tmp`;
+	const bytes = Buffer.from(doc.toString());
 	try {
-		writeFileSync(temporary, doc.toString(), { flag: "wx", mode: existsSync(file) ? statSync(file).mode & 0o777 : 0o644 });
+		const fd = openSync(temporary, "wx", existsSync(file) ? statSync(file).mode & 0o777 : 0o644);
+		let written: ProjectWrite;
+		try {
+			writeFileSync(fd, bytes);
+			const info = fstatSync(fd, { bigint: true });
+			written = { ino: info.ino, bytes, mode: Number(info.mode & 0o7777n) };
+		} finally { closeSync(fd); }
 		renameSync(temporary, file);
+		return written;
 	} finally { rmSync(temporary, { force: true }); }
 }
 
-/** What is at `file` now, so that a write made after this can be undone: `written()` once
- * the write has landed, `undo()` to put back what was there (a regular file's bytes and
- * permissions, a symlink, or nothing). Undo changes nothing when the path no longer holds
- * what was written, so a later edit by someone else is never clobbered. */
-export function projectFileSnapshot(file: string): { written(): void; undo(): void } {
+/** Whether `path` holds exactly what `write` put there: the same regular file, bytes and
+ * permissions. An edit in place (truncated and rewritten, or chmod) or a replacement is not. */
+function holds(path: string, write: ProjectWrite): boolean {
+	try {
+		const info = lstatSync(path, { bigint: true });
+		return info.isFile() && info.ino === write.ino && Number(info.mode & 0o7777n) === write.mode && readFileSync(path).equals(write.bytes);
+	} catch { return false; }
+}
+
+/** What is at `file` now, so that a write made after this can be undone: `written()` with
+ * what the write put there once it has landed, `undo()` to put back what was there (a
+ * regular file's bytes and permissions, a symlink, or nothing). Undo changes nothing when
+ * the path no longer holds exactly what was written, so an edit made since by someone else
+ * (a rewrite in place, a chmod, a replacement) is never clobbered: the file is first moved
+ * aside in one step, checked there, and put back without replacing anything that appeared
+ * at the path meanwhile when it is not ours; what was there before is put back the same
+ * way, never over a newcomer. */
+export function projectFileSnapshot(file: string): { written(write: ProjectWrite): void; undo(): void } {
 	let before: { kind: "missing" } | { kind: "link"; target: string } | { kind: "file"; bytes: Buffer; mode: number };
 	try {
 		const info = lstatSync(file);
@@ -55,20 +80,33 @@ export function projectFileSnapshot(file: string): { written(): void; undo(): vo
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		before = { kind: "missing" };
 	}
-	let ours: bigint | undefined;
+	let ours: ProjectWrite | undefined;
 	return {
-		written() { ours = lstatSync(file, { bigint: true }).ino; },
+		written(write) { ours = write; },
 		undo() {
-			if (ours === undefined) return;
-			const now = (() => { try { return lstatSync(file, { bigint: true }); } catch { return undefined; } })();
-			if (!now || now.ino !== ours) return;
-			if (before.kind === "missing") { rmSync(file, { force: true }); return; }
-			const temporary = `${file}.${randomUUID()}.tmp`;
+			if (ours === undefined || !holds(file, ours)) return;
+			const aside = `${file}.${randomUUID()}.undo`;
+			try { renameSync(file, aside); } catch { return; }
+			if (!holds(aside, ours)) {
+				// Changed between the check and the move: put it back, unless something new is
+				// at the path by now, in which case it stays beside it rather than be lost.
+				try { linkSync(aside, file); rmSync(aside, { force: true }); } catch { /* kept at `aside` */ }
+				return;
+			}
 			try {
-				if (before.kind === "link") symlinkSync(before.target, temporary);
-				else { writeFileSync(temporary, before.bytes, { flag: "wx", mode: before.mode }); chmodSync(temporary, before.mode); }
-				renameSync(temporary, file);
-			} finally { rmSync(temporary, { force: true }); }
+				if (before.kind === "link") symlinkSync(before.target, file);
+				else if (before.kind === "file") {
+					const temporary = `${file}.${randomUUID()}.tmp`;
+					try {
+						writeFileSync(temporary, before.bytes, { flag: "wx", mode: before.mode }); chmodSync(temporary, before.mode);
+						linkSync(temporary, file);
+					} finally { rmSync(temporary, { force: true }); }
+				}
+			} catch (error) {
+				// Something new took the path while it was empty: it is kept. Any other failure
+				// leaves the switch's write where it was rather than nothing at all.
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") { try { linkSync(aside, file); } catch { /* path taken */ } throw error; }
+			} finally { rmSync(aside, { force: true }); }
 		},
 	};
 }
