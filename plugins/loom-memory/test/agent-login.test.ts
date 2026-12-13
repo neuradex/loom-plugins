@@ -10,7 +10,7 @@ import { SignJWT } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { credentialRedactor, readConfig, retireLoginKeys, saveConfig } from "../src/agent/config.js";
-import { accessToken, enroll, refreshLimits } from "../src/agent/auth.js";
+import { enroll } from "../src/agent/auth.js";
 import { Redactor } from "../src/agent/redact.js";
 import { ALREADY_CONNECTED, CLIENT_FILE, directLoginLink, finishLoginFromUrl, LOGIN_FILE, loginGuidance, loginLink, runLoginListener, shellQuote } from "../src/agent/login.js";
 import { connectionHook, createRuntime, mergeHookOutput } from "../src/agent/runtime.js";
@@ -893,7 +893,8 @@ describe("the plugin's own browser login", () => {
 		expect(first.systemMessage).toContain("/mcp");
 		expect((await connectionHook({ hook_event_name: "UserPromptSubmit", session_id: "s1" }, home, { launch })).systemMessage).toBeUndefined();
 		expect((await connectionHook({ hook_event_name: "UserPromptSubmit", session_id: "s2" }, home, { launch })).systemMessage).toBeDefined();
-		expect((await connectionHook({ hook_event_name: "SessionStart", session_id: "s1" }, home, { launch })).systemMessage).toBeDefined();
+		// A later SessionStart of the same session (a resume) does not repeat a link it showed.
+		expect((await connectionHook({ hook_event_name: "SessionStart", session_id: "s1" }, home, { launch })).systemMessage).toBeUndefined();
 		// The record keeps no part of the link's secret.
 		const key = new URL(String(first.systemMessage).match(/sign in: (\S+)/)![1]!).pathname.split("/")[2]!;
 		const records = await readdir(join(home, "login-notice"));
@@ -915,6 +916,13 @@ describe("the plugin's own browser login", () => {
 		for (let i = 0; i < 100 && !existsSync(join(home, LOGIN_FILE)); i++) await new Promise(resolve => setTimeout(resolve, 50));
 	});
 
+	it.each(["SessionStart", "UserPromptSubmit"])("shows a link once to concurrent %s hooks of one session", async event => {
+		const { home, launch } = await setup();
+		await loginLink(home, { launch });
+		const outputs = await Promise.all(Array.from({ length: 8 }, () => connectionHook({ hook_event_name: event, session_id: "same" }, home, { launch })));
+		expect(outputs.filter(output => output.systemMessage)).toHaveLength(1);
+	});
+
 	it("records concurrent sessions' notices without losing any", async () => {
 		const { home, launch } = await setup();
 		await loginLink(home, { launch });
@@ -923,27 +931,5 @@ describe("the plugin's own browser login", () => {
 		expect(first.every(output => output.systemMessage)).toBe(true);
 		const again = await Promise.all(sessions.map(session => connectionHook({ hook_event_name: "UserPromptSubmit", session_id: session }, home, { launch })));
 		expect(again.filter(output => output.systemMessage)).toHaveLength(0);
-	});
-
-	it("shows a link once to concurrent prompts of one session", async () => {
-		const { home, launch } = await setup();
-		await loginLink(home, { launch });
-		const outputs = await Promise.all(Array.from({ length: 8 }, () => connectionHook({ hook_event_name: "UserPromptSubmit", session_id: "same" }, home, { launch })));
-		expect(outputs.filter(output => output.systemMessage)).toHaveLength(1);
-	});
-
-	it("saves a rotated refresh token even when Loom's answer body arrives after the refresh timeout", async () => {
-		const { home, fake } = await setup();
-		const refreshToken = `refresh-${randomUUID()}`; fake.refreshTokens.add(refreshToken);
-		await saveConfig({ token: await sign(), userId: USER_ID, url: fake.url, oauth: { refreshToken, expiresAt: Date.now() + 10_000 } }, home);
-		const previous = refreshLimits.timeoutMs;
-		refreshLimits.timeoutMs = 300; cleanup.push(() => { refreshLimits.timeoutMs = previous; });
-		fake.slowRefreshBodyMs = 800;
-		await accessToken(home, await readConfig(home), fetch);
-		const saved = await readConfig(home);
-		// The new refresh token is the one Loom now accepts, and it was stored.
-		expect(saved.oauth?.refreshToken).not.toBe(refreshToken);
-		expect(fake.refreshTokens.has(saved.oauth!.refreshToken)).toBe(true);
-		expect(saved.oauth?.needsReconnect).toBeUndefined();
 	});
 });
