@@ -61,6 +61,7 @@ describe("sessionIdentity", () => {
 		["control characters", { LOOM_HARNESS: "or\nca", LOOM_AGENT_ID: "a\u00001", LOOM_AGENT_NAME: "Bot" }],
 		["a line break that trimming would hide", { LOOM_HARNESS: "orca\n", LOOM_AGENT_ID: "\ta1", LOOM_AGENT_NAME: "Bot\r\n" }],
 		["line and paragraph separators", { LOOM_HARNESS: "orca\u2028", LOOM_AGENT_ID: "a1", LOOM_AGENT_NAME: "Bot\u2029x" }],
+		["bidi marks", { LOOM_HARNESS: "orca\u200e", LOOM_AGENT_ID: "a1\u200f", LOOM_AGENT_NAME: "\u061cBot" }],
 		["bidi controls", { LOOM_HARNESS: "\u202eorca", LOOM_AGENT_ID: "a1", LOOM_AGENT_NAME: "Bot\u2066" }],
 	])("declares no identity for %s", (_name, env) => {
 		expect(sessionIdentity(env)).toBeUndefined();
@@ -139,6 +140,32 @@ describe("session identity delivery", () => {
 		await drain(store, flaky, true);
 		const ends = requests.filter((request) => request.path.endsWith("/session-end"));
 		expect(ends.map((request) => request.body)).toEqual([{ session_id: source.segment, session_identity: BOT_IDENTITY }]);
+	});
+	it("stores the identity scrubbed, so a rotated-out token is never sent later", async () => {
+		const dir = scratch(); const secret = "loom-test-access-token-0123456789";
+		const store = new Store(dir, validateConfig({ token: secret, url: "http://127.0.0.1:9999" }));
+		cleanup.push(() => store.close());
+		const path = join(dir, "session.jsonl"); writeFileSync(path, '{"type":"user","content":"a"}\n');
+		loomEnv({ LOOM_AGENT_ID: "a1", LOOM_AGENT_NAME: `Bot ${secret}` });
+		captureHook(store, { session_id: "s", cwd: dir, transcript_path: path, hook_event_name: "Stop" });
+		const stored = store.sources().find((source) => source.session === "s")!.session_identity;
+		expect(stored).not.toContain(secret);
+		expect(decodeIdentity(stored)).toEqual({ agent: { id: "a1", name: "Bot [REDACTED]" } });
+	});
+	it("applies the length limit after scrubbing, the same way in episodes and in session-end", async () => {
+		const dir = scratch(); const secret = "loom-test-access-token-0123456789";
+		const store = new Store(dir, validateConfig({ token: secret, url: "http://127.0.0.1:9999" }));
+		cleanup.push(() => store.close());
+		const path = join(dir, "session.jsonl"); writeFileSync(path, "");
+		// A bearer value of 8 characters becomes "[REDACTED]", 2 longer: 199 characters as declared, 201 scrubbed.
+		const header = " authorization: Bearer abcdefgh";
+		const name = `${"n".repeat(199 - header.length)}${header}`;
+		expect(store.redactor().text(name).length).toBe(201);
+		const source = store.source("s", path, undefined, JSON.stringify({ harness: { name: "orca" }, agent: { id: "a1", name } }));
+		writeFileSync(path, '{"type":"user","content":"a"}\n'); collect(store, source.id); store.markEnded("s");
+		const requests: Array<{ path: string; body: any }> = []; await drain(store, successful(requests), true);
+		expect(requests[0]!.body.episodes[0].metadata.session_identity).toEqual({ harness: { name: "orca" } });
+		expect(requests[1]!.body.session_identity).toEqual({ harness: { name: "orca" } });
 	});
 	it("scrubs credentials from the identity in episodes and in session-end", async () => {
 		const dir = scratch(); const secret = "loom-test-access-token-0123456789";

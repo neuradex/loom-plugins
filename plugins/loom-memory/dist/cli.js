@@ -33628,7 +33628,7 @@ var Store = class {
 
 // plugins/loom-memory/src/agent/session-identity.ts
 var MAX = 200;
-var CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+var CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 function value(raw) {
   if (typeof raw !== "string" || CONTROL.test(raw)) return void 0;
   const text = raw.trim();
@@ -33667,7 +33667,7 @@ function redactIdentity(identity, redact) {
     const { id, name, role } = identity.agent;
     out.agent = role === void 0 ? { id: redact(id), name: redact(name) } : { id: redact(id), name: redact(name), role: redact(role) };
   }
-  return out;
+  return decodeIdentity(encodeIdentity(out));
 }
 function encodeIdentity(identity) {
   return identity ? JSON.stringify(identity) : null;
@@ -34185,7 +34185,7 @@ function captureHook(store, input) {
       store.db.prepare("UPDATE sources SET checkpoint=0 WHERE session=?").run(session);
     }
     const context = clientContext(process.env, typeof input.cwd === "string" ? input.cwd : void 0);
-    const declared = sessionIdentity(process.env);
+    const declared = redactIdentity(sessionIdentity(process.env), (text) => store.redactor().text(text));
     const source = store.source(session, transcript2, context, encodeIdentity(declared));
     try {
       if (transcript2 && existsSync2(transcript2)) collect(store, source.id);

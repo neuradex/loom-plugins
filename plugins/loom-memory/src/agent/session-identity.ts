@@ -23,9 +23,9 @@ export interface SessionIdentity {
 
 const MAX = 200;
 
-/** Control characters (C0, C1), line and paragraph separators, and bidi controls. */
+/** Control characters (C0, C1), line and paragraph separators, and bidi controls and marks. */
 // eslint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 
 /** A declared value: one line of text, at most 200 characters. A value holding any
  * control character, line break included, is rejected as written, before trimming. */
@@ -62,7 +62,9 @@ export function subagentIdentity(identity: SessionIdentity | undefined): Session
 }
 
 /** Every field through the credential redactor, so a token declared by mistake is
- * scrubbed on every path that sends the identity. */
+ * scrubbed before it is stored and again on every path that sends the identity.
+ * The result is validated again, so a field that redaction made too long is
+ * dropped the same way on every path. */
 export function redactIdentity(identity: SessionIdentity | undefined, redact: (text: string) => string): SessionIdentity | undefined {
 	if (!identity) return undefined;
 	const out: SessionIdentity = {};
@@ -74,7 +76,7 @@ export function redactIdentity(identity: SessionIdentity | undefined, redact: (t
 		const { id, name, role } = identity.agent;
 		out.agent = role === undefined ? { id: redact(id), name: redact(name) } : { id: redact(id), name: redact(name), role: redact(role) };
 	}
-	return out;
+	return decodeIdentity(encodeIdentity(out));
 }
 
 /** The stored form: canonical JSON, so an unchanged identity compares equal. */
