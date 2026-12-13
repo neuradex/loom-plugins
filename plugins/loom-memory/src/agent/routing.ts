@@ -16,6 +16,13 @@ export class RoutingError extends Error {
 		readonly detail: { project?: Project; graphs?: string[]; bindings?: Array<string | null> } = {}) { super(message); }
 }
 
+/** One code-unit ordering (locale-independent) for both arrays, so selection.graphs and
+ * the status rows built from `bindings` always line up. */
+function ambiguity(project: Project, graphs: Array<string | null>): { project: Project; graphs: string[]; bindings: Array<string | null> } {
+	const bindings = graphs.sort((a, b) => { const x = a ?? "personal", y = b ?? "personal"; return x < y ? -1 : x > y ? 1 : 0; });
+	return { project, graphs: bindings.map(graph => graph ?? "personal"), bindings };
+}
+
 export interface Scope { receipt?: string | undefined; cwd?: string | undefined; session?: string | undefined }
 interface Binding extends Project { session: string }
 interface Switch { id: string; session: string; from: string | null; graph: string | null; file: string; cwd: string; sources: Source[]; phase: "prepared" | "applied" }
@@ -90,8 +97,7 @@ export class Routing {
 			const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=?").all(project.cwd) as unknown as Binding[];
 			const graphs = new Set(bindings.map(binding => binding.graph));
 			if (graphs.size > 1) throw new RoutingError("Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.", "ambiguous_cwd",
-				{ project, graphs: [...graphs].map(graph => graph ?? "personal").sort(),
-					bindings: [...graphs].sort((a, b) => (a ?? "personal").localeCompare(b ?? "personal")) });
+				ambiguity(project, [...graphs]));
 			if (bindings[0]) project.graph = bindings[0].graph;
 			return { store: this.open({ ...base.config, graph: bindings[0] || project.file ? project.graph ?? undefined : base.config.graph }), project };
 		}

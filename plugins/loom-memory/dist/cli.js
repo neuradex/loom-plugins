@@ -34416,6 +34416,13 @@ var RoutingError = class extends Error {
   detail;
   name = "RoutingError";
 };
+function ambiguity(project, graphs2) {
+  const bindings = graphs2.sort((a, b) => {
+    const x = a ?? "personal", y = b ?? "personal";
+    return x < y ? -1 : x > y ? 1 : 0;
+  });
+  return { project, graphs: bindings.map((graph) => graph ?? "personal"), bindings };
+}
 var Routing = class {
   constructor(home) {
     this.home = home;
@@ -34494,11 +34501,7 @@ var Routing = class {
       if (graphs2.size > 1) throw new RoutingError(
         "Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.",
         "ambiguous_cwd",
-        {
-          project,
-          graphs: [...graphs2].map((graph) => graph ?? "personal").sort(),
-          bindings: [...graphs2].sort((a, b) => (a ?? "personal").localeCompare(b ?? "personal"))
-        }
+        ambiguity(project, [...graphs2])
       );
       if (bindings[0]) project.graph = bindings[0].graph;
       return { store: this.open({ ...base.config, graph: bindings[0] || project.file ? project.graph ?? void 0 : base.config.graph }), project };

@@ -176,6 +176,24 @@ describe("a directory whose sessions went to two graphs", () => {
 		expect(personal.error).toContain("could not be opened");
 		expect(personal.recall).toBeUndefined();
 	});
+	it("lists selection.graphs and the status rows in the same locale-independent order", async () => {
+		// Under da-DK collation "aa" sorts after "z"; a localeCompare ordering for one array and
+		// a code-unit sort for the other made the two disagree.
+		const original = String.prototype.localeCompare;
+		String.prototype.localeCompare = function (this: string, other: string) { return original.call(this, other, "da-DK"); } as typeof original;
+		try {
+			const home = scratch(); await saveConfig({ token: "fixture", url: "http://127.0.0.1:9" }, home);
+			const runtime = createRuntime(home, (async () => Response.json({ ok: true })) as typeof fetch); cleanup.push(() => runtime.close());
+			const base = await runtime.routing.base();
+			const insert = base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)");
+			insert.run("p", home, null, null);
+			insert.run("a", home, null, "aarhus");
+			insert.run("z", home, null, "zeta");
+			const status = await runtime.status({ cwd: home }) as { graphs: Array<{ graph: string }>; selection: { graphs: string[] } };
+			expect(status.selection.graphs).toEqual(["aarhus", "personal", "zeta"]);
+			expect(status.graphs.map(g => g.graph)).toEqual(status.selection.graphs);
+		} finally { String.prototype.localeCompare = original; }
+	});
 	it("keeps the selection and graphs when the account must reconnect", async () => {
 		const { home, call } = await mixed({ refreshToken: "r", expiresAt: Date.now() + 3_600_000, needsReconnect: true });
 		const { body } = await call("memory_status", { cwd: home });
