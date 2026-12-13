@@ -6,6 +6,7 @@ import { collect } from "./collector.js";
 import { captureLock } from "./capture-lock.js";
 import { Store, type Source } from "./store.js";
 import { resolveProject, writeProjectGraph, type Project } from "./project.js";
+import { moveOpenInquiries } from "./board.js";
 
 export interface Scope { receipt?: string | undefined; cwd?: string | undefined; session?: string | undefined }
 interface Binding extends Project { session: string }
@@ -111,6 +112,7 @@ export class Routing {
 					}
 					next.set(`switch:${change.id}`, true);
 				});
+				moveOpenInquiries(old, next, change.session, change.id);
 				writeProjectGraph(change.file, change.graph);
 				base.transaction(() => {
 					base.db.prepare("INSERT OR REPLACE INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(change.session, change.cwd, change.file, change.graph);

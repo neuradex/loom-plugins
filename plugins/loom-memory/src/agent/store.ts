@@ -117,15 +117,12 @@ export class Store {
 			 state TEXT NOT NULL DEFAULT 'open', answer TEXT, grounded TEXT NOT NULL DEFAULT '[]', anchors TEXT NOT NULL DEFAULT '[]',
 			 ref INTEGER, opened_at INTEGER NOT NULL, closed_at INTEGER, opened_seq INTEGER NOT NULL DEFAULT 0,
 			 landed TEXT NOT NULL DEFAULT '', landing_error TEXT, nudged INTEGER NOT NULL DEFAULT 0, open_floor INTEGER, close_floor INTEGER, open_grounded TEXT,
-			 open_attempted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session, id));
+			 open_attempted INTEGER NOT NULL DEFAULT 0, open_prompt TEXT, close_prompt TEXT, PRIMARY KEY (session, id));
 			CREATE TABLE IF NOT EXISTS touches (seq INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, file TEXT NOT NULL,
 			 at INTEGER NOT NULL DEFAULT (unixepoch()*1000));
 			CREATE TABLE IF NOT EXISTS board_todos (session TEXT PRIMARY KEY, todos TEXT NOT NULL);
 		`);
-		// A ledger created by a pre-release build of the board lacks the later columns.
-		for (const [name, definition] of [["open_floor", "INTEGER"], ["close_floor", "INTEGER"], ["open_grounded", "TEXT"], ["open_attempted", "INTEGER NOT NULL DEFAULT 0"]]) {
-			this.addInquiryColumn(name!, definition!);
-		}
+		this.upgradeInquiries();
 
 	}
 	/** Concurrent hook processes may open a pre-migration store at the same time. */
@@ -135,13 +132,30 @@ export class Store {
 		try { this.db.exec(`ALTER TABLE sources ADD COLUMN ${name} ${definition}`); }
 		catch (error) { if (!exists()) throw error; }
 	}
-	/** Like addSourceColumn: a concurrent opener may add the column first; any other
-	 * failure (BUSY past the timeout behind an older writer) leaves it missing and is thrown. */
-	private addInquiryColumn(name: string, definition: string): void {
-		const exists = () => this.db.prepare("PRAGMA table_info(inquiries)").all().some(row => row.name === name);
-		if (exists()) return;
-		try { this.db.exec(`ALTER TABLE inquiries ADD COLUMN ${name} ${definition}`); }
-		catch (error) { if (!exists()) throw error; }
+	/** A ledger written by a pre-release build of the board lacks later columns. They
+	 * are added, and its pending rows carried forward, in one write transaction: a
+	 * concurrent opener waits and then finds nothing to do, and a failure (BUSY past
+	 * the timeout behind an older writer) is thrown rather than leaving a ledger the
+	 * board cannot write. */
+	private upgradeInquiries(): void {
+		const added: Array<[string, string]> = [["open_floor", "INTEGER"], ["close_floor", "INTEGER"], ["open_grounded", "TEXT"],
+			["open_attempted", "INTEGER NOT NULL DEFAULT 0"], ["open_prompt", "TEXT"], ["close_prompt", "TEXT"]];
+		const columns = () => new Set(this.db.prepare("PRAGMA table_info(inquiries)").all().map((row) => String(row.name)));
+		if (added.every(([name]) => columns().has(name))) return;
+		this.transaction(() => {
+			const before = columns();
+			for (const [name, definition] of added) if (!before.has(name)) this.db.exec(`ALTER TABLE inquiries ADD COLUMN ${name} ${definition}`);
+			// e95b35e kept the start of the turn that last opened or closed the row;
+			// the floor is that start less the 10 s skew (board.ts TURN_SKEW_MS).
+			if (before.has("turn_at") && !before.has("open_floor")) {
+				this.db.exec(`UPDATE inquiries SET open_floor=turn_at-10001 WHERE turn_at IS NOT NULL AND state='open';
+				 UPDATE inquiries SET close_floor=turn_at-10001 WHERE turn_at IS NOT NULL AND state<>'open'`);
+			}
+			// Builds before open_attempted may have sent an open whose reply was lost.
+			// Marking every unlanded row costs at most one replayed open; a close sent
+			// without it could duplicate a committed open.
+			if (!before.has("open_attempted")) this.db.exec("UPDATE inquiries SET open_attempted=1 WHERE ref IS NULL AND landing_error IS NULL");
+		});
 	}
 	close(): void { this.db.close(); }
 	/** Scrubs this plugin's own credentials and OAuth-shaped values from captured text. */

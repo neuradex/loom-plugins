@@ -8,7 +8,7 @@ import { Routing, type Scope } from "./routing.js";
 import { readSettings } from "./settings.js";
 import { createAgentServer, deliverUsage } from "./server.js";
 import { drain } from "./delivery.js";
-import { deliverBoard } from "./board.js";
+import { boardBudget, deliverBoard, flushBudget } from "./board.js";
 
 /** Keep stdio available before authentication and adopt enrollment without restarting. */
 export function createRuntime(home = dataHome(), fetcher = fetch) {
@@ -53,7 +53,16 @@ export function createRuntime(home = dataHome(), fetcher = fetch) {
 		async pump(force = false) {
 			if (busy) return;
 			busy = true;
-			try { await captureLock(home, () => routing.recover()); for (const current of await routing.all()) { await drain(current, fetcher, force); await deliverUsage(current, fetcher); await deliverBoard(current, fetcher); } }
+			try {
+				await captureLock(home, () => routing.recover());
+				const stores = await routing.all();
+				for (const current of stores) { await drain(current, fetcher, force); await deliverUsage(current, fetcher); }
+				// The board goes last, under one allowance for the whole pump, so no graph's
+				// backlog delays another graph's capture or usage. A forced pump is the
+				// SessionEnd/explicit flush: nothing follows it, so it lands everything.
+				const budget = force ? flushBudget() : boardBudget();
+				for (const current of stores) await deliverBoard(current, fetcher, budget);
+			}
 			catch (error) { if (!(error instanceof NotConnectedError)) console.error("Loom collector is waiting for recovery; queued experience is retained."); }
 			finally { busy = false; }
 		},

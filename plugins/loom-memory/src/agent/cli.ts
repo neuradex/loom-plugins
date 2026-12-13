@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { dataHome, NotConnectedError, readConfig, saveConfig } from "./config.js";
 import { captureHook, hookLockWaitMs, recallHook, startFinalDrain } from "./hooks.js";
-import { boardHook, stopEndsTurn } from "./board.js";
+import { boardHookAcross, sealReported, stopEndsTurn } from "./board.js";
 import { sessionOrientation } from "./orientation.js";
 import { readSettings } from "./settings.js";
 import { connectionHook, createRuntime } from "./runtime.js";
@@ -88,11 +88,14 @@ async function main(): Promise<void> {
 				}
 				// The board reads and writes SQLite only; it shares the lock with capture.
 				// It runs first: a Stop it blocks does not end the turn, so receipts stay open.
-				const board = boardHook(selected.store, input);
+				const board = boardHookAcross(selected.store, await runtime.routing.all(), input);
 				const endsTurn = stopEndsTurn(input, board);
 				const captureError = captureHook(selected.store, input, endsTurn);
 				// A switch can leave the current turn's receipt in an earlier graph.
-				if (endsTurn === true || event === "Interrupt") {
+				// A switch can leave a reported receipt in an earlier graph too.
+				if (board.decision === "block") for (const prior of await runtime.routing.all()) sealReported(prior, String(input.session_id ?? ""));
+				// SessionEnd ends a turn that never reached a completing Stop.
+				if (endsTurn === true || event === "Interrupt" || event === "SessionEnd") {
 					for (const prior of await runtime.routing.all()) {
 						prior.db.prepare("UPDATE receipts SET state=CASE WHEN ? THEN 'aborted' WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'")
 							.run(event === "Interrupt" ? 1 : 0, String(input.session_id ?? ""));

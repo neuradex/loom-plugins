@@ -33318,14 +33318,12 @@ var Store = class {
 			 state TEXT NOT NULL DEFAULT 'open', answer TEXT, grounded TEXT NOT NULL DEFAULT '[]', anchors TEXT NOT NULL DEFAULT '[]',
 			 ref INTEGER, opened_at INTEGER NOT NULL, closed_at INTEGER, opened_seq INTEGER NOT NULL DEFAULT 0,
 			 landed TEXT NOT NULL DEFAULT '', landing_error TEXT, nudged INTEGER NOT NULL DEFAULT 0, open_floor INTEGER, close_floor INTEGER, open_grounded TEXT,
-			 open_attempted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session, id));
+			 open_attempted INTEGER NOT NULL DEFAULT 0, open_prompt TEXT, close_prompt TEXT, PRIMARY KEY (session, id));
 			CREATE TABLE IF NOT EXISTS touches (seq INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, file TEXT NOT NULL,
 			 at INTEGER NOT NULL DEFAULT (unixepoch()*1000));
 			CREATE TABLE IF NOT EXISTS board_todos (session TEXT PRIMARY KEY, todos TEXT NOT NULL);
 		`);
-    for (const [name, definition] of [["open_floor", "INTEGER"], ["close_floor", "INTEGER"], ["open_grounded", "TEXT"], ["open_attempted", "INTEGER NOT NULL DEFAULT 0"]]) {
-      this.addInquiryColumn(name, definition);
-    }
+    this.upgradeInquiries();
   }
   home;
   config;
@@ -33340,16 +33338,31 @@ var Store = class {
       if (!exists()) throw error51;
     }
   }
-  /** Like addSourceColumn: a concurrent opener may add the column first; any other
-   * failure (BUSY past the timeout behind an older writer) leaves it missing and is thrown. */
-  addInquiryColumn(name, definition) {
-    const exists = () => this.db.prepare("PRAGMA table_info(inquiries)").all().some((row) => row.name === name);
-    if (exists()) return;
-    try {
-      this.db.exec(`ALTER TABLE inquiries ADD COLUMN ${name} ${definition}`);
-    } catch (error51) {
-      if (!exists()) throw error51;
-    }
+  /** A ledger written by a pre-release build of the board lacks later columns. They
+   * are added, and its pending rows carried forward, in one write transaction: a
+   * concurrent opener waits and then finds nothing to do, and a failure (BUSY past
+   * the timeout behind an older writer) is thrown rather than leaving a ledger the
+   * board cannot write. */
+  upgradeInquiries() {
+    const added = [
+      ["open_floor", "INTEGER"],
+      ["close_floor", "INTEGER"],
+      ["open_grounded", "TEXT"],
+      ["open_attempted", "INTEGER NOT NULL DEFAULT 0"],
+      ["open_prompt", "TEXT"],
+      ["close_prompt", "TEXT"]
+    ];
+    const columns = () => new Set(this.db.prepare("PRAGMA table_info(inquiries)").all().map((row) => String(row.name)));
+    if (added.every(([name]) => columns().has(name))) return;
+    this.transaction(() => {
+      const before = columns();
+      for (const [name, definition] of added) if (!before.has(name)) this.db.exec(`ALTER TABLE inquiries ADD COLUMN ${name} ${definition}`);
+      if (before.has("turn_at") && !before.has("open_floor")) {
+        this.db.exec(`UPDATE inquiries SET open_floor=turn_at-10001 WHERE turn_at IS NOT NULL AND state='open';
+				 UPDATE inquiries SET close_floor=turn_at-10001 WHERE turn_at IS NOT NULL AND state<>'open'`);
+      }
+      if (!before.has("open_attempted")) this.db.exec("UPDATE inquiries SET open_attempted=1 WHERE ref IS NULL AND landing_error IS NULL");
+    });
   }
   close() {
     this.db.close();
@@ -33769,7 +33782,7 @@ import { randomUUID as randomUUID6 } from "node:crypto";
 
 // plugins/loom-memory/src/agent/board.ts
 import { isAbsolute as isAbsolute2, relative, resolve as resolve3, sep } from "node:path";
-import { randomUUID as randomUUID5 } from "node:crypto";
+import { createHash as createHash2, randomUUID as randomUUID5 } from "node:crypto";
 var BOARD_TAG_OPEN = "<loom.system.board>";
 var BOARD_TAG_CLOSE = "</loom.system.board>";
 var BUDGET_CHARS = 1200;
@@ -33781,6 +33794,13 @@ var LANDING_GROUNDING_WAIT_MS = 6e4;
 var TURN_SKEW_MS = 1e4;
 var BOARD_REQUESTS_PER_PUMP = 3;
 var BOARD_PUMP_BUDGET_MS = 15e3;
+var FLUSH_BUDGET_MS = 12e4;
+function boardBudget(limits = { requests: BOARD_REQUESTS_PER_PUMP, budgetMs: BOARD_PUMP_BUDGET_MS }) {
+  return { requests: limits.requests, deadline: Date.now() + limits.budgetMs };
+}
+function flushBudget() {
+  return boardBudget({ requests: Infinity, budgetMs: FLUSH_BUDGET_MS });
+}
 var GROUNDING_HISTORY = 16;
 var SERVER_ANSWER_MAX = 32e3;
 var SERVER_TEXT_MAX = 2e3;
@@ -33842,6 +33862,10 @@ function currentFile(store, session) {
   const row = store.db.prepare("SELECT file FROM touches WHERE session=? ORDER BY seq DESC LIMIT 1").get(session);
   return row ? String(row.file) : null;
 }
+function promptKey(text) {
+  const normal = text.replace(/\s+/g, " ").trim();
+  return normal ? createHash2("sha256").update(normal).digest("hex").slice(0, 24) : null;
+}
 function turnKey(session) {
   return `turnAt:${session}`;
 }
@@ -33854,17 +33878,20 @@ function groundingFloor(store, session) {
   if (!turn) return null;
   return Math.max(turn.at - TURN_SKEW_MS - 1, turn.prev === null ? -Infinity : turn.prev + TURN_SKEW_MS);
 }
+function scrubFlat(store, text) {
+  const redactor = store.redactor();
+  return redactor.text(redactor.text(text).replace(/\s+/g, " ").trim());
+}
 function openInquiry(store, session, question, why) {
   return store.transaction(() => {
     const count = Number(store.db.prepare("SELECT COUNT(*) n FROM inquiries WHERE session=?").get(session).n);
     const id = `q${count + 1}`;
     const here = currentFile(store, session);
     const anchors = here ? [`file:${here}`] : [];
-    const redactor = store.redactor();
-    const title = gist(redactor.text(question), TITLE_MAX);
+    const title = gist(scrubFlat(store, question), SERVER_TEXT_MAX);
     if (!title) throw new Error("The question is empty.");
-    const reason = gist(redactor.text(why ?? ""), SERVER_TEXT_MAX);
-    store.db.prepare(`INSERT INTO inquiries(session,id,title,why,anchors,opened_at,opened_seq,open_floor) VALUES (?,?,?,?,?,?,?,?)`).run(session, id, title, reason || null, JSON.stringify(anchors), Date.now(), touchSeq(store, session), groundingFloor(store, session));
+    const reason = gist(scrubFlat(store, why ?? ""), SERVER_TEXT_MAX);
+    store.db.prepare(`INSERT INTO inquiries(session,id,title,why,anchors,opened_at,opened_seq,open_floor,open_prompt) VALUES (?,?,?,?,?,?,?,?,?)`).run(session, id, title, reason || null, JSON.stringify(anchors), Date.now(), touchSeq(store, session), groundingFloor(store, session), currentTurn(store, session)?.prompt ?? null);
     return getInquiry(store, session, id);
   });
 }
@@ -33883,7 +33910,7 @@ function closeInquiry(store, session, id, input) {
     const since = touchedFiles(store, session, item.opened_seq, AUTO_GROUNDED_MAX);
     const auto = (since.length ? since : touchedFiles(store, session, 0, AUTO_GROUNDED_MAX)).map((file2) => `file:${file2}`);
     const grounded = narrowed.length ? narrowed : auto;
-    store.db.prepare("UPDATE inquiries SET state=?,answer=?,grounded=?,closed_at=?,close_floor=?,landing_error=NULL WHERE session=? AND id=?").run(input.status === "abandoned" ? "abandoned" : "resolved", answer.slice(0, SERVER_ANSWER_MAX), JSON.stringify(grounded), Date.now(), groundingFloor(store, session), session, id);
+    store.db.prepare("UPDATE inquiries SET state=?,answer=?,grounded=?,closed_at=?,close_floor=?,close_prompt=?,landing_error=NULL WHERE session=? AND id=?").run(input.status === "abandoned" ? "abandoned" : "resolved", answer.slice(0, SERVER_ANSWER_MAX), JSON.stringify(grounded), Date.now(), groundingFloor(store, session), currentTurn(store, session)?.prompt ?? null, session, id);
     return { ok: true, item: getInquiry(store, session, id) };
   });
 }
@@ -33959,10 +33986,24 @@ function renderBoardBlock(snap, opts = {}) {
 function heldKey(session) {
   return `boardHeld:${session}`;
 }
+function sealReported(store, session) {
+  store.db.prepare("UPDATE receipts SET state='ready' WHERE session=? AND state='open' AND picked IS NOT NULL").run(session);
+}
 function stopEndsTurn(input, board) {
   if (String(input.hook_event_name ?? "") !== "Stop") return void 0;
   if (board.decision === "block") return false;
   return input.stop_hook_active !== true || board.heldTurnEnds === true;
+}
+function boardHookAcross(store, others, input) {
+  const output = boardHook(store, input);
+  const session = String(input.session_id ?? "");
+  if (!session || output.heldTurnEnds || String(input.hook_event_name ?? "") !== "Stop" || input.stop_hook_active !== true) return output;
+  for (const other of others) {
+    if (other === store || !other.get(heldKey(session), false)) continue;
+    other.db.prepare("DELETE FROM settings WHERE key=?").run(heldKey(session));
+    return { ...output, heldTurnEnds: true };
+  }
+  return output;
 }
 function boardHook(store, input) {
   const event = String(input.hook_event_name ?? "");
@@ -33971,7 +34012,8 @@ function boardHook(store, input) {
   if (event === "PreToolUse") recordTouch(store, session, input.tool_name, input.tool_input, input.cwd);
   if (event === "PostToolUse" && input.tool_name === "TodoWrite") mirrorTodos(store, session, input.tool_input);
   if (event === "UserPromptSubmit") {
-    store.set(turnKey(session), { at: Date.now(), prev: currentTurn(store, session)?.at ?? null });
+    const prompt = typeof input.prompt === "string" ? promptKey(store.redactor().text(input.prompt)) : null;
+    store.set(turnKey(session), { at: Date.now(), prev: currentTurn(store, session)?.at ?? null, prompt });
     const block = renderBoardBlock(snapshot(store, session), { promptOpen: touchSeq(store, session) > 0 });
     return block ? { context: block } : {};
   }
@@ -33986,19 +34028,56 @@ function boardHook(store, input) {
       store.transaction(() => {
         for (const item of hunted) store.db.prepare("UPDATE inquiries SET nudged=1 WHERE session=? AND id=?").run(session, item.id);
         store.set(heldKey(session), true);
+        sealReported(store, session);
       });
       const list = hunted.map((item) => `${item.id} "${gist(item.title, 80)}"`).join(", ");
       return { decision: "block", reason: `Open Loom inquiries you dug into are still unanswered: ${list}. If you learned the answer, call inquiry_close(id, answer) now so the next session skips your hunt; if you could not settle it, close it with status "abandoned" and what you ruled out; if it must stay open across sessions, say so in one line and finish.` };
     }
   }
   if (event === "SessionEnd") {
+    store.db.prepare("UPDATE receipts SET state=CASE WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'").run(session);
     store.db.prepare("DELETE FROM touches WHERE session=?").run(session);
     store.db.prepare("DELETE FROM settings WHERE key IN (?,?)").run(turnKey(session), heldKey(session));
   }
   return {};
 }
+var MOVED_ANSWER = "The session moved to another Loom graph; this question continues there.";
+function moveOpenInquiries(from, to, session, switchId) {
+  const open2 = openInquiries(from, session);
+  if (!open2.length) return;
+  to.transaction(() => {
+    const flag = `boardMoved:${switchId}`;
+    if (to.get(flag, false)) return;
+    let count = Number(to.db.prepare("SELECT COUNT(*) n FROM inquiries WHERE session=?").get(session).n);
+    for (const item of open2) {
+      to.db.prepare(`INSERT INTO inquiries(session,id,title,why,anchors,opened_at,opened_seq,open_floor,open_prompt) VALUES (?,?,?,?,?,?,?,?,?)`).run(session, `q${++count}`, item.title, item.why, JSON.stringify(item.anchors), item.opened_at, 0, item.open_floor, item.open_prompt);
+    }
+    to.set(flag, true);
+  });
+  from.transaction(() => {
+    for (const item of open2) {
+      if (item.ref === null && !item.open_attempted) from.db.prepare("DELETE FROM inquiries WHERE session=? AND id=? AND state='open'").run(session, item.id);
+      else from.db.prepare("UPDATE inquiries SET state='abandoned',answer=?,closed_at=?,close_floor=NULL,close_prompt=NULL,landing_error=NULL WHERE session=? AND id=? AND state='open'").run(MOVED_ANSWER, Date.now(), session, item.id);
+    }
+  });
+}
 function groundingKey(session) {
   return `userEpisodes:${session}`;
+}
+function promptOf(content, parts) {
+  if (typeof content !== "string") return { generated: false, prompt: null };
+  if (parts !== 1) return { generated: /"(isMeta|isCompactSummary|isVisibleInTranscriptOnly)"\s*:\s*true/.test(content), prompt: null };
+  let record2;
+  try {
+    record2 = JSON.parse(content);
+  } catch {
+    return { generated: false, prompt: null };
+  }
+  if (record2.isMeta === true || record2.isCompactSummary === true || record2.isVisibleInTranscriptOnly === true) return { generated: true, prompt: null };
+  if (record2.type === "hook_observation") return { generated: false, prompt: typeof record2.prompt === "string" ? promptKey(record2.prompt) : null };
+  const body = record2.message?.content;
+  const text = typeof body === "string" ? body : Array.isArray(body) ? body.filter((block) => block?.type === "text").map((block) => String(block.text ?? "")).join("\n") : "";
+  return { generated: false, prompt: promptKey(text) };
 }
 function rememberGrounding(store, rows, acknowledged) {
   const found = /* @__PURE__ */ new Map();
@@ -34015,7 +34094,9 @@ function rememberGrounding(store, rows, acknowledged) {
     const session = episode.metadata?.source_session_id;
     const at = typeof episode.created_at === "string" ? Date.parse(episode.created_at) : NaN;
     if (typeof session !== "string" || !Number.isFinite(at)) continue;
-    found.set(session, [...found.get(session) ?? [], { id, at }]);
+    const { generated: generated2, prompt } = promptOf(episode.content, episode.metadata?.parts);
+    if (generated2) continue;
+    found.set(session, [...found.get(session) ?? [], { id, at, prompt }]);
   }
   for (const [session, added] of found) {
     const known = store.get(groundingKey(session), []);
@@ -34023,18 +34104,20 @@ function rememberGrounding(store, rows, acknowledged) {
     store.set(groundingKey(session), merged);
   }
 }
-function groundingFor(store, session, floor, eventAt) {
+function groundingFor(store, session, floor, prompt, eventAt) {
   if (floor === null || floor === void 0) return [];
-  const match = store.get(groundingKey(session), []).filter((candidate) => candidate.at > floor && candidate.at <= eventAt).at(-1);
+  const match = store.get(groundingKey(session), []).filter((candidate) => candidate.at > floor && candidate.at <= eventAt && !(prompt && candidate.prompt && candidate.prompt !== prompt)).at(-1);
   return match ? [match.id] : [];
 }
 function openGrounding(store, item) {
-  return item.open_grounded ? JSON.parse(item.open_grounded) : groundingFor(store, item.session, item.open_floor, item.opened_at);
+  const landed = item.open_grounded ? JSON.parse(item.open_grounded) : [];
+  return landed.length ? landed : groundingFor(store, item.session, item.open_floor, item.open_prompt, item.opened_at);
 }
 var BOARD_LEASE = "boardUploader";
 function claimBoardLease(store) {
   const owner = randomUUID5();
   return store.transaction(() => {
+    if (store.get("boardRetryAt", 0) > Date.now()) return null;
     const lease = store.get(BOARD_LEASE, { owner: "", until: 0 });
     if (lease.until > Date.now() && !deadUploader(lease.pid)) return null;
     store.set(BOARD_LEASE, { owner, until: Date.now() + 6e4, pid: process.pid });
@@ -34047,22 +34130,20 @@ function releaseBoardLease(store, owner) {
   });
 }
 var rejected = (error51) => error51 instanceof DeliveryError && [400, 404, 413, 422].includes(error51.status);
-async function deliverBoard(store, fetcher = fetch, limits = { requests: BOARD_REQUESTS_PER_PUMP, budgetMs: BOARD_PUMP_BUDGET_MS }) {
-  if (store.get("boardRetryAt", 0) > Date.now()) return;
+async function deliverBoard(store, fetcher = fetch, budget = boardBudget()) {
+  if (budget.requests <= 0 || Date.now() >= budget.deadline) return;
   const owner = claimBoardLease(store);
   if (!owner) return;
   try {
-    await landPending(store, fetcher, limits);
+    await landPending(store, fetcher, budget);
   } finally {
     releaseBoardLease(store, owner);
   }
 }
-async function landPending(store, fetcher, limits) {
-  const started = Date.now();
-  let sent = 0;
-  const canSend = () => sent < limits.requests && Date.now() - started < limits.budgetMs;
+async function landPending(store, fetcher, budget) {
+  const canSend = () => budget.requests > 0 && Date.now() < budget.deadline;
   const send = (body) => {
-    sent++;
+    budget.requests--;
     return api(store, "/ingest/inquiries", body, fetcher);
   };
   const acknowledged = (result) => {
@@ -34109,14 +34190,15 @@ async function landPending(store, fetcher, limits) {
           backOff(error51);
           return;
         }
-        store.db.prepare(`UPDATE inquiries SET open_attempted=0 ${where}`).run(item.session, item.id);
+        store.db.prepare(`UPDATE inquiries SET landing_error=? ${where} AND state=?`).run(`${error51.message}: replaying an earlier open was rejected; the close is held so it cannot duplicate that open`, item.session, item.id, item.state);
+        continue;
       }
       if (!canSend()) return;
     }
     let body = openBody;
     if (closing) {
       const closeAnchors = normalizeAnchors([...item.grounded, ...item.anchors].map((anchor) => redactor.text(anchor)));
-      const groundedBy = [.../* @__PURE__ */ new Set([...openGrounded, ...groundingFor(store, item.session, item.close_floor, eventAt)])];
+      const groundedBy = [.../* @__PURE__ */ new Set([...openGrounded, ...groundingFor(store, item.session, item.close_floor, item.close_prompt, eventAt)])];
       body = {
         ...common,
         status: item.state,
@@ -34138,7 +34220,7 @@ async function landPending(store, fetcher, limits) {
         return;
       }
       store.transaction(() => {
-        if (!closing) store.db.prepare(`UPDATE inquiries SET open_attempted=0 ${where}`).run(item.session, item.id);
+        if (!closing && !item.open_attempted) store.db.prepare(`UPDATE inquiries SET open_attempted=0 ${where}`).run(item.session, item.id);
         store.db.prepare(`UPDATE inquiries SET landing_error=? ${where} AND state=?`).run(error51.message, item.session, item.id, item.state);
       });
     }
@@ -34703,6 +34785,7 @@ var Routing = class {
           }
           next.set(`switch:${change.id}`, true);
         });
+        moveOpenInquiries(old, next, change.session, change.id);
         writeProjectGraph(change.file, change.graph);
         base.transaction(() => {
           base.db.prepare("INSERT OR REPLACE INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(change.session, change.cwd, change.file, change.graph);
@@ -43336,11 +43419,13 @@ function createRuntime(home = dataHome(), fetcher = fetch) {
       busy = true;
       try {
         await captureLock(home, () => routing.recover());
-        for (const current of await routing.all()) {
+        const stores = await routing.all();
+        for (const current of stores) {
           await drain(current, fetcher, force);
           await deliverUsage(current, fetcher);
-          await deliverBoard(current, fetcher);
         }
+        const budget = force ? flushBudget() : boardBudget();
+        for (const current of stores) await deliverBoard(current, fetcher, budget);
       } catch (error51) {
         if (!(error51 instanceof NotConnectedError)) console.error("Loom collector is waiting for recovery; queued experience is retained.");
       } finally {
@@ -44426,10 +44511,11 @@ async function main() {
         if (event === "UserPromptSubmit") {
           for (const prior of await runtime.routing.all()) prior.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(String(input.session_id ?? ""));
         }
-        const board2 = boardHook(selected.store, input);
+        const board2 = boardHookAcross(selected.store, await runtime.routing.all(), input);
         const endsTurn = stopEndsTurn(input, board2);
         const captureError2 = captureHook(selected.store, input, endsTurn);
-        if (endsTurn === true || event === "Interrupt") {
+        if (board2.decision === "block") for (const prior of await runtime.routing.all()) sealReported(prior, String(input.session_id ?? ""));
+        if (endsTurn === true || event === "Interrupt" || event === "SessionEnd") {
           for (const prior of await runtime.routing.all()) {
             prior.db.prepare("UPDATE receipts SET state=CASE WHEN ? THEN 'aborted' WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'").run(event === "Interrupt" ? 1 : 0, String(input.session_id ?? ""));
           }
