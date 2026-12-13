@@ -82,6 +82,9 @@ function cursorHolds(source: Source, file: FileStat): boolean {
 
 /** SQLite transactions bind the source cursor to its durable outbox. A crash can
  * replay a record, but cannot advance a cursor past an event that was not queued. */
+/** How long a write waits for another process's SQLite write lock. */
+const WRITER_WAIT_MS = 3000;
+
 export class Store {
 	readonly db: DatabaseSync;
 	constructor(readonly home: string, readonly config: Config) {
@@ -90,7 +93,7 @@ export class Store {
 		this.db = new DatabaseSync(join(dir, "capture.sqlite"));
 		chmodSync(join(dir, "capture.sqlite"), 0o600);
 		this.db.exec(`
-			PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+			PRAGMA busy_timeout=${WRITER_WAIT_MS}; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
 			CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, session TEXT NOT NULL,
 			 path TEXT NOT NULL, offset INTEGER NOT NULL DEFAULT 0, identity TEXT NOT NULL DEFAULT '', tail_hash TEXT NOT NULL DEFAULT '',
 			 segment TEXT NOT NULL, last_seen INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
@@ -128,6 +131,28 @@ export class Store {
 	redactor(): Redactor { return credentialRedactor(this.home, this.config); }
 	transaction<T>(fn: () => T): T {
 		this.db.exec("BEGIN IMMEDIATE");
+		return this.finish(fn);
+	}
+	/** As transaction(), but SQLite's writer wait does not block the event loop: the write
+	 * lock is polled (each attempt with no busy wait of its own) for up to the usual
+	 * 3 s, so a caller's deadline timer still fires while another process writes.
+	 * `waiting` runs before every retry and may throw to give up; nothing is written then. */
+	async writeTransaction<T>(fn: () => T, waiting: () => void = () => {}): Promise<T> {
+		const until = Date.now() + WRITER_WAIT_MS;
+		for (;;) {
+			this.db.exec("PRAGMA busy_timeout=0");
+			let busy = false;
+			try { this.db.exec("BEGIN IMMEDIATE"); }
+			catch (error) {
+				if (((error as { errcode?: number }).errcode ?? 0) % 256 !== 5 || Date.now() >= until) throw error;
+				busy = true;
+			} finally { this.db.exec(`PRAGMA busy_timeout=${WRITER_WAIT_MS}`); }
+			if (!busy) return this.finish(fn);
+			await new Promise(resolve => setTimeout(resolve, 5));
+			waiting();
+		}
+	}
+	private finish<T>(fn: () => T): T {
 		try { const result = fn(); this.db.exec("COMMIT"); return result; }
 		catch (error) { this.db.exec("ROLLBACK"); throw error; }
 	}

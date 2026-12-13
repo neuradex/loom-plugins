@@ -1,7 +1,7 @@
 import { accountKey, credentialKey, readConfig, type Config } from "./config.js";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { collect } from "./collector.js";
 import { captureLock } from "./capture-lock.js";
 import { Store, type Source } from "./store.js";
@@ -156,10 +156,11 @@ export class Routing {
 		}
 	}
 	/** `proceed` throws once the caller's answer has gone out (a tool deadline). It is
-	 * checked once the capture lock is held, before catching up, and last inside the write
-	 * transaction (after SQLite's writer wait) that records the binding or journals the
-	 * switch. Until then nothing of this call is written, so a call that runs past its
-	 * answer leaves no binding and changes no graph. */
+	 * checked once the capture lock is held, before catching up, while waiting for SQLite's
+	 * write lock (polled, so the caller's deadline timer still fires), and last inside the
+	 * write transaction that records the binding or journals the switch. Until then nothing
+	 * of this call is written, so a call that runs past its answer leaves no binding and
+	 * changes no graph. */
 	async switchGraph(scope: Scope, graph: string | null, proceed: () => void = () => {}): Promise<unknown> {
 		return captureLock(this.home, async () => {
 			proceed();
@@ -177,14 +178,40 @@ export class Routing {
 			if (!binding.cwd) throw new Error("Pass the absolute project cwd to establish .loom.yml before switching.");
 			const current = this.open({ ...base.config, graph: binding.graph ?? undefined });
 			const file = binding.file ?? join(binding.cwd, ".loom.yml");
+			/** Inside the write transaction: select() binds a new session without the capture
+			 * lock, so a binding read as missing may have been committed since. One identical
+			 * to what this switch assumed changes nothing; any other means this switch's graph,
+			 * cwd and sources are stale, and it stops before writing anything. */
+			const unchanged = () => {
+				proceed();
+				if (existing) return true;
+				const now = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session) as unknown as Binding | undefined;
+				if (!now) return false;
+				if (now.cwd !== binding.cwd || (now.file ?? null) !== (binding.file ?? null) || (now.graph ?? null) !== (binding.graph ?? null)) {
+					throw new Error("This session started capturing to another graph while switching. Nothing was changed; retry the switch.");
+				}
+				return true;
+			};
 			proceed();
 			if ((binding.graph ?? null) === graph) {
-				base.transaction(() => {
-					proceed();
-					writeProjectGraph(file, graph);
-					if (!existing) bind(base, binding);
-					base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file, session);
-				});
+				// The binding is written first and .loom.yml last, so a failure before the
+				// commit rolls back both; a commit that fails puts the file back as it was.
+				const previous = existsSync(file) ? { bytes: readFileSync(file), mode: statSync(file).mode & 0o777 } : undefined;
+				let written = false;
+				try {
+					await base.writeTransaction(() => {
+						if (!unchanged()) bind(base, binding);
+						base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file, session);
+						writeProjectGraph(file, graph);
+						written = true;
+					}, proceed);
+				} catch (error) {
+					if (written) {
+						if (previous) writeFileSync(file, previous.bytes, { mode: previous.mode });
+						else rmSync(file, { force: true });
+					}
+					throw error;
+				}
 				return { switched: false, graph: graph ?? "personal", file };
 			}
 			// Completed subagent sources stay with their original graph and drain there.
@@ -201,12 +228,13 @@ export class Routing {
 				}
 			}
 			const change: Switch = { id: randomUUID(), session, from: binding.graph, graph, file, cwd: binding.cwd, sources, phase: "prepared" };
-			// Recovery writes the session's binding from the journal.
-			base.transaction(() => {
-				proceed();
+			// Recovery rewrites the session's binding from the journal; a new session is bound
+			// (to the graph it leaves) with the journal, so select() cannot bind it elsewhere.
+			await base.writeTransaction(() => {
+				if (!unchanged()) bind(base, binding);
 				for (const destination of [change.from, graph]) base.db.prepare("INSERT OR IGNORE INTO project_graphs VALUES (?)").run(destination ?? "");
 				base.db.prepare("INSERT INTO graph_switches VALUES (?,?)").run(session, JSON.stringify(change));
-			});
+			}, proceed);
 			await this.recover();
 			return { switched: true, graph: graph ?? "personal", file, effective: "subsequent_capture", feedback: "existing_receipts_keep_original_graph" };
 		});

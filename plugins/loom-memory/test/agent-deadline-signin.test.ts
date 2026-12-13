@@ -3,14 +3,14 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { NotConnectedError, saveConfig } from "../src/agent/config.js";
 import { createAgentServer, HEARTBEAT_META } from "../src/agent/server.js";
 import { connectionHook, createRuntime } from "../src/agent/runtime.js";
-import { AuthBusyError, AuthLockFaultError, authLock } from "../src/agent/auth.js";
+import { AuthBusyError, AuthLockFaultError, AuthLockReleaseError, authLock } from "../src/agent/auth.js";
 import { resolveProject } from "../src/agent/project.js";
 
 const cleanup: Array<() => unknown> = [];
@@ -227,6 +227,49 @@ describe("the auth lock", () => {
 	});
 });
 
+describe("releasing the auth lock", () => {
+	it("does not report success when the guard stays busy, and leaves the lock to the next waiter once it frees", async () => {
+		const home = scratch();
+		const other = new DatabaseSync(join(home, "auth.guard"));
+		cleanup.push(() => other.close());
+		let ran = false;
+		// A live process holds the guard past the release wait.
+		const refused = authLock(home, async () => { ran = true; other.exec("BEGIN IMMEDIATE"); });
+		await expect(refused).rejects.toBeInstanceOf(AuthLockReleaseError);
+		await expect(refused).rejects.toMatchObject({ marked: true });
+		expect(ran).toBe(true);
+		expect(existsSync(join(home, "auth.lock"))).toBe(true);
+		other.exec("ROLLBACK");
+		// The guard is free again: the leftover lock does not keep the next call busy.
+		const began = Date.now();
+		expect(await authLock(home, async () => "taken", 1_000)).toBe("taken");
+		expect(Date.now() - began).toBeLessThan(500);
+		expect(existsSync(join(home, "auth.lock"))).toBe(false);
+	}, 10_000);
+	it("does not take over a live holder's lock on a released marker that names another owner", async () => {
+		const home = scratch();
+		const lock = join(home, "auth.lock");
+		mkdirSync(lock);
+		writeFileSync(join(lock, "pid"), String(process.pid));
+		writeFileSync(join(lock, "owner"), "theirs");
+		writeFileSync(join(lock, "released"), "mine");
+		await expect(authLock(home, async () => "taken", 200)).rejects.toBeInstanceOf(AuthBusyError);
+		expect(readFileSync(join(lock, "owner"), "utf8")).toBe("theirs");
+	});
+	it.skipIf(process.getuid?.() === 0)("reports a file at auth.lock, not the guard, where the guard cannot be created", async () => {
+		for (const make of [(path: string) => writeFileSync(path, ""), (path: string) => symlinkSync(join(dirname(path), "missing"), path)]) {
+			const home = scratch();
+			make(join(home, "auth.lock"));
+			chmodSync(home, 0o500);
+			cleanup.push(() => chmodSync(home, 0o700));
+			const refused = authLock(home, async () => "taken", 200);
+			await expect(refused).rejects.toBeInstanceOf(AuthLockFaultError);
+			await expect(refused).rejects.toThrow(`(${join(home, "auth.lock")})`);
+			expect(existsSync(join(home, "auth.guard"))).toBe(false);
+		}
+	});
+});
+
 describe("the session hook when the connect_collector request cannot be prepared", () => {
 	it("names no request when there is no link and none was prepared", async () => {
 		const home = scratch();
@@ -338,6 +381,65 @@ describe("graph tools against the tool deadline", () => {
 		await expect(runtime.routing.switchGraph({ session: "s", cwd: home }, "neuradex", () => { if (Date.now() >= deadline) throw new Error("deadline passed"); }))
 			.rejects.toThrow("deadline passed");
 		untouched();
+	});
+	it("switch_graph answers by its deadline while another process holds SQLite's write lock past it", async () => {
+		const { home, runtime, untouched } = await unbound();
+		const fast = (async () => Response.json({ result: { content: [{ type: "text", text: JSON.stringify({ graphs: LISTED }) }] } })) as typeof fetch;
+		const tool = createRuntime(home, fast, { toolDeadlineMs: 300 }); cleanup.push(() => tool.close());
+		const accounts = join(home, "accounts");
+		const db = join(accounts, readdirSync(accounts)[0]!, "capture.sqlite");
+		const holder = spawn(process.execPath, ["--no-warnings", "-e",
+			"const d=new (require('node:sqlite').DatabaseSync)(process.argv[1]);d.exec('PRAGMA busy_timeout=3000;BEGIN IMMEDIATE');console.log('held');setTimeout(()=>d.exec('ROLLBACK'),2500)", db]);
+		cleanup.push(() => holder.kill());
+		await new Promise(resolve => holder.stdout.once("data", resolve));
+		const client = await connect(tool.server);
+		const began = Date.now();
+		const result = await client.callTool({ name: "switch_graph", arguments: { session_id: "s", cwd: home, graph: "neuradex" } });
+		expect(Date.now() - began).toBeLessThan(1_000);
+		expect(result.isError).toBe(true);
+		expect(JSON.stringify(result.content)).toContain("within 0.3 s");
+		await new Promise(resolve => holder.once("exit", resolve));
+		await new Promise(resolve => setTimeout(resolve, 50));
+		untouched();
+		void runtime;
+	}, 10_000);
+	/** Another process's select() binds the session (graph `graph`) after switch_graph read it as missing. */
+	function bindsMeanwhile(home: string, graph: string | null, cwd = home) {
+		let calls = 0;
+		return () => {
+			if (++calls !== 2) return;
+			const accounts = join(home, "accounts");
+			const other = new DatabaseSync(join(accounts, readdirSync(accounts)[0]!, "capture.sqlite"));
+			try { other.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES ('s',?,?,?)").run(cwd, join(home, ".loom.yml"), graph); }
+			finally { other.close(); }
+		};
+	}
+	it("a switch to the graph a new session has stops, changing no file, when another process bound it elsewhere meanwhile", async () => {
+		const { home, runtime } = await unbound();
+		await expect(runtime.routing.switchGraph({ session: "s", cwd: home }, null, bindsMeanwhile(home, "neuradex"))).rejects.toThrow("Nothing was changed");
+		expect(readFileSync(join(home, ".loom.yml"), "utf8")).toBe("# settings\n");
+		const base = await runtime.routing.base();
+		expect(base.db.prepare("SELECT graph FROM project_sessions WHERE session='s'").get()).toEqual({ graph: "neuradex" });
+	});
+	it("a switch to the graph a new session has completes when another process bound it the same way meanwhile", async () => {
+		const { home, runtime } = await unbound();
+		expect(await runtime.routing.switchGraph({ session: "s", cwd: home }, null, bindsMeanwhile(home, null))).toMatchObject({ switched: false });
+		expect(resolveProject(home).graph).toBeNull();
+	});
+	it("a journaled switch stops, journaling nothing, when another process bound the session elsewhere meanwhile", async () => {
+		const { home, runtime } = await unbound();
+		await expect(runtime.routing.switchGraph({ session: "s", cwd: home }, "neuradex", bindsMeanwhile(home, "other"))).rejects.toThrow("Nothing was changed");
+		const base = await runtime.routing.base();
+		expect(base.db.prepare("SELECT session FROM graph_switches").all()).toEqual([]);
+		expect(base.db.prepare("SELECT graph FROM project_sessions WHERE session='s'").get()).toEqual({ graph: "other" });
+		expect(readFileSync(join(home, ".loom.yml"), "utf8")).toBe("# settings\n");
+	});
+	it("a journaled switch completes when another process bound the session the same way meanwhile", async () => {
+		const { home, runtime } = await unbound();
+		expect(await runtime.routing.switchGraph({ session: "s", cwd: home }, "neuradex", bindsMeanwhile(home, null))).toMatchObject({ switched: true });
+		const base = await runtime.routing.base();
+		expect(base.db.prepare("SELECT graph FROM project_sessions WHERE session='s'").get()).toEqual({ graph: "neuradex" });
+		expect(resolveProject(home).graph).toBe("neuradex");
 	});
 	it("switch_graph still switches when the capture lock is let go before the deadline", async () => {
 		const home = scratch(); await saveConfig({ token: "fixture", url: "http://127.0.0.1:9" }, home);

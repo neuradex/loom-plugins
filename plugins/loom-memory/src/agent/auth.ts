@@ -25,6 +25,17 @@ export class AuthLockFaultError extends Error {
 	constructor(path: string) { super(`Loom's authentication lock (${path}) is not a lock directory this plugin can use; remove it.`); }
 }
 
+/** The work under the lock finished, but the lock could not be released: another process
+ * held auth.guard for the whole release wait. The lock is marked released when that is
+ * possible, so the next waiter that gets the guard takes it over at once; otherwise it is
+ * reclaimed as stale after 30 s. Either way the call does not report success. */
+export class AuthLockReleaseError extends Error {
+	override name = "AuthLockReleaseError";
+	constructor(readonly marked: boolean) {
+		super(`Loom's authentication lock could not be released because another process held it busy${marked ? "; it is marked released for the next waiter" : "; it is reclaimed after 30 s"}. Retry shortly.`);
+	}
+}
+
 function alive(pid: number): boolean {
 	try { process.kill(pid, 0); return true; }
 	catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
@@ -42,9 +53,12 @@ const code = (error: unknown) => (error as NodeJS.ErrnoException).code;
  * GUARD_BUSY when another process still holds it after `waitMs`. */
 async function guarded<T>(home: string, fn: () => Promise<T>, waitMs: number): Promise<T | typeof GUARD_BUSY> {
 	const file = join(home, "auth.guard");
-	let db: DatabaseSync;
+	let db: DatabaseSync | undefined;
 	try { db = new DatabaseSync(file); db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY"); chmodSync(file, 0o600); }
-	catch { throw new AuthLockFaultError(file); }
+	catch {
+		try { db?.close(); } catch { /* already closed */ }
+		throw new AuthLockFaultError(file);
+	}
 	try {
 		const until = Date.now() + waitMs;
 		for (;;) {
@@ -61,11 +75,16 @@ async function guarded<T>(home: string, fn: () => Promise<T>, waitMs: number): P
 const GUARD_BUSY = Symbol("busy");
 
 /** Stale holders: older than 30 s (a crashed holder cannot leave authentication locked
- * for good), or one that published its PID and has exited. Anything at the path that is
- * not a real directory (a file, a symlink, dangling or not) is a fault, not contention,
- * and so is a stale lock that cannot be renamed aside. Returns true when the caller
+ * for good), one that published its PID and has exited, or one whose holder marked it
+ * released (`released` names the owner token) when it could not get the guard to remove
+ * it. Anything at the path that is not a real directory (a file, a symlink, dangling or
+ * not) is a fault, not contention, and so is a stale lock that cannot be renamed aside. Returns true when the caller
  * should try to take the lock again. */
 async function evictIfStale(home: string, path: string): Promise<boolean> {
+	// What is at auth.lock is judged before the guard is opened, so a file or symlink there
+	// is reported as itself even where auth.guard cannot be created.
+	try { if (!(await lstat(path)).isDirectory()) throw new AuthLockFaultError(path); }
+	catch (error) { if (error instanceof AuthLockFaultError) throw error; if (code(error) === "ENOENT") return true; throw new AuthLockFaultError(path); }
 	const result = await guarded(home, async () => {
 		let info;
 		try { info = await lstat(path); }
@@ -73,7 +92,7 @@ async function evictIfStale(home: string, path: string): Promise<boolean> {
 		if (!info.isDirectory()) throw new AuthLockFaultError(path);
 		const pid = Number(await readFile(join(path, "pid"), "utf8").catch(() => ""));
 		const dead = Number.isInteger(pid) && pid > 0 && !alive(pid);
-		if (!dead && Date.now() - info.mtimeMs <= 30_000) return false;
+		if (!dead && !await released(path) && Date.now() - info.mtimeMs <= 30_000) return false;
 		// Releases and takeovers by this version wait on the guard; an older version's
 		// does not, so the entry judged stale must still be the one at this path.
 		const again = await lstat(path).catch(() => undefined);
@@ -88,6 +107,14 @@ async function evictIfStale(home: string, path: string): Promise<boolean> {
 	return result === GUARD_BUSY ? false : result;
 }
 
+/** Whether the lock's holder marked it released: the marker names the owner token, so one
+ * written into a lock that has since been replaced does not release the replacement. */
+async function released(path: string): Promise<boolean> {
+	const [marker, owner] = await Promise.all([readFile(join(path, "released"), "utf8"), readFile(join(path, "owner"), "utf8")]
+		.map(read => read.catch(() => undefined)));
+	return marker !== undefined && marker === owner;
+}
+
 /** Polling stops this far before the wait ends, so a late timer does not carry it past. */
 const LOCK_SLACK_MS = 20;
 /** How long a holder waits for the guard to release its lock. Others hold the guard only
@@ -96,14 +123,16 @@ const RELEASE_WAIT_MS = 2_000;
 
 /** Short exclusive lock shared by hook/MCP processes, including refresh rotation. A
  * signed-out hook passes a shorter `waitMs` to keep to its deadline; the wait never
- * runs past it, and a wake that comes after it (a late timer, a blocked event loop) does
- * not take the lock. */
+ * runs past it, and a wake that comes after it (a late timer, a blocked event loop, a slow
+ * filesystem call) does not take the lock: the clock is checked before every attempt and
+ * again, after the last await, immediately before `fn`. A lock taken too late is released
+ * unused. */
 export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 10_000): Promise<T> {
 	const deadline = Date.now() + waitMs;
 	await mkdir(home, { recursive: true, mode: 0o700 });
 	const path = join(home, "auth.lock");
-	for (let first = true; ; first = false) {
-		if (!first && Date.now() >= deadline) throw new AuthBusyError();
+	for (;;) {
+		if (Date.now() >= deadline) throw new AuthBusyError();
 		try { await mkdir(path, { mode: 0o700 }); break; }
 		catch (error) {
 			if (code(error) !== "EEXIST") throw error;
@@ -119,14 +148,30 @@ export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 1
 	const owner = randomBytes(16).toString("hex");
 	const published = await writeFile(join(path, "pid"), String(process.pid))
 		.then(() => writeFile(join(path, "owner"), owner)).then(() => true, () => false);
-	try { return await fn(); }
-	finally {
-		await guarded(home, async () => {
+	let result: T;
+	try {
+		if (Date.now() >= deadline) throw new AuthBusyError();
+		result = await fn();
+	} catch (error) {
+		await release().catch(() => {});
+		throw error;
+	}
+	await release();
+	return result;
+
+	async function release(): Promise<void> {
+		const done = await guarded(home, async () => {
 			const ours = published
 				? await readFile(join(path, "owner"), "utf8").then(current => current === owner, () => false)
 				: await lstat(path).then(info => info.ino === mine, () => false);
 			if (ours) await rm(path, { recursive: true, force: true });
 		}, RELEASE_WAIT_MS);
+		if (done !== GUARD_BUSY) return;
+		// Without the guard the lock cannot be removed safely (a waiter may be replacing it).
+		// Marking it with this owner's token lets the next waiter that gets the guard take
+		// it over at once; a marker that lands in a replacement names the wrong owner.
+		const marked = published && await writeFile(join(path, "released"), owner).then(() => true, () => false);
+		throw new AuthLockReleaseError(marked);
 	}
 }
 
@@ -224,7 +269,8 @@ export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>,
 		// listener sees the enrollment and winds itself down.
 		await rm(join(home, "connection.json"), { force: true }).catch(() => {});
 	}).catch((error: unknown) => {
-		// Releasing the lock can fail too; a stale lock is reclaimed after 30 seconds.
+		// The credential is saved, so sign-in succeeded even if the lock could not be
+		// released: that lock is marked released for the next waiter (AuthLockReleaseError).
 		if (!saved) throw error;
 	});
 }

@@ -31324,6 +31324,14 @@ var AuthLockFaultError = class extends Error {
     super(`Loom's authentication lock (${path}) is not a lock directory this plugin can use; remove it.`);
   }
 };
+var AuthLockReleaseError = class extends Error {
+  constructor(marked) {
+    super(`Loom's authentication lock could not be released because another process held it busy${marked ? "; it is marked released for the next waiter" : "; it is reclaimed after 30 s"}. Retry shortly.`);
+    this.marked = marked;
+  }
+  marked;
+  name = "AuthLockReleaseError";
+};
 function alive(pid) {
   try {
     process.kill(pid, 0);
@@ -31341,6 +31349,10 @@ async function guarded(home, fn, waitMs) {
     db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY");
     chmodSync(file2, 384);
   } catch {
+    try {
+      db?.close();
+    } catch {
+    }
     throw new AuthLockFaultError(file2);
   }
   try {
@@ -31366,6 +31378,13 @@ async function guarded(home, fn, waitMs) {
 }
 var GUARD_BUSY = /* @__PURE__ */ Symbol("busy");
 async function evictIfStale(home, path) {
+  try {
+    if (!(await lstat(path)).isDirectory()) throw new AuthLockFaultError(path);
+  } catch (error51) {
+    if (error51 instanceof AuthLockFaultError) throw error51;
+    if (code(error51) === "ENOENT") return true;
+    throw new AuthLockFaultError(path);
+  }
   const result = await guarded(home, async () => {
     let info;
     try {
@@ -31377,7 +31396,7 @@ async function evictIfStale(home, path) {
     if (!info.isDirectory()) throw new AuthLockFaultError(path);
     const pid = Number(await readFile2(join2(path, "pid"), "utf8").catch(() => ""));
     const dead = Number.isInteger(pid) && pid > 0 && !alive(pid);
-    if (!dead && Date.now() - info.mtimeMs <= 3e4) return false;
+    if (!dead && !await released(path) && Date.now() - info.mtimeMs <= 3e4) return false;
     const again = await lstat(path).catch(() => void 0);
     if (!again || again.ino !== info.ino) return true;
     const tomb = `${path}.${randomBytes(8).toString("hex")}.evicted`;
@@ -31393,14 +31412,18 @@ async function evictIfStale(home, path) {
   }, 0);
   return result === GUARD_BUSY ? false : result;
 }
+async function released(path) {
+  const [marker, owner] = await Promise.all([readFile2(join2(path, "released"), "utf8"), readFile2(join2(path, "owner"), "utf8")].map((read) => read.catch(() => void 0)));
+  return marker !== void 0 && marker === owner;
+}
 var LOCK_SLACK_MS = 20;
 var RELEASE_WAIT_MS = 2e3;
 async function authLock(home, fn, waitMs = 1e4) {
   const deadline = Date.now() + waitMs;
   await mkdir2(home, { recursive: true, mode: 448 });
   const path = join2(home, "auth.lock");
-  for (let first = true; ; first = false) {
-    if (!first && Date.now() >= deadline) throw new AuthBusyError();
+  for (; ; ) {
+    if (Date.now() >= deadline) throw new AuthBusyError();
     try {
       await mkdir2(path, { mode: 448 });
       break;
@@ -31415,13 +31438,25 @@ async function authLock(home, fn, waitMs = 1e4) {
   const mine = await lstat(path).then((info) => info.ino, () => void 0);
   const owner = randomBytes(16).toString("hex");
   const published = await writeFile2(join2(path, "pid"), String(process.pid)).then(() => writeFile2(join2(path, "owner"), owner)).then(() => true, () => false);
+  let result;
   try {
-    return await fn();
-  } finally {
-    await guarded(home, async () => {
+    if (Date.now() >= deadline) throw new AuthBusyError();
+    result = await fn();
+  } catch (error51) {
+    await release2().catch(() => {
+    });
+    throw error51;
+  }
+  await release2();
+  return result;
+  async function release2() {
+    const done = await guarded(home, async () => {
       const ours = published ? await readFile2(join2(path, "owner"), "utf8").then((current) => current === owner, () => false) : await lstat(path).then((info) => info.ino === mine, () => false);
       if (ours) await rm2(path, { recursive: true, force: true });
     }, RELEASE_WAIT_MS);
+    if (done !== GUARD_BUSY) return;
+    const marked = published && await writeFile2(join2(path, "released"), owner).then(() => true, () => false);
+    throw new AuthLockReleaseError(marked);
   }
 }
 async function connectionRequest(home = dataHome(), lockWaitMs) {
@@ -33436,6 +33471,7 @@ function cursorHolds(source, file2) {
     return false;
   }
 }
+var WRITER_WAIT_MS = 3e3;
 var Store = class {
   constructor(home, config2) {
     this.home = home;
@@ -33445,7 +33481,7 @@ var Store = class {
     this.db = new DatabaseSync2(join6(dir, "capture.sqlite"));
     chmodSync2(join6(dir, "capture.sqlite"), 384);
     this.db.exec(`
-			PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+			PRAGMA busy_timeout=${WRITER_WAIT_MS}; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
 			CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, session TEXT NOT NULL,
 			 path TEXT NOT NULL, offset INTEGER NOT NULL DEFAULT 0, identity TEXT NOT NULL DEFAULT '', tail_hash TEXT NOT NULL DEFAULT '',
 			 segment TEXT NOT NULL, last_seen INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
@@ -33494,6 +33530,32 @@ var Store = class {
   }
   transaction(fn) {
     this.db.exec("BEGIN IMMEDIATE");
+    return this.finish(fn);
+  }
+  /** As transaction(), but SQLite's writer wait does not block the event loop: the write
+   * lock is polled (each attempt with no busy wait of its own) for up to the usual
+   * 3 s, so a caller's deadline timer still fires while another process writes.
+   * `waiting` runs before every retry and may throw to give up; nothing is written then. */
+  async writeTransaction(fn, waiting = () => {
+  }) {
+    const until = Date.now() + WRITER_WAIT_MS;
+    for (; ; ) {
+      this.db.exec("PRAGMA busy_timeout=0");
+      let busy = false;
+      try {
+        this.db.exec("BEGIN IMMEDIATE");
+      } catch (error51) {
+        if ((error51.errcode ?? 0) % 256 !== 5 || Date.now() >= until) throw error51;
+        busy = true;
+      } finally {
+        this.db.exec(`PRAGMA busy_timeout=${WRITER_WAIT_MS}`);
+      }
+      if (!busy) return this.finish(fn);
+      await new Promise((resolve3) => setTimeout(resolve3, 5));
+      waiting();
+    }
+  }
+  finish(fn) {
     try {
       const result = fn();
       this.db.exec("COMMIT");
@@ -34686,7 +34748,7 @@ function registerGraphTools(server, routing, fetcher = fetch, notSignedIn, optio
 // plugins/loom-memory/src/agent/routing.ts
 import { join as join8 } from "node:path";
 import { randomUUID as randomUUID7 } from "node:crypto";
-import { existsSync as existsSync3, statSync as statSync5 } from "node:fs";
+import { existsSync as existsSync3, readFileSync as readFileSync4, rmSync as rmSync2, statSync as statSync5, writeFileSync as writeFileSync2 } from "node:fs";
 var RoutingError = class extends Error {
   /** ambiguous_cwd: the cwd's sessions went to more than one graph (`graphs`, `project`). */
   constructor(message2, kind, detail = {}) {
@@ -34843,10 +34905,11 @@ var Routing = class {
     }
   }
   /** `proceed` throws once the caller's answer has gone out (a tool deadline). It is
-   * checked once the capture lock is held, before catching up, and last inside the write
-   * transaction (after SQLite's writer wait) that records the binding or journals the
-   * switch. Until then nothing of this call is written, so a call that runs past its
-   * answer leaves no binding and changes no graph. */
+   * checked once the capture lock is held, before catching up, while waiting for SQLite's
+   * write lock (polled, so the caller's deadline timer still fires), and last inside the
+   * write transaction that records the binding or journals the switch. Until then nothing
+   * of this call is written, so a call that runs past its answer leaves no binding and
+   * changes no graph. */
   async switchGraph(scope, graph, proceed = () => {
   }) {
     return captureLock(this.home, async () => {
@@ -34864,14 +34927,34 @@ var Routing = class {
       if (!binding.cwd) throw new Error("Pass the absolute project cwd to establish .loom.yml before switching.");
       const current = this.open({ ...base.config, graph: binding.graph ?? void 0 });
       const file2 = binding.file ?? join8(binding.cwd, ".loom.yml");
+      const unchanged = () => {
+        proceed();
+        if (existing) return true;
+        const now = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session);
+        if (!now) return false;
+        if (now.cwd !== binding.cwd || (now.file ?? null) !== (binding.file ?? null) || (now.graph ?? null) !== (binding.graph ?? null)) {
+          throw new Error("This session started capturing to another graph while switching. Nothing was changed; retry the switch.");
+        }
+        return true;
+      };
       proceed();
       if ((binding.graph ?? null) === graph) {
-        base.transaction(() => {
-          proceed();
-          writeProjectGraph(file2, graph);
-          if (!existing) bind(base, binding);
-          base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file2, session);
-        });
+        const previous = existsSync3(file2) ? { bytes: readFileSync4(file2), mode: statSync5(file2).mode & 511 } : void 0;
+        let written = false;
+        try {
+          await base.writeTransaction(() => {
+            if (!unchanged()) bind(base, binding);
+            base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file2, session);
+            writeProjectGraph(file2, graph);
+            written = true;
+          }, proceed);
+        } catch (error51) {
+          if (written) {
+            if (previous) writeFileSync2(file2, previous.bytes, { mode: previous.mode });
+            else rmSync2(file2, { force: true });
+          }
+          throw error51;
+        }
         return { switched: false, graph: graph ?? "personal", file: file2 };
       }
       const sources = current.sources().filter((source) => !source.sealed && source.session === session);
@@ -34886,11 +34969,11 @@ var Routing = class {
         }
       }
       const change = { id: randomUUID7(), session, from: binding.graph, graph, file: file2, cwd: binding.cwd, sources, phase: "prepared" };
-      base.transaction(() => {
-        proceed();
+      await base.writeTransaction(() => {
+        if (!unchanged()) bind(base, binding);
         for (const destination of [change.from, graph]) base.db.prepare("INSERT OR IGNORE INTO project_graphs VALUES (?)").run(destination ?? "");
         base.db.prepare("INSERT INTO graph_switches VALUES (?,?)").run(session, JSON.stringify(change));
-      });
+      }, proceed);
       await this.recover();
       return { switched: true, graph: graph ?? "personal", file: file2, effective: "subsequent_capture", feedback: "existing_receipts_keep_original_graph" };
     });
