@@ -67,4 +67,48 @@ describe("orca-loom matches loom-memory", () => {
 		await orca.writeWorkspaceGraph(home, workspace, "acme");
 		expect(memoryResolve(workspace).graph).toBe("acme");
 	});
+	it("accepts and refuses the same config.json", () => {
+		const good = { token: "t", userId: USER, oauth: { refreshToken: "r", expiresAt: 1 }, url: "https://loom.test" };
+		const configs: unknown[] = [good, { token: "t" }, {}, null, [], "x", { token: "" }, { token: 1 },
+			{ ...good, userId: "not-a-uuid" }, { ...good, userId: USER.toUpperCase() }, { ...good, userId: "11111111-2222-0333-8444-555555555555" },
+			{ ...good, userId: "00000000-0000-0000-0000-000000000000" }, { token: "t", oauth: good.oauth },
+			{ ...good, oauth: { expiresAt: 1 } }, { ...good, oauth: { refreshToken: "", expiresAt: 1 } }, { ...good, oauth: { refreshToken: "r", expiresAt: 0 } },
+			{ ...good, oauth: { refreshToken: "r", expiresAt: -1 } }, { ...good, oauth: { refreshToken: "r", expiresAt: 1.5 } },
+			{ ...good, oauth: { ...good.oauth, needsReconnect: true } }, { ...good, oauth: { ...good.oauth, needsReconnect: "yes" } },
+			{ ...good, oauth: { ...good.oauth, extra: 1 } }, { ...good, oauth: null }, { ...good, extra: 1 },
+			{ ...good, url: "http://loom.test" }, { ...good, url: 5 }, { ...good, graph: "" }, { ...good, graph: "acme" }, { ...good, graph: 1 },
+			{ ...good, capture: false }, { ...good, recall: "no" }, { ...good, userId: undefined, oauth: undefined },
+			...[["batchEvents", 0, 1, 500, 501, 1.5], ["batchBytes", 16_383, 16_384, 2_097_152, 2_097_153], ["flushMs", 999, 1_000, 60_000, 60_001],
+				["maxQueueBytes", 1_048_575, 1_048_576, 2 ** 40], ["segmentIdleMs", 9_999, 10_000], ["segmentMaxMs", 59_999, 60_000, "60000"]]
+				.flatMap(([key, ...values]) => values.map((value) => ({ ...good, [key as string]: value })))];
+		for (const config of configs) {
+			let expected: boolean;
+			try { validateConfig(structuredClone(config)); expected = true; } catch { expected = false; }
+			expect(orca.acceptedConfig(config), JSON.stringify(config)).toBe(expected);
+		}
+	});
+
+	it("leaves a .loom.yml loom-memory can still read, or refuses the write", async () => {
+		const home = temp();
+		for (const size of [1_000, 65_500, 65_536 - 20, 65_535]) {
+			const workspace = temp();
+			const source = `# ${"x".repeat(size - 3)}\n`;
+			writeFileSync(join(workspace, ".loom.yml"), source);
+			let wrote = true;
+			try { await orca.writeWorkspaceGraph(home, workspace, "acme-research"); } catch { wrote = false; }
+			expect(memoryResolve(workspace).graph, `${size}`).toBe(wrote ? "acme-research" : null);
+			if (!wrote) expect(readFileSync(join(workspace, ".loom.yml"), "utf8")).toBe(source);
+		}
+	});
+
+	it("publishes its lock the way loom-memory's own captureLock reads one", async () => {
+		const home = temp(); const workspace = temp();
+		await orca.withCaptureLock(home, () => {
+			expect(Number(readFileSync(join(home, "capture.lock", "pid"), "utf8"))).toBe(process.pid);
+			expect(readFileSync(join(home, "capture.lock", "owner"), "utf8")).toMatch(/^[0-9a-f-]{36}$/);
+		});
+		// And loom-memory takes the lock right after the plugin let it go.
+		await expect(captureLock(home, () => "memory", { waitMs: 100 })).resolves.toBe("memory");
+		await orca.writeWorkspaceGraph(home, workspace, "acme");
+	});
 });

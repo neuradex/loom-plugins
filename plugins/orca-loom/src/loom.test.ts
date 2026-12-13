@@ -1,5 +1,6 @@
 import { assert, test } from 'orca/testing'
-import { chmodSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { addStore, FAKE_REFRESH, FAKE_TOKEN, fakeLoom, makeHome, USER_ID, writeConfig, type Seen } from './fixtures/home.ts'
 import {
@@ -11,6 +12,7 @@ import {
   resolveProject,
   safeText,
   validApiUrl,
+  WriteRefusedError,
   writeWorkspaceGraph
 } from './loom.ts'
 
@@ -225,4 +227,111 @@ test('waits for loom-memory’s capture.lock and gives up without writing', asyn
   chmodSync(join(workspace, '.loom.yml'), 0o600)
   await writeWorkspaceGraph(home, workspace, 'acme-research')
   assert.equal(lstatSync(join(workspace, '.loom.yml')).mode & 0o777, 0o600, 'the file mode was not kept')
+})
+
+// --- Round 2 of the review: each test below failed before its fix. ---
+
+test('a graph slug that reflects a legacy bearer is dropped (codex 2.1)', async () => {
+  const { home } = makeHome({ connected: false })
+  const token = 'legacy-bearer-0123456789abcdef'
+  writeConfig(home, { token, url: 'https://loom.test' })
+  const { secret } = readEnrollment(home)
+  assert.ok(secret)
+  const text = JSON.stringify({ graphs: [
+    { slug: token, kind: 'shared', name: 'x' },
+    { slug: `acme/${token}`, kind: 'shared' },
+    { slug: 'legacy-bearer-0123', kind: 'shared' },
+    { slug: 'acme', kind: 'shared', name: 'Acme' }
+  ] })
+  const result = await fetchGraphs(secret!, fakeLoom({ calls: [] }, { text }))
+  assert.deepEqual(result.graphs.map((g) => g.slug), ['acme'])
+  assert.ok(!JSON.stringify(result).includes(token))
+})
+
+test('a dangling capture.lock symlink is refused at once, without wedging the worker (codex 2.2)', () => {
+  // In a child process with a time limit: the old loop never yielded, so it would hang this one.
+  const { home, workspace } = makeHome()
+  symlinkSync(join(home, 'nowhere'), join(home, 'capture.lock'))
+  const script = `import { writeWorkspaceGraph } from ${JSON.stringify(new URL('./loom.ts', import.meta.url).href)}
+writeWorkspaceGraph(${JSON.stringify(home)}, ${JSON.stringify(workspace)}, 'acme', ).then(() => console.log('wrote'), (e) => console.log('refused', e.constructor.name))`
+  const run = spawnSync(process.execPath, [...process.execArgv, '--input-type=module', '-e', script], { timeout: 5000, encoding: 'utf8' })
+  assert.equal(run.signal, null, 'the write hung on the dangling lock')
+  assert.match(run.stdout, /refused WriteRefusedError/)
+  assert.ok(!existsSync(join(workspace, '.loom.yml')))
+  assert.ok(lstatSync(join(home, 'capture.lock')).isSymbolicLink(), 'the symlink was left as it is')
+})
+
+test('a write that would grow .loom.yml past 64 KiB is refused (codex 2.3)', async () => {
+  const { home, workspace } = makeHome()
+  const file = join(workspace, '.loom.yml')
+  const source = `# ${'x'.repeat(65_535 - 3)}\n`
+  assert.equal(Buffer.byteLength(source), 65_535)
+  writeFileSync(file, source)
+  await assert.rejects(writeWorkspaceGraph(home, workspace, 'acme-research'), (e: unknown) => e instanceof WriteRefusedError)
+  assert.equal(readFileSync(file, 'utf8'), source)
+  assert.equal(resolveProject(workspace).error, undefined)
+})
+
+test('only configs loom-memory accepts count as signed in (codex 2.7)', () => {
+  const good = { token: FAKE_TOKEN, userId: USER_ID, oauth: { refreshToken: FAKE_REFRESH, expiresAt: Date.now() + 60_000 }, url: 'https://loom.test' }
+  const bad: Record<string, unknown>[] = [
+    { ...good, userId: 'not-a-uuid' },
+    { ...good, oauth: { expiresAt: 1 } },
+    { ...good, oauth: { ...good.oauth, extra: true } },
+    { ...good, surprise: 1 },
+    { ...good, batchEvents: 0 },
+    { ...good, graph: '' }
+  ]
+  for (const config of bad) {
+    const { home } = makeHome({ connected: false })
+    writeConfig(home, config)
+    const { enrollment, secret } = readEnrollment(home)
+    assert.equal(secret, null, JSON.stringify(config))
+    assert.equal(enrollment.connection, 'config_error')
+  }
+})
+
+test('a .loom.yml that is a FIFO is reported, never opened (codex 2.7)', () => {
+  const { workspace } = makeHome()
+  const made = spawnSync('mkfifo', [join(workspace, '.loom.yml')])
+  if (made.status !== 0) return // no mkfifo here
+  const script = `import { resolveProject } from ${JSON.stringify(new URL('./loom.ts', import.meta.url).href)}
+console.log(JSON.stringify(resolveProject(${JSON.stringify(workspace)})))`
+  const run = spawnSync(process.execPath, [...process.execArgv, '--input-type=module', '-e', script], { timeout: 5000, encoding: 'utf8' })
+  assert.equal(run.signal, null, 'reading the FIFO blocked')
+  assert.ok(JSON.parse(run.stdout).error)
+})
+
+test('a new workspace .loom.yml keeps the settings it inherited from a parent (codex 2.8, grok 2.2)', async () => {
+  const { home, root, workspace } = makeHome()
+  const parent = '# team\ngraph: acme\nnotifications:\n  recall_errors: true\n'
+  writeFileSync(join(root, '.loom.yml'), parent)
+  await writeWorkspaceGraph(home, workspace, 'acme-research')
+  const written = readFileSync(join(workspace, '.loom.yml'), 'utf8')
+  assert.match(written, /recall_errors: true/)
+  assert.match(written, /graph: acme-research/)
+  assert.equal(readFileSync(join(root, '.loom.yml'), 'utf8'), parent, 'the parent file was changed')
+})
+
+test('a graph value with an anchor is refused, since an alias elsewhere would change too (codex 2.8)', async () => {
+  const { home, workspace } = makeHome()
+  const source = 'graph: &old acme\nother: *old\n'
+  writeFileSync(join(workspace, '.loom.yml'), source)
+  await assert.rejects(writeWorkspaceGraph(home, workspace, 'acme-research'), (e: unknown) => e instanceof WriteRefusedError)
+  assert.equal(readFileSync(join(workspace, '.loom.yml'), 'utf8'), source)
+})
+
+test('an unreadable accounts folder is an error, not an empty queue (codex 2.9)', async () => {
+  if (process.getuid?.() === 0) return // root reads it anyway
+  const { home } = makeHome()
+  addStore(home, null, { events: 2 })
+  const { secret } = readEnrollment(home)
+  chmodSync(join(home, 'accounts'), 0o000)
+  try {
+    const queue = await readQueue(home, secret, null, null)
+    assert.equal(queue.events, null)
+    assert.ok(queue.error)
+  } finally {
+    chmodSync(join(home, 'accounts'), 0o700)
+  }
 })

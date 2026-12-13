@@ -47,7 +47,7 @@
       {
         "key": "graphMode",
         "title": "Graph selection",
-        "description": "What picking a graph in the Loom panel does. env: new agents in the workspace start with LOOM_MEMORY_GRAPH set (loom-memory does not read it yet). loom-yml: writes graph into <workspace>/.loom.yml only (never an ancestor's file or a symlink), under loom-memory's capture.lock, as /loom-memory:switch edits it. off: nothing.",
+        "description": "What picking a graph in the Loom panel does. env: new agents in the workspace should start with LOOM_MEMORY_GRAPH set, for the account that picked it (loom-memory does not read it yet; not yet checked on a real Orca launch). loom-yml: writes graph into <workspace>/.loom.yml only (never a parent folder's file or a symlink), under loom-memory's capture.lock; a new file starts as a copy of the parent folder's .loom.yml that applied there. off: nothing.",
         "type": "string",
         "default": "env",
         "enum": ["env", "loom-yml", "off"],

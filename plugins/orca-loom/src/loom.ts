@@ -7,7 +7,6 @@
 // Text from Loom's answers passes `safeText` before it can reach a panel or the status bar.
 import { createHash, randomUUID } from 'node:crypto'
 import {
-  existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -48,6 +47,47 @@ export function validApiUrl(value: unknown): string | null {
   return value.replace(/\/+$/, '')
 }
 
+const UUID = /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/
+type Bound = [number, number?]
+const NUMBERS: Record<string, Bound> = {
+  batchEvents: [1, 500],
+  batchBytes: [16_384, 2_097_152],
+  flushMs: [1_000, 60_000],
+  maxQueueBytes: [1_048_576],
+  segmentIdleMs: [10_000],
+  segmentMaxMs: [60_000]
+}
+const KEYS = new Set(['token', 'userId', 'oauth', 'url', 'graph', 'capture', 'recall', ...Object.keys(NUMBERS)])
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === 'object' && !Array.isArray(value)
+
+/** loom-memory's validateConfig() (configSchema, strict, plus its OAuth and URL rules): true
+ * only for a config.json loom-memory accepts, so a config it refuses is never "signed in". */
+export function acceptedConfig(config: unknown): config is Record<string, unknown> & { token: string } {
+  if (!isRecord(config)) return false
+  if (Object.keys(config).some((key) => !KEYS.has(key))) return false
+  if (typeof config.token !== 'string' || !config.token) return false
+  if (config.userId !== undefined && (typeof config.userId !== 'string' || !UUID.test(config.userId))) return false
+  if (config.oauth !== undefined) {
+    const o = config.oauth
+    if (!isRecord(o) || Object.keys(o).some((key) => !['refreshToken', 'expiresAt', 'needsReconnect'].includes(key))) return false
+    if (typeof o.refreshToken !== 'string' || !o.refreshToken) return false
+    if (typeof o.expiresAt !== 'number' || !Number.isFinite(o.expiresAt) || o.expiresAt <= 0) return false
+    if (o.needsReconnect !== undefined && typeof o.needsReconnect !== 'boolean') return false
+    if (config.userId === undefined) return false
+  }
+  if (config.url !== undefined && validApiUrl(config.url) === null) return false
+  if (config.graph !== undefined && (typeof config.graph !== 'string' || !config.graph)) return false
+  for (const key of ['capture', 'recall']) if (config[key] !== undefined && typeof config[key] !== 'boolean') return false
+  for (const [key, [min, max]] of Object.entries(NUMBERS)) {
+    const n = config[key]
+    if (n === undefined) continue
+    if (typeof n !== 'number' || !Number.isSafeInteger(n) || n < min || (max !== undefined && n > max)) return false
+  }
+  return true
+}
+
 export type Connection = 'connected' | 'expired' | 'not_connected' | 'reconnect_needed' | 'config_error'
 
 /** config.json as a panel may see it: no credential, no full URL. */
@@ -78,8 +118,8 @@ export function readEnrollment(home: string, now = Date.now()): { enrollment: En
     const missing = (error as NodeJS.ErrnoException).code === 'ENOENT'
     return { enrollment: { ...empty, connection: missing ? 'not_connected' : 'config_error' }, secret: null }
   }
-  const config = (value && typeof value === 'object' && !Array.isArray(value) ? value : {}) as Record<string, unknown>
-  const oauth = (config.oauth && typeof config.oauth === 'object' ? config.oauth : null) as Record<string, unknown> | null
+  const config = isRecord(value) ? value : {}
+  const oauth = isRecord(config.oauth) ? config.oauth : null
   const token = typeof config.token === 'string' && config.token ? config.token : null
   const url = validApiUrl(config.url ?? DEFAULT_API_URL)
   const userId = typeof config.userId === 'string' ? config.userId : null
@@ -91,7 +131,7 @@ export function readEnrollment(home: string, now = Date.now()): { enrollment: En
     tokenExpiresAt: oauth && typeof oauth.expiresAt === 'number' ? oauth.expiresAt : null
   }
   // loom-memory refuses this config (validateConfig), so it captures nothing and so do we.
-  if (!token || !url || (oauth && !userId)) return { enrollment, secret: null }
+  if (!token || !url || !acceptedConfig(value)) return { enrollment, secret: null }
   if (oauth?.needsReconnect === true) enrollment.connection = 'reconnect_needed'
   else if (enrollment.tokenExpiresAt !== null && enrollment.tokenExpiresAt <= now) enrollment.connection = 'expired'
   else enrollment.connection = 'connected'
@@ -128,10 +168,23 @@ export interface ProjectFile {
 
 /** loom-memory's readProjectFile(): at most 64 KiB, YAML with at most 20 aliases, a mapping. */
 function readProjectFile(file: string): Record<string, unknown> {
-  if (statSync(file).size > PROJECT_FILE_MAX) throw new Error('too large')
+  // Never open a FIFO or device: reading one would block the worker. loom-memory cannot read
+  // one either (it blocks or fails), so it is reported as unreadable.
+  const info = statSync(file)
+  if (!info.isFile()) throw new Error('not a regular file')
+  if (info.size > PROJECT_FILE_MAX) throw new Error('too large')
   const value = parse(readFileSync(file, 'utf8'), { maxAliasCount: 20 }) ?? {}
   if (typeof value !== 'object' || Array.isArray(value)) throw new Error('not a mapping')
   return value as Record<string, unknown>
+}
+
+function exists(path: string): boolean {
+  try {
+    statSync(path)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** loom-memory's resolveProject(): nearest .loom.yml, `graph` a string (blank = personal). */
@@ -139,7 +192,8 @@ export function resolveProject(cwd: string): ProjectFile {
   if (!isAbsolute(cwd)) return { file: null, graph: null, error: 'not an absolute path' }
   for (let dir = resolve(cwd); ; dir = dirname(dir)) {
     const file = join(dir, '.loom.yml')
-    if (existsSync(file)) {
+    // existsSync, as loom-memory: a path it cannot stat counts as absent there too.
+    if (exists(file)) {
       let doc: Record<string, unknown>
       try {
         doc = readProjectFile(file)
@@ -171,7 +225,7 @@ function alive(pid: number): boolean {
 function evictIfStale(path: string): boolean {
   let info
   try {
-    info = statSync(path)
+    info = lstatSync(path)
   } catch {
     return true
   }
@@ -186,7 +240,7 @@ function evictIfStale(path: string): boolean {
   if (published ? alive(pid) && age <= STALE_HOLD_MS : age <= UNPUBLISHED_GRACE_MS) return false
   const again = (() => {
     try {
-      return statSync(path)
+      return lstatSync(path)
     } catch {
       return undefined
     }
@@ -213,9 +267,21 @@ export async function withCaptureLock<T>(home: string, fn: () => T, waitMs = 300
       mkdirSync(path, { mode: 0o700 })
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      if (evictIfStale(path)) continue
+      // mkdir says EEXIST for a dangling symlink too; nothing but loom-memory's directory is a
+      // lock, and something else in its place is not this plugin's to remove.
+      let held
+      try {
+        held = lstatSync(path)
+      } catch {
+        held = undefined
+      }
+      if (held && !held.isDirectory()) {
+        throw new WriteRefusedError(`${path} is not loom-memory's lock directory; nothing was changed.`)
+      }
+      const evicted = evictIfStale(path)
+      // Every retry checks the deadline and yields, so nothing here can hold the worker.
       if (Date.now() >= deadline) throw new LockBusyError()
-      await new Promise((done) => setTimeout(done, 25))
+      await new Promise((done) => setTimeout(done, evicted ? 0 : 25))
       continue
     }
     try {
@@ -249,37 +315,71 @@ export class LockBusyError extends WriteRefusedError {
   }
 }
 
-/** Sets `graph` in `<workspace>/.loom.yml`, as loom-memory's writeProjectGraph() does: the yaml
- * library edits the document (comments and other keys kept, the value quoted where YAML needs
- * it), and null writes "" (personal memory). Only that file: never an ancestor's .loom.yml,
- * never through a symlink, never a file loom-memory could not read. Under capture.lock. */
+/** Reads a .loom.yml this plugin may edit or copy: a regular file (never a symlink, FIFO or
+ * device) that loom-memory can read. Returns its text and mode, or null when there is none. */
+function readEditable(file: string): { source: string; mode: number } | null {
+  let info
+  try {
+    info = lstatSync(file)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw new WriteRefusedError(`${file} cannot be read; nothing was changed.`)
+  }
+  if (!info.isFile()) throw new WriteRefusedError(`${file} is not a regular file (a symlink?); it was left as it is.`)
+  if (info.size > PROJECT_FILE_MAX) throw new WriteRefusedError(`${file} is larger than loom-memory reads; it was left as it is.`)
+  try {
+    return { source: readFileSync(file, 'utf8'), mode: info.mode & 0o777 }
+  } catch {
+    throw new WriteRefusedError(`${file} cannot be read; nothing was changed.`)
+  }
+}
+
+/** Sets `graph` in `<workspace>/.loom.yml` with the yaml library, as loom-memory's
+ * writeProjectGraph() does (comments and other keys kept, the value quoted where YAML needs it;
+ * null writes "", personal memory). Only that file is written: never an ancestor's .loom.yml,
+ * never through a symlink. When the workspace has no file of its own but a parent folder's
+ * .loom.yml applies, the new file starts as a copy of that one, so the settings the workspace
+ * inherited still apply there; the parent file is not changed. /loom-memory:switch instead edits
+ * the nearest file wherever it is. Refused, leaving everything as it is, when loom-memory could
+ * not read the result (a broken file, over 64 KiB) or when `graph` carries a YAML anchor that
+ * another key reuses. Under loom-memory's capture.lock. */
 export async function writeWorkspaceGraph(home: string, workspace: string, graph: string | null): Promise<string> {
   if (!isAbsolute(workspace)) throw new WriteRefusedError('The workspace path is not absolute.')
   if (graph !== null && !GRAPH_SLUG.test(graph)) throw new WriteRefusedError('That is not a graph slug.')
   const file = join(workspace, '.loom.yml')
   return withCaptureLock(home, () => {
-    let source = ''
-    let mode = 0o644
-    let info
-    try {
-      info = lstatSync(file)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new WriteRefusedError(`${file} cannot be read.`)
+    let own = readEditable(file)
+    let from = file
+    let mode = own?.mode ?? 0o644
+    if (!own) {
+      const inherited = resolveProject(workspace).file
+      if (inherited && inherited !== file) {
+        own = readEditable(inherited)
+        from = inherited
+      }
     }
-    if (info) {
-      if (!info.isFile()) throw new WriteRefusedError(`${file} is not a regular file (a symlink?); it was left as it is.`)
-      if (info.size > PROJECT_FILE_MAX) throw new WriteRefusedError(`${file} is larger than loom-memory reads; it was left as it is.`)
-      source = readFileSync(file, 'utf8')
-      mode = info.mode & 0o777
-    }
+    const source = own?.source ?? ''
     const doc = parseDocument(source, { maxAliasCount: 20 })
-    if (doc.errors.length) throw new WriteRefusedError(`Repair ${file} before picking a graph; it was left as it is.`)
-    const value = doc.toJS({ maxAliasCount: 20 }) ?? {}
-    if (typeof value !== 'object' || Array.isArray(value)) throw new WriteRefusedError(`${file} is not a mapping; it was left as it is.`)
+    if (doc.errors.length) throw new WriteRefusedError(`Repair ${from} before picking a graph; it was left as it is.`)
+    let value: unknown
+    try {
+      value = doc.toJS({ maxAliasCount: 20 }) ?? {}
+    } catch {
+      throw new WriteRefusedError(`Repair ${from} before picking a graph; it was left as it is.`)
+    }
+    if (typeof value !== 'object' || Array.isArray(value)) throw new WriteRefusedError(`${from} is not a mapping; it was left as it is.`)
+    const current = doc.get('graph', true) as { anchor?: string } | undefined
+    if (current && typeof current === 'object' && current.anchor) {
+      throw new WriteRefusedError(`${from} names its graph with a YAML anchor (&${current.anchor}); edit it by hand. Nothing was changed.`)
+    }
     doc.set('graph', graph ?? '')
+    const text = doc.toString()
+    if (Buffer.byteLength(text) > PROJECT_FILE_MAX) {
+      throw new WriteRefusedError(`${file} would grow past the 64 KiB loom-memory reads; nothing was changed.`)
+    }
     const temporary = `${file}.${randomUUID()}.tmp`
     try {
-      writeFileSync(temporary, doc.toString(), { flag: 'wx', mode })
+      writeFileSync(temporary, text, { flag: 'wx', mode })
       renameSync(temporary, file)
     } finally {
       rmSync(temporary, { force: true })
@@ -311,7 +411,13 @@ async function sqlite(): Promise<Sqlite | null> {
 
 function open(lib: Sqlite, home: string, key: string) {
   const file = join(home, 'accounts', key, 'capture.sqlite')
-  if (!existsSync(file)) return null
+  // Only "not there" means no store; a folder this worker cannot read is an error, not zero.
+  try {
+    statSync(file)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
   return new lib.DatabaseSync(file, { readOnly: true })
 }
 
@@ -445,7 +551,9 @@ export async function fetchGraphs(secret: Secret, fetcher: typeof fetch = fetch)
     if (g.kind === 'personal') {
       accountName = safeText(g.name, secret, 254)
       graphs.push({ slug: null, label: 'Personal', isOrgDefault: false })
-    } else if (typeof g.slug === 'string' && GRAPH_SLUG.test(g.slug)) {
+    } else if (typeof g.slug === 'string' && GRAPH_SLUG.test(g.slug) && safeText(g.slug, secret, 101) === g.slug) {
+      // A slug is shown, stored and put into agents' environments, so one that could be the
+      // credential (a legacy bearer can look like a slug) is dropped like any other such text.
       const label = safeText(g.label, secret) ?? safeText(g.name, secret) ?? g.slug
       graphs.push({ slug: g.slug, label, isOrgDefault: g.isOrgDefault === true })
     }

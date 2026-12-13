@@ -1,6 +1,6 @@
 // Runs src/worker.ts's activate(orca) over a mock host, against a throwaway loom-memory home.
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { addStore, FAKE_REFRESH, FAKE_TOKEN, fakeLoom, makeHome, writeConfig, type Seen } from './fixtures/home.ts'
 import * as main from './worker.ts'
@@ -168,18 +168,88 @@ test('a slug named "personal" stays distinct from personal memory', async () => 
   assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: '' })
 })
 
-test('identity-keyed workspace: the raw launch id finds no pick, so the launch is unchanged', async () => {
-  const { host } = setup({
+test('identity-keyed workspace: the raw launch id is matched to its row by path (codex 2.4, grok 2.1)', async () => {
+  const { host, workspace } = setup({
     focus: 'identity:abc',
-    rows: (path) => [{ id: 'identity:abc', kind: 'worktree', name: 'web', path, branch: 'main', hostId: 'local' }]
+    rows: (path) => [
+      { id: 'identity:abc', kind: 'worktree', name: 'web', path, branch: 'main', hostId: 'local' },
+      { id: 'identity:def', kind: 'worktree', name: 'web2', path: `${path}-2`, branch: 'main', hostId: 'local' }
+    ]
   })
   worker = await mountWorker(main, { host })
   await worker.request('loom.status', { refresh: true })
   const picked = await worker.request('loom.pickGraph', { workspaceId: 'identity:abc', graph: 'acme' })
   assert.equal(picked.applied, 'env')
-  // Orca passes the raw worktree id to the hook, an unrelated string here.
-  assert.deepEqual(await launchEnv(worker, 'repo-1::/src/web'), {})
+  // Orca passes launches the raw worktree id, `<repo id>::<path>`.
+  assert.deepEqual(await launchEnv(worker, `repo-1::${workspace}`), { LOOM_MEMORY_GRAPH: 'acme' })
   assert.deepEqual(await launchEnv(worker, 'identity:abc'), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(await launchEnv(worker, `repo-1::${workspace}-2`), {}, 'another worktree got the pick')
+  assert.deepEqual(await launchEnv(worker, `repo-1::${workspace}/sub`), {})
+  assert.deepEqual(await launchEnv(worker, workspace), {}, 'a bare path is not a worktree id')
+})
+
+test('two listed rows with the launch path: no guess, the launch is unchanged', async () => {
+  const { host, workspace } = setup({
+    focus: 'identity:abc',
+    rows: (path) => [
+      { id: 'identity:abc', kind: 'worktree', name: 'web', path, branch: 'main', hostId: 'local' },
+      { id: 'identity:ssh', kind: 'worktree', name: 'web', path, branch: 'main', hostId: 'ssh-1' }
+    ]
+  })
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', { refresh: true })
+  await worker.request('loom.pickGraph', { workspaceId: 'identity:abc', graph: 'acme' })
+  assert.deepEqual(await launchEnv(worker, `repo-1::${workspace}`), {})
+})
+
+test('a pick applies only while the account that made it is signed in (codex 2.6)', async () => {
+  const { host, home } = setup()
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', { refresh: true })
+  await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme' })
+  const stored = JSON.stringify(worker.host.data())
+  assert.ok(!stored.includes(FAKE_TOKEN) && !stored.includes(FAKE_REFRESH))
+  // Another account signs in on this machine.
+  const config = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'))
+  writeConfig(home, { ...config, userId: '99999999-2222-4333-8444-555555555555' })
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), {}, "the other account's pick reached a launch")
+  assert.equal((await worker.request('loom.status', {})).picked, null)
+  // Or signs out.
+  rmSync(join(home, 'config.json'))
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), {})
+  // The first account comes back: its pick applies again.
+  writeConfig(home, config)
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme' })
+})
+
+test('an enrollment with no account id cannot pick (codex 2.6)', async () => {
+  const { host, home } = setup()
+  writeConfig(home, { token: FAKE_TOKEN, url: 'https://loom.test' })
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', { refresh: true })
+  const picked = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
+  assert.equal(picked.applied, 'none')
+  assert.equal(await worker.host.data().storage[pickKey('wt-1')], undefined)
+})
+
+test('a sign-in that changes while the list loads stops the pick (codex 2.6)', async () => {
+  const { host, home } = setup()
+  const config = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'))
+  // No list is cached (Loom is down at first), so the pick has to load one, and the sign-in
+  // changes while it does.
+  let armed = false
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    if (!armed) return new Response('down', { status: 503 })
+    writeConfig(home, { ...config, userId: '99999999-2222-4333-8444-555555555555' })
+    return fakeLoom()(url as string, init)
+  }) as typeof fetch
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', { refresh: true })
+  armed = true
+  const picked = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
+  assert.equal(picked.applied, 'none')
+  assert.equal(worker.host.data().storage[pickKey('wt-1')], undefined)
 })
 
 test('focus is matched exactly: no suffix or name guess', async () => {
@@ -294,4 +364,35 @@ test('only the newest status is posted when reads overlap', async () => {
   const posted = worker.posts.map((p) => (p.payload as LoomStatus).seq)
   assert.ok(b.seq > a.seq)
   assert.ok(posted.every((seq, i) => i === 0 || seq > posted[i - 1]!), `posts out of order: ${posted}`)
+})
+
+test('a status read that stalls in the status bar call is not posted after a newer one (codex 2.10)', async () => {
+  const base = setup()
+  let release: (() => void) | null = null
+  let stall = false
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'wt-1', branch: 'main', displayName: 'web', terminals: [] },
+      'workspace.list': { workspaces: [{ id: 'wt-1', kind: 'worktree', name: 'web', path: base.workspace, branch: 'main', hostId: 'local' }], truncated: false },
+      'statusBar.update': () => {
+        if (!stall) return { ok: true }
+        stall = false
+        return new Promise((done) => (release = () => done({ ok: true })))
+      }
+    }
+  })
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', {})
+  const before = worker.posts.length
+  stall = true
+  const older = worker.request('loom.status', {})
+  for (let i = 0; i < 200 && !release; i++) await new Promise((d) => setTimeout(d, 5))
+  assert.ok(release, 'the older read never reached the status bar')
+  const newer = worker.request('loom.status', {})
+  await new Promise((d) => setTimeout(d, 100))
+  release!()
+  const [old, next] = await Promise.all([older, newer])
+  assert.ok(next.seq > old.seq)
+  const posted = worker.posts.slice(before).map((p) => (p.payload as LoomStatus).seq)
+  assert.deepEqual(posted, [next.seq], `posted ${posted}`)
 })

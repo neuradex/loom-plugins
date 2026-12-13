@@ -18,17 +18,26 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
 - **Graph pick** (setting `graphMode`):
   - `env` (default): an `agent.launch.before` hook starts new agents in that workspace with
     `LOOM_MEMORY_GRAPH=<slug>` (`""` = personal). loom-memory does not read it yet. The pick is
-    found by the exact id the launch carries; for identity-keyed workspaces Orca passes a raw
-    id that differs from the listed one, so the launch is left unchanged.
+    found by the id the launch carries; for an identity-keyed workspace (listed as
+    `identity:…`) Orca passes the raw worktree id `<repo id>::<path>`, which is matched to the
+    one listed row with that path (Orca 1.4.302's source; not yet seen on a real launch). With
+    no match, or two, the launch is left unchanged.
   - `loom-yml`: writes `graph` into `<workspace>/.loom.yml` only, with the same `yaml` library
     and output as loom-memory (comments kept, values quoted), under loom-memory's
-    `capture.lock`. Refuses symlinks, broken files, and workspaces on another host.
+    `capture.lock`. When the workspace has no file of its own but a parent folder's
+    `.loom.yml` applies, the new file starts as a copy of it, so the inherited settings keep
+    applying there (the parent file is not changed; `/loom-memory:switch` would edit the
+    parent file itself). Refuses symlinks, broken files, a result over loom-memory's 64 KiB,
+    a `graph` value with a YAML anchor, and workspaces on another host.
   - `off`.
   A pick is stored only after it applied, and only for a graph Loom lists for this account.
+  It is kept with the account that made it (API URL and account id, nothing from the token)
+  and applies only while that account is signed in; a token-only sign-in with no account id
+  cannot pick.
 - `vendor/yaml.js` is the `yaml` package loom-memory uses, bundled by
   `scripts/build-orca-loom-vendor.mjs` (`npm run build`; CI checks it is current).
 - `tests/orca-loom-parity.test.ts` (repository root, run by CI) checks the rules copied from
-  loom-memory (API URL, queue key, `.loom.yml` reading and writing, the lock) against
+  loom-memory (`config.json` rules, queue key, `.loom.yml` reading and writing, the lock) against
   loom-memory's own functions.
 
 ## Check locally
