@@ -78,13 +78,23 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 		const httpMs = deadlineMs - httpMarginMs(deadlineMs);
 		const call: Call = { signal: controller.signal, http: AbortSignal.any([controller.signal, AbortSignal.timeout(httpMs)]),
 			httpDeadlineAt: Date.now() + httpMs, sent: false };
+		const deadlineAt = Date.now() + deadlineMs;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const deadline = new Promise<never>((_, reject) => {
 			timer = setTimeout(() => { controller.abort(); reject(new ToolDeadlineError(deadlineMs)); }, deadlineMs);
 		});
 		try { return json(await Promise.race([(async () => fn(await getStore(scope), call))(), deadline])); }
-		catch (error) {
-			if (error instanceof NotConnectedError && notSignedIn) return { ...json({ error: await notSignedIn().catch(() => error.message) }), isError: true };
+		catch (caught) {
+			let error = caught;
+			// The sign-in guidance races the same deadline: once it has passed, the bounded
+			// failure answers instead of a link that is still being prepared.
+			if (error instanceof NotConnectedError && notSignedIn) {
+				const notConnected = error;
+				// A timer can be late while synchronous work holds the event loop: the clock decides.
+				if (controller.signal.aborted || Date.now() >= deadlineAt) error = new ToolDeadlineError(deadlineMs);
+				else try { return { ...json({ error: await Promise.race([notSignedIn().catch(() => notConnected.message), deadline]) }), isError: true }; }
+				catch (late) { error = late; }
+			}
 			const failure = memoryFailureMessage(error, write, call.sent);
 			if (failure) return { ...json({ error: failure }), isError: true };
 			return { ...json({ error: error instanceof Error && !["ZodError", "SyntaxError"].includes(error.name) ? error.message : "Invalid Loom configuration or response." }), isError: true };

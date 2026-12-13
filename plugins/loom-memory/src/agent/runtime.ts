@@ -43,7 +43,11 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 		// The supervisor's liveness probe neither starts nor extends a login listener.
 		if (!start) return { request: await connectionRequest(home) };
 		const link = await loginLink(home, { launch: options.launch, waitMs: options.loginWaitMs }).catch(() => undefined);
-		return { ...(link ? { login_url: link.url } : {}), login: loginGuidance(link, options.cliPath), request: await connectionRequest(home) };
+		// The request is only the host path's input: when the auth lock is busy (a refresh),
+		// the link and whatever status was already collected still go back to the caller.
+		const request = await connectionRequest(home).catch(() => undefined);
+		return { ...(link ? { login_url: link.url } : {}), login: loginGuidance(link, options.cliPath),
+			...(request ? { request } : { request: null, request_error: "The connect_collector request could not be prepared because Loom authentication is busy; read memory_status again shortly for it." }) };
 	}
 	async function notSignedIn(): Promise<string> {
 		const link = await loginLink(home, { launch: options.launch, waitMs: options.loginWaitMs }).catch(() => undefined);

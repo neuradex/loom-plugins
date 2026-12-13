@@ -43076,6 +43076,7 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
       httpDeadlineAt: Date.now() + httpMs,
       sent: false
     };
+    const deadlineAt = Date.now() + deadlineMs;
     let timer;
     const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => {
@@ -43085,8 +43086,17 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
     });
     try {
       return json2(await Promise.race([(async () => fn(await getStore(scope), call))(), deadline]));
-    } catch (error51) {
-      if (error51 instanceof NotConnectedError && notSignedIn) return { ...json2({ error: await notSignedIn().catch(() => error51.message) }), isError: true };
+    } catch (caught) {
+      let error51 = caught;
+      if (error51 instanceof NotConnectedError && notSignedIn) {
+        const notConnected = error51;
+        if (controller.signal.aborted || Date.now() >= deadlineAt) error51 = new ToolDeadlineError(deadlineMs);
+        else try {
+          return { ...json2({ error: await Promise.race([notSignedIn().catch(() => notConnected.message), deadline]) }), isError: true };
+        } catch (late2) {
+          error51 = late2;
+        }
+      }
       const failure = memoryFailureMessage(error51, write, call.sent);
       if (failure) return { ...json2({ error: failure }), isError: true };
       return { ...json2({ error: error51 instanceof Error && !["ZodError", "SyntaxError"].includes(error51.name) ? error51.message : "Invalid Loom configuration or response." }), isError: true };
@@ -43737,7 +43747,12 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
   async function signIn(start = true) {
     if (!start) return { request: await connectionRequest(home) };
     const link = await loginLink(home, { launch: options.launch, waitMs: options.loginWaitMs }).catch(() => void 0);
-    return { ...link ? { login_url: link.url } : {}, login: loginGuidance(link, options.cliPath), request: await connectionRequest(home) };
+    const request2 = await connectionRequest(home).catch(() => void 0);
+    return {
+      ...link ? { login_url: link.url } : {},
+      login: loginGuidance(link, options.cliPath),
+      ...request2 ? { request: request2 } : { request: null, request_error: "The connect_collector request could not be prepared because Loom authentication is busy; read memory_status again shortly for it." }
+    };
   }
   async function notSignedIn() {
     const link = await loginLink(home, { launch: options.launch, waitMs: options.loginWaitMs }).catch(() => void 0);

@@ -201,6 +201,17 @@ describe("a directory whose sessions went to two graphs", () => {
 		expect(body.selection.graphs).toEqual(["neuradex", "personal"]);
 		expect(body.graphs).toHaveLength(2);
 	});
+	it("keeps the selection and graphs when the account must reconnect and the auth lock is busy", async () => {
+		const { home, call } = await mixed({ refreshToken: "r", expiresAt: Date.now() + 3_600_000, needsReconnect: true });
+		mkdirSync(join(home, "auth.lock"));
+		const { isError, body } = await call("memory_status", { cwd: home });
+		expect(isError).toBeUndefined();
+		expect(body.connection).toBe("authentication_required");
+		expect(body.selection.graphs).toEqual(["neuradex", "personal"]);
+		expect(body.graphs).toHaveLength(2);
+		expect(body.request).toBeNull();
+		expect(body.login).toContain("not signed in");
+	}, 20_000);
 	it("an unknown receipt is reported as such, not as a fallback status", async () => {
 		const { call } = await mixed();
 		const { isError, body } = await call("memory_status", { receipt: "00000000-0000-4000-8000-000000000000" });

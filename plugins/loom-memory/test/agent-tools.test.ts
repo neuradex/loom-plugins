@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Store } from "../src/agent/store.js";
-import { validateConfig } from "../src/agent/config.js";
+import { NotConnectedError, validateConfig } from "../src/agent/config.js";
 import { handleHook } from "../src/agent/hooks.js";
 import { createAgentServer, deliverUsage } from "../src/agent/server.js";
 import { saveConfig } from "../src/agent/config.js";
@@ -293,6 +293,44 @@ describe("when Loom does not answer", () => {
 		expect(text).toContain("did not finish this request within 0.2 s");
 		expect(text).not.toContain("connection");
 		expect(text).toContain("nothing was saved");
+	});
+	it("does not wait for sign-in guidance once the deadline has passed", async () => {
+		const home = mkdtempSync(join(tmpdir(), "loom-late-login-")); cleanup.push(() => rmSync(home, { force: true, recursive: true }));
+		const store = new Store(home, validateConfig({ token: "test-token", url: "http://127.0.0.1:9999" })); cleanup.push(() => store.close());
+		// A late refresh rejection: not connected, just before the deadline.
+		const source = async () => { await new Promise(resolve => setTimeout(resolve, 150)); throw new NotConnectedError(); };
+		let slowListenerDone = false;
+		const notSignedIn = async () => { await new Promise(resolve => setTimeout(resolve, 2_000)); slowListenerDone = true; return "open this link"; };
+		const [a, b] = InMemoryTransport.createLinkedPair();
+		const server = createAgentServer(source as never, fetch, undefined, notSignedIn, { toolDeadlineMs: 300 }); const client = new Client({ name: "test", version: "1" });
+		await server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+		const began = Date.now();
+		const result = await client.callTool({ name: "memory_search", arguments: { query: "q" } });
+		expect(Date.now() - began).toBeLessThan(1_000);
+		expect(slowListenerDone).toBe(false);
+		expect(result.isError).toBe(true);
+		expect(JSON.stringify(result.content)).toContain("within 0.3 s");
+	});
+	it("does not start sign-in guidance when the deadline passed while synchronous work held the event loop", async () => {
+		const home = mkdtempSync(join(tmpdir(), "loom-late-login-")); cleanup.push(() => rmSync(home, { force: true, recursive: true }));
+		const source = async () => { const until = Date.now() + 400; while (Date.now() < until) { /* busy */ } throw new NotConnectedError(); };
+		let asked = 0;
+		const notSignedIn = async () => { asked++; return "open this link"; };
+		const [a, b] = InMemoryTransport.createLinkedPair();
+		const server = createAgentServer(source as never, fetch, undefined, notSignedIn, { toolDeadlineMs: 200 }); const client = new Client({ name: "test", version: "1" });
+		await server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+		const result = await client.callTool({ name: "memory_search", arguments: { query: "q" } });
+		expect(asked).toBe(0);
+		expect(JSON.stringify(result.content)).toContain("within 0.2 s");
+	});
+	it("still gives sign-in guidance when not connected well before the deadline", async () => {
+		const source = async () => { throw new NotConnectedError(); };
+		const [a, b] = InMemoryTransport.createLinkedPair();
+		const server = createAgentServer(source as never, fetch, undefined, async () => "open this link", { toolDeadlineMs: 2_000 }); const client = new Client({ name: "test", version: "1" });
+		await server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+		const result = await client.callTool({ name: "memory_search", arguments: { query: "q" } });
+		expect(result.isError).toBe(true);
+		expect(JSON.stringify(result.content)).toContain("open this link");
 	});
 	describe("after a save reached a real HTTP server", () => {
 		async function serve(handler: Parameters<typeof createServer>[1]): Promise<string> {

@@ -590,6 +590,28 @@ describe("the plugin's own browser login", () => {
 		expect(JSON.stringify(after)).not.toContain((await readConfig(home)).token);
 	});
 
+	it("keeps memory_status's login link when the auth lock is busy and the request cannot be prepared", async () => {
+		const { home, launch } = await setup();
+		const link = await loginLink(home, { launch });
+		const runtime = createRuntime(home, fetch, { launch }); cleanup.push(() => runtime.close());
+		const [a, b] = InMemoryTransport.createLinkedPair(); const client = new Client({ name: "host", version: "1" });
+		await runtime.server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+		// A refresh takes the auth lock just after the link was looked up.
+		const realFetch = globalThis.fetch;
+		const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const response = await realFetch(input, init);
+			if (new URL(String(input)).pathname === "/status") await mkdir(join(home, "auth.lock")).catch(() => {});
+			return response;
+		});
+		cleanup.push(() => spy.mockRestore(), () => rm(join(home, "auth.lock"), { recursive: true, force: true }));
+		const result = await client.callTool({ name: "memory_status", arguments: {} });
+		expect(result.isError).toBeUndefined();
+		const status = JSON.parse((result.content as any)[0].text);
+		expect(status).toMatchObject({ connection: "authentication_required", capture: false, login_url: link!.url, request: null });
+		expect(status.login).toContain(link!.url);
+		expect(status.request_error).toContain("busy");
+	}, 20_000);
+
 	it("falls back to the host's MCP login when no listener can start", async () => {
 		const home = await mkdtemp(join(tmpdir(), "loom-login-")); cleanup.push(() => rm(home, { recursive: true, force: true }));
 		const hook = await connectionHook({ hook_event_name: "SessionStart" }, home);
