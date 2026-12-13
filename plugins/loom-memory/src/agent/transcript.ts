@@ -15,6 +15,9 @@
  * the first merged episode and `+N` says how many more follow it, so every line can
  * still be cited or read. `[user]` marks the person whose memory this is.
  *
+ * An assistant line with no label of its own takes the name of the agent that
+ * recorded the session (`Loom Bmax [assistant]`), when the server sends one.
+ *
  * Withheld lines (only sent when the caller asks for them) carry neither text nor
  * speaker: the memory API nulls the label, and the stub's actor_type is the
  * importer's, not the speaker's, so printing it would put the wrong role on the line.
@@ -36,10 +39,22 @@ interface Line {
 	mergeable: boolean;
 }
 
-function speakerOf(ep: MemorySessionEpisode): string {
+export interface TranscriptOptions {
+	/** The session's agent name, shown on assistant lines that carry no label. */
+	agentName?: string | null | undefined;
+}
+
+/** A label is one line of plain text: no line breaks, no runs of spaces. */
+function cleanLabel(label: string | null | undefined): string | null {
+	const text = label ? oneLine(label) : "";
+	return text || null;
+}
+
+function speakerOf(ep: MemorySessionEpisode, options: TranscriptOptions): string {
 	if (ep.withheld) return WITHHELD_SPEAKER;
 	const role = ep.actor_type ?? "unknown";
-	return ep.actor_label ? `${ep.actor_label} [${role}]` : role;
+	const label = cleanLabel(ep.actor_label) ?? (role === "assistant" ? cleanLabel(options.agentName) : null);
+	return label ? `${label} [${role}]` : role;
 }
 
 function splitTs(ts: string): { date: string; time: string } {
@@ -53,11 +68,11 @@ function oneLine(text: string): string {
 }
 
 /** Merge consecutive same-speaker episodes. Withheld lines never merge (nothing to join). */
-export function mergeTurns(episodes: readonly MemorySessionEpisode[]): Line[] {
+export function mergeTurns(episodes: readonly MemorySessionEpisode[], options: TranscriptOptions = {}): Line[] {
 	const lines: Line[] = [];
 	for (const ep of episodes) {
 		const { date, time } = splitTs(ep.ts);
-		const speaker = speakerOf(ep);
+		const speaker = speakerOf(ep, options);
 		const mergeable = !ep.withheld;
 		const text = ep.withheld ? WITHHELD_TEXT : oneLine(ep.content);
 		const prev = lines.at(-1);
@@ -70,10 +85,10 @@ export function mergeTurns(episodes: readonly MemorySessionEpisode[]): Line[] {
 	return lines;
 }
 
-export function renderTranscript(episodes: readonly MemorySessionEpisode[]): string {
+export function renderTranscript(episodes: readonly MemorySessionEpisode[], options: TranscriptOptions = {}): string {
 	const out: string[] = [];
 	let date: string | null = null;
-	for (const line of mergeTurns(episodes)) {
+	for (const line of mergeTurns(episodes, options)) {
 		if (line.date !== date) {
 			date = line.date;
 			out.push(`## ${date} (UTC)`);

@@ -33979,7 +33979,10 @@ function compactCandidateLine(line, snippetChars = RECALL_SNIPPET_CHARS) {
     }
   }
   if (!text) return null;
-  return { ref: ref2, line: `${[ref2, kind, attr(attrs, "role"), date5].filter(Boolean).join(" ")} \xB7 ${snippet(text, snippetChars)}` };
+  const role = attr(attrs, "role");
+  const label = squash(unescapeXml(attr(attrs, "label") ?? ""));
+  const speaker = label ? `${label} [${role ?? "unknown"}]` : role;
+  return { ref: ref2, line: `${[ref2, kind, speaker, date5].filter(Boolean).join(" ")} \xB7 ${snippet(text, snippetChars)}` };
 }
 function buildRecallBlock(result, options = {}) {
   const allowed2 = new Set(result.candidates.map((candidate) => candidate.ref));
@@ -42603,10 +42606,15 @@ function registerBugReportTools(server, getStore, fetcher = fetch) {
 // plugins/loom-memory/src/agent/transcript.ts
 var WITHHELD_TEXT = "(text not visible to you)";
 var WITHHELD_SPEAKER = "(another member)";
-function speakerOf(ep) {
+function cleanLabel(label) {
+  const text = label ? oneLine(label) : "";
+  return text || null;
+}
+function speakerOf(ep, options) {
   if (ep.withheld) return WITHHELD_SPEAKER;
   const role = ep.actor_type ?? "unknown";
-  return ep.actor_label ? `${ep.actor_label} [${role}]` : role;
+  const label = cleanLabel(ep.actor_label) ?? (role === "assistant" ? cleanLabel(options.agentName) : null);
+  return label ? `${label} [${role}]` : role;
 }
 function splitTs(ts) {
   const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(ts);
@@ -42615,11 +42623,11 @@ function splitTs(ts) {
 function oneLine(text) {
   return text.replace(/\s+/g, " ").trim();
 }
-function mergeTurns(episodes) {
+function mergeTurns(episodes, options = {}) {
   const lines = [];
   for (const ep of episodes) {
     const { date: date5, time: time3 } = splitTs(ep.ts);
-    const speaker = speakerOf(ep);
+    const speaker = speakerOf(ep, options);
     const mergeable = !ep.withheld;
     const text = ep.withheld ? WITHHELD_TEXT : oneLine(ep.content);
     const prev = lines.at(-1);
@@ -42631,10 +42639,10 @@ function mergeTurns(episodes) {
   }
   return lines;
 }
-function renderTranscript(episodes) {
+function renderTranscript(episodes, options = {}) {
   const out = [];
   let date5 = null;
-  for (const line of mergeTurns(episodes)) {
+  for (const line of mergeTurns(episodes, options)) {
     if (line.date !== date5) {
       date5 = line.date;
       out.push(`## ${date5} (UTC)`);
@@ -42668,7 +42676,7 @@ function pageView(page2) {
       note: "This session has no utterances readable in this graph. Check the session_id (memory_read shows it on an episode) and the session's graph, or start from an ep: ref."
     } : {},
     utterances_in_page: page2.episodes.length,
-    transcript: renderTranscript(page2.episodes),
+    transcript: renderTranscript(page2.episodes, { agentName: page2.agent_name }),
     next_cursor: page2.next_cursor
   };
 }

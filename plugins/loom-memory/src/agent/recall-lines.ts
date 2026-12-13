@@ -74,7 +74,12 @@ export function compactCandidateLine(line: string, snippetChars = RECALL_SNIPPET
 		try { text = spokenText(JSON.parse(raw)); } catch { text = raw; }
 	}
 	if (!text) return null;
-	return { ref, line: `${[ref, kind, attr(attrs, "role"), date].filter(Boolean).join(" ")} · ${snippet(text, snippetChars)}` };
+	// Who said it, when the server names the speaker: `金潤洙 [participant]`, the same
+	// form read_session prints. Without a label the role stays as before.
+	const role = attr(attrs, "role");
+	const label = squash(unescapeXml(attr(attrs, "label") ?? ""));
+	const speaker = label ? `${label} [${role ?? "unknown"}]` : role;
+	return { ref, line: `${[ref, kind, speaker, date].filter(Boolean).join(" ")} · ${snippet(text, snippetChars)}` };
 }
 
 /** Cards for a /retrieve result, in server rank order, within the block budget.

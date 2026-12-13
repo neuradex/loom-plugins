@@ -58,6 +58,9 @@ export interface MemorySessionPage {
 	withheld_omitted?: number;
 	episodes: MemorySessionEpisode[];
 	next_cursor: string | null;
+	/** Name of the agent that recorded the session (for example an Orca bot), when the
+	 * server knows it. Older servers leave it out. */
+	agent_name?: string | null;
 }
 
 /** /retrieve/topic-sources result (memory retrieval/session-read.ts TopicSources) */

@@ -47,7 +47,7 @@ function pageView(page: MemorySessionPage): PageView {
 			note: "This session has no utterances readable in this graph. Check the session_id (memory_read shows it on an episode) and the session's graph, or start from an ep: ref.",
 		} : {}),
 		utterances_in_page: page.episodes.length,
-		transcript: renderTranscript(page.episodes),
+		transcript: renderTranscript(page.episodes, { agentName: page.agent_name }),
 		next_cursor: page.next_cursor,
 	};
 }

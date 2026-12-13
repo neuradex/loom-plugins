@@ -50,6 +50,17 @@ describe("compact recall cards", () => {
 	it("unwraps a Codex response_item to its output_text", () => {
 		expect(compactCandidateLine(codexAssistant(94840, "[loom-plugins] main에 올렸어."))!.line).toBe("ep:94840 episode assistant 2026-09-16 · [loom-plugins] main에 올렸어.");
 	});
+	it("names the speaker when the server sends a label, in the form read_session prints", () => {
+		const labelled = (attrs: string, text: string) => `<episode id="7" ${attrs} date="2026-12-12" score="1.00">\n${esc(text)}\n</episode>`;
+		expect(compactCandidateLine(labelled('role="participant" label="金潤洙"', "一旦 bmax 側のやつは組織グラフに向けてくれ"))!.line)
+			.toBe("ep:7 episode 金潤洙 [participant] 2026-12-12 · 一旦 bmax 側のやつは組織グラフに向けてくれ");
+		// Escaped and multi-line labels come out as one line of plain text.
+		expect(compactCandidateLine(labelled('role="assistant" label="Loom &amp; Co\n  Bot"', "done"))!.line)
+			.toBe("ep:7 episode Loom & Co Bot [assistant] 2026-12-12 · done");
+		// No label, or an empty one: the role alone, as before.
+		expect(compactCandidateLine(labelled('role="participant" label=" "', "hello"))!.line).toBe("ep:7 episode participant 2026-12-12 · hello");
+		expect(compactCandidateLine(labelled('label="Ann"', "hello"))!.line).toBe("ep:7 episode Ann [unknown] 2026-12-12 · hello");
+	});
 	it("drops machine records that carry no spoken text", () => {
 		expect(compactCandidateLine(hookObservation(119244))).toBeNull();
 		expect(compactCandidateLine(toolResult(5))).toBeNull();

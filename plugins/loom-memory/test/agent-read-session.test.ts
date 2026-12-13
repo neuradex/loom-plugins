@@ -89,7 +89,37 @@ describe("transcript rendering", () => {
 	});
 });
 
+describe("transcript speakers", () => {
+	it("names unlabelled assistant lines after the session's agent, and nothing else", () => {
+		const lines = [
+			ep(1, "2026-12-12T15:56:00Z", "金潤洙", "向けてくれ", { actor_type: "user" }),
+			ep(2, "2026-12-12T15:57:00Z", null, "切り替えました", { actor_type: "assistant" }),
+			ep(3, "2026-12-12T15:58:00Z", "Genjo-Bmax", "直しました", { actor_type: "assistant" }),
+			ep(4, "2026-12-12T15:59:00Z", null, "誰か", { actor_type: "participant" }),
+			ep(5, "2026-12-12T16:00:00Z", null, "", { withheld: true, actor_type: "assistant" }),
+		];
+		expect(renderTranscript(lines, { agentName: " Loom\nBmax " }).split("\n")).toEqual([
+			"## 2026-12-12 (UTC)",
+			"[15:56:00 ep:1] 金潤洙 [user]: 向けてくれ",
+			"[15:57:00 ep:2] Loom Bmax [assistant]: 切り替えました",
+			"[15:58:00 ep:3] Genjo-Bmax [assistant]: 直しました",
+			"[15:59:00 ep:4] participant: 誰か",
+			`[16:00:00 ep:5] ${WITHHELD_SPEAKER}: ${WITHHELD_TEXT}`,
+		]);
+		// Without an agent name (older servers) the line keeps its bare role.
+		expect(renderTranscript([lines[1]!], { agentName: null })).toBe("## 2026-12-12 (UTC)\n[15:57:00 ep:2] assistant: 切り替えました");
+		expect(renderTranscript([lines[1]!], { agentName: "  " })).toBe("## 2026-12-12 (UTC)\n[15:57:00 ep:2] assistant: 切り替えました");
+	});
+});
+
 describe("read_session", () => {
+	it("passes the session's agent name from the page to the transcript", async () => {
+		const { call } = await fixture({
+			"/retrieve/session": page([ep(1, "2026-12-01T09:00:00Z", null, "hello", { actor_type: "assistant" })], { agent_name: "Loom Bmax" }),
+		});
+		const result = await call("read_session", { session_id: "agent:a1" });
+		expect((result.json as { transcript: string }).transcript).toBe("## 2026-12-01 (UTC)\n[09:00:00 ep:1] Loom Bmax [assistant]: hello");
+	});
 	it("reads a session by id with the session's credentials and graph, and renders the page", async () => {
 		const { requests, call } = await fixture({
 			"/retrieve/session": page([ep(1, "2026-12-01T09:00:00Z", "Alice", "hello"), ep(2, "2026-12-01T09:00:05Z", "Bob", "hi")], { total: 586, next_cursor: "c1" }),
