@@ -34405,6 +34405,9 @@ function registerGraphTools(server, routing, fetcher = fetch, notSignedIn) {
 import { join as join8 } from "node:path";
 import { randomUUID as randomUUID7 } from "node:crypto";
 import { existsSync as existsSync3, statSync as statSync5 } from "node:fs";
+var RoutingError = class extends Error {
+  name = "RoutingError";
+};
 var Routing = class {
   constructor(home) {
     this.home = home;
@@ -34443,7 +34446,7 @@ var Routing = class {
           return { store, project: project ? { ...project, graph: store.config.graph ?? null } : void 0 };
         }
       }
-      throw new Error("This Loom receipt was not found in the current account.");
+      throw new RoutingError("This Loom receipt was not found in the current account.");
     }
     if (scope.session) {
       const project = base.transaction(() => {
@@ -34466,12 +34469,12 @@ var Routing = class {
       const project = resolveProject(scope.cwd);
       const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=?").all(project.cwd);
       const graphs2 = new Set(bindings.map((binding) => binding.graph));
-      if (graphs2.size > 1) throw new Error("Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.");
+      if (graphs2.size > 1) throw new RoutingError("Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.");
       if (bindings[0]) project.graph = bindings[0].graph;
       return { store: this.open({ ...base.config, graph: bindings[0] || project.file ? project.graph ?? void 0 : base.config.graph }), project };
     }
     if ((await this.all()).some((store) => store !== base)) {
-      throw new Error("Pass the current Loom receipt or an absolute project cwd so the tool uses the correct .loom.yml graph.");
+      throw new RoutingError("Pass the current Loom receipt or an absolute project cwd so the tool uses the correct .loom.yml graph.");
     }
     return { store: base };
   }
@@ -42915,11 +42918,13 @@ function expose(store, id, refs) {
   });
 }
 var HEARTBEAT_META = "loom-memory/heartbeat";
+var TOOL_HTTP_TIMEOUT_MS = 15e3;
+var UNREACHABLE = `The Loom memory service did not answer within ${TOOL_HTTP_TIMEOUT_MS / 1e3} s. This is a delay on the Loom server, not on this machine; capture continues and saved experience is retained. Retry later.`;
 function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
   const server = new McpServer({ name: "loom-memory", version: "0.4.6" }, { instructions: SERVER_INSTRUCTIONS });
   const getStore = async (scope) => typeof source === "function" ? source(scope) : source;
   registerBugReportTools(server, getStore, fetcher);
-  const memoryFor = (store) => createMemoryClient(store.config.url, { fetch: fetcher });
+  const memoryFor = (store) => createMemoryClient(store.config.url, { fetch: fetcher, timeoutMs: TOOL_HTTP_TIMEOUT_MS });
   const authFor = async (store) => ({ token: await accessToken(store.home, store.config, fetcher), graph: store.config.graph });
   const json2 = (value2) => ({ content: [{ type: "text", text: JSON.stringify(value2) }] });
   const run = async (fn, scope = {}) => {
@@ -42927,6 +42932,7 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
       return json2(await fn(await getStore(scope)));
     } catch (error51) {
       if (error51 instanceof NotConnectedError && notSignedIn) return { ...json2({ error: await notSignedIn().catch(() => error51.message) }), isError: true };
+      if (error51 instanceof MemoryApiError && error51.code === "memory_unreachable") return { ...json2({ error: UNREACHABLE }), isError: true };
       return { ...json2({ error: error51 instanceof Error && !["ZodError", "SyntaxError"].includes(error51.name) ? error51.message : "Invalid Loom configuration or response." }), isError: true };
     }
   };
@@ -43577,7 +43583,16 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
   async function status2(scope = {}, statusOptions = {}) {
     const start = statusOptions.startLogin ?? true;
     try {
-      const selected = scope.cwd || scope.receipt ? await routing.select(scope) : { store: await routing.base(), project: void 0 };
+      let selection;
+      let selected = { store: await routing.base(), project: void 0 };
+      if (scope.cwd || scope.receipt) {
+        try {
+          selected = await routing.select(scope);
+        } catch (error51) {
+          if (!(error51 instanceof RoutingError)) throw error51;
+          selection = { error: error51.message };
+        }
+      }
       const current = selected.store;
       if (current.config.oauth?.needsReconnect) return { ...current.status(), connection: "authentication_required", ...await signIn(start) };
       return {
@@ -43588,7 +43603,8 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
         graphs: (await routing.all()).map((store) => ({ graph: store.config.graph ?? "personal", ...store.status() })),
         connection: "connected",
         account: current.config.userId,
-        graph: current.config.graph ?? "personal"
+        graph: selection ? null : current.config.graph ?? "personal",
+        ...selection ? { selection } : {}
       };
     } catch (error51) {
       if (error51 instanceof NotConnectedError) return { connection: "authentication_required", capture: false, ...await signIn(start) };

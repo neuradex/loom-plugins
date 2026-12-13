@@ -7,6 +7,10 @@ import { captureLock } from "./capture-lock.js";
 import { Store, type Source } from "./store.js";
 import { resolveProject, writeProjectGraph, type Project } from "./project.js";
 
+/** A tool could not tell which graph it is for. The message tells the agent what to pass;
+ * it holds no credentials or content, so callers may show it as it is. */
+export class RoutingError extends Error { override name = "RoutingError"; }
+
 export interface Scope { receipt?: string | undefined; cwd?: string | undefined; session?: string | undefined }
 interface Binding extends Project { session: string }
 interface Switch { id: string; session: string; from: string | null; graph: string | null; file: string; cwd: string; sources: Source[]; phase: "prepared" | "applied" }
@@ -47,7 +51,7 @@ export class Routing {
 					return { store, project: project ? { ...project, graph: store.config.graph ?? null } : undefined };
 				}
 			}
-			throw new Error("This Loom receipt was not found in the current account.");
+			throw new RoutingError("This Loom receipt was not found in the current account.");
 		}
 		if (scope.session) {
 			const project = base.transaction(() => {
@@ -69,12 +73,12 @@ export class Routing {
 			// A cwd alone must not silently select a new graph for an existing session.
 			const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=?").all(project.cwd) as unknown as Binding[];
 			const graphs = new Set(bindings.map(binding => binding.graph));
-			if (graphs.size > 1) throw new Error("Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.");
+			if (graphs.size > 1) throw new RoutingError("Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.");
 			if (bindings[0]) project.graph = bindings[0].graph;
 			return { store: this.open({ ...base.config, graph: bindings[0] || project.file ? project.graph ?? undefined : base.config.graph }), project };
 		}
 		if ((await this.all()).some(store => store !== base)) {
-			throw new Error("Pass the current Loom receipt or an absolute project cwd so the tool uses the correct .loom.yml graph.");
+			throw new RoutingError("Pass the current Loom receipt or an absolute project cwd so the tool uses the correct .loom.yml graph.");
 		}
 		return { store: base };
 	}

@@ -83,3 +83,24 @@ it("a member switches to the team graph by organization name, end to end through
 	expect(back.isError).toBeUndefined();
 	expect(resolveProject(home).graph).toBeNull();
 });
+
+it("memory_status in a cwd whose sessions went to two graphs still reports every graph and says why it could not choose", async () => {
+	// Production (bmax, 2026-12-13): a bot directory had sessions captured to personal before
+	// .loom.yml pinned the team graph. With recall down no receipt exists, and status answered
+	// only "temporarily unavailable", hiding both the reason and the per-graph recall state.
+	const home = scratch(); await saveConfig({ token: "fixture", url: "http://127.0.0.1:9" }, home);
+	const runtime = createRuntime(home, (async () => Response.json({ ok: true })) as typeof fetch); cleanup.push(() => runtime.close());
+	const base = await runtime.routing.base();
+	const insert = base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)");
+	insert.run("before-pin", home, null, null);
+	insert.run("after-pin", home, join(home, ".loom.yml"), "neuradex");
+	const [a, b] = InMemoryTransport.createLinkedPair(); const client = new Client({ name: "status", version: "1" });
+	await runtime.server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+
+	const result = await client.callTool({ name: "memory_status", arguments: { cwd: home } });
+	expect(result.isError).toBeUndefined();
+	const status = JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
+	expect(status.graph).toBeNull();
+	expect(status.selection.error).toContain("Multiple Loom session graphs exist here");
+	expect(status.graphs.map((g: { graph: string }) => g.graph).sort()).toEqual(["neuradex", "personal"]);
+});

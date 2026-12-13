@@ -7,7 +7,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Store } from "../src/agent/store.js";
 import { validateConfig } from "../src/agent/config.js";
 import { handleHook } from "../src/agent/hooks.js";
-import { createAgentServer, deliverUsage } from "../src/agent/server.js";
+import { createAgentServer, deliverUsage, TOOL_HTTP_TIMEOUT_MS } from "../src/agent/server.js";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
@@ -140,5 +140,24 @@ describe("hook/MCP feedback loop", () => {
 		const episode = store.batch()[0]!;
 		expect(JSON.parse(episode.body)).toMatchObject({ content: raw, metadata: { source_session_id: "session:agent:child" } });
 		expect(store.sources().find((source) => source.session === "session:agent:child")!.ended).toBe(1);
+	});
+});
+
+describe("a slow memory service", () => {
+	it("is reported by the tool before the supervisor's 30 s deadline would kill the worker", async () => {
+		// Production (2026-12-13): /retrieve/query hung server-side. Both deadlines were 30 s,
+		// so the supervisor won and the agent read "The Loom worker stopped responding".
+		expect(TOOL_HTTP_TIMEOUT_MS).toBeLessThanOrEqual(15_000);
+		const home = mkdtempSync(join(tmpdir(), "loom-slow-test-")); cleanup.push(() => rmSync(home, { force: true, recursive: true }));
+		const store = new Store(home, validateConfig({ token: "test-token", url: "http://127.0.0.1:9999" })); cleanup.push(() => store.close());
+		let signal: AbortSignal | undefined;
+		const fetcher = (async (_url, init) => { signal = init?.signal ?? undefined; throw new DOMException("The operation was aborted due to timeout", "TimeoutError"); }) as typeof fetch;
+		const [a, b] = InMemoryTransport.createLinkedPair();
+		const server = createAgentServer(store, fetcher); const client = new Client({ name: "test", version: "1" });
+		await server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+		const result = await client.callTool({ name: "memory_search", arguments: { query: "anything" } });
+		expect(signal).toBeDefined();
+		expect(result.isError).toBe(true);
+		expect(JSON.stringify(result.content)).toContain("did not answer within 15 s");
 	});
 });

@@ -7,7 +7,7 @@ import { z } from "zod";
 import { dataHome, NotConnectedError } from "./config.js";
 import { AlreadyConnectedError, completeConnection, connectionRequest } from "./auth.js";
 import { Store } from "./store.js";
-import { Routing, type Scope } from "./routing.js";
+import { Routing, RoutingError, type Scope } from "./routing.js";
 import { readSettings } from "./settings.js";
 import { createAgentServer, deliverUsage } from "./server.js";
 import { drain } from "./delivery.js";
@@ -53,12 +53,21 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 	async function status(scope: Scope = {}, statusOptions: { startLogin?: boolean } = {}): Promise<unknown> {
 		const start = statusOptions.startLogin ?? true;
 		try {
-			const selected = scope.cwd || scope.receipt ? await routing.select(scope) : { store: await routing.base(), project: undefined };
+			let selection: { error: string } | undefined;
+			let selected: Awaited<ReturnType<Routing["select"]>> = { store: await routing.base(), project: undefined };
+			if (scope.cwd || scope.receipt) {
+				// A cwd whose sessions went to more than one graph cannot pick one, and with
+				// recall down there is no receipt to pass. Status must still show every
+				// graph's recall and queue, and say why it could not choose.
+				try { selected = await routing.select(scope); }
+				catch (error) { if (!(error instanceof RoutingError)) throw error; selection = { error: error.message }; }
+			}
 			const current = selected.store;
 			if (current.config.oauth?.needsReconnect) return { ...current.status(), connection: "authentication_required", ...await signIn(start) };
 			return { ...current.status(), ...readSettings(home, selected.project?.file), project: selected.project,
 				pendingSwitches: (await routing.base()).db.prepare("SELECT session FROM graph_switches").all(),
-				graphs: (await routing.all()).map(store => ({ graph: store.config.graph ?? "personal", ...store.status() })), connection: "connected", account: current.config.userId, graph: current.config.graph ?? "personal" };
+				graphs: (await routing.all()).map(store => ({ graph: store.config.graph ?? "personal", ...store.status() })), connection: "connected", account: current.config.userId,
+				graph: selection ? null : current.config.graph ?? "personal", ...(selection ? { selection } : {}) };
 		} catch (error) {
 			if (error instanceof NotConnectedError) return { connection: "authentication_required", capture: false, ...await signIn(start) };
 			throw error;

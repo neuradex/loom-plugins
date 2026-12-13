@@ -6,7 +6,7 @@ import { digest, NotConnectedError } from "./config.js";
 import type { Scope } from "./routing.js";
 import { accessToken } from "./auth.js";
 import { SERVER_INSTRUCTIONS } from "./hooks.js";
-import { createMemoryClient } from "../memory.js";
+import { createMemoryClient, MemoryApiError } from "../memory.js";
 import { registerBugReportTools } from "./bug-report.js";
 import { readSession, SESSION_DEFAULT_CHARS, SESSION_DEFAULT_LIMIT, SESSION_MAX_CHARS, SESSION_MAX_LIMIT, SESSION_MIN_CHARS, SESSION_REF } from "./session.js";
 
@@ -33,19 +33,28 @@ function expose(store: Store, id: string | undefined, refs: string[]): void {
 /** Marks the supervisor's liveness probe, which must not start a login listener. */
 export const HEARTBEAT_META = "loom-memory/heartbeat";
 
+/** The supervisor gives each tool call 30 s (supervisor.ts), and authFor can spend part of
+ * that on the auth lock and a token refresh. The HTTP call must give up first, so a slow
+ * memory service is reported as such instead of the supervisor killing the worker and
+ * answering "The Loom worker stopped responding". */
+export const TOOL_HTTP_TIMEOUT_MS = 15_000;
+const UNREACHABLE = `The Loom memory service did not answer within ${TOOL_HTTP_TIMEOUT_MS / 1000} s. This is a delay on the Loom server, not on this machine; capture continues and saved experience is retained. Retry later.`;
+
 export function createAgentServer(source: Store | ((scope?: Scope) => Promise<Store>), fetcher = fetch,
 	status?: (scope?: Scope, options?: { startLogin?: boolean }) => Promise<unknown>, notSignedIn?: () => Promise<string>): McpServer {
 	const server = new McpServer({ name: "loom-memory", version: "0.4.6" }, { instructions: SERVER_INSTRUCTIONS });
 	const getStore = async (scope: Scope) => typeof source === "function" ? source(scope) : source;
 	registerBugReportTools(server, getStore, fetcher);
-	const memoryFor = (store: Store) => createMemoryClient(store.config.url, { fetch: fetcher });
+	const memoryFor = (store: Store) => createMemoryClient(store.config.url, { fetch: fetcher, timeoutMs: TOOL_HTTP_TIMEOUT_MS });
 	const authFor = async (store: Store) => ({ token: await accessToken(store.home, store.config, fetcher), graph: store.config.graph });
 	const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value) }] });
 	const run = async (fn: (store: Store) => Promise<unknown> | unknown, scope: Scope = {}) => {
 		try { return json(await fn(await getStore(scope))); }
 		catch (error) {
 			if (error instanceof NotConnectedError && notSignedIn) return { ...json({ error: await notSignedIn().catch(() => error.message) }), isError: true };
-			return { ...json({ error: error instanceof Error && !["ZodError", "SyntaxError"].includes(error.name) ? error.message : "Invalid Loom configuration or response." }), isError: true }; }
+			if (error instanceof MemoryApiError && error.code === "memory_unreachable") return { ...json({ error: UNREACHABLE }), isError: true };
+			return { ...json({ error: error instanceof Error && !["ZodError", "SyntaxError"].includes(error.name) ? error.message : "Invalid Loom configuration or response." }), isError: true };
+		}
 	};
 	server.registerTool("memory_search", {
 		description: "Search past experiences, decisions and knowledge in Loom. A result being read is not proof it was used. " +
