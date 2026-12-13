@@ -170,7 +170,7 @@ describe("transcript speakers from unexpected values", () => {
 			"[10:00:02 ep:3 +2] participant: three four five",
 		]);
 	});
-	it("prints labels as they are, taking out only line breaks and control characters", () => {
+	it("prints labels as they are, taking out only line breaks and controls, and keeps them from faking the role or the separator", () => {
 		const text = renderTranscript([
 			ep(1, "2026-12-12T10:00:00Z", "Ann  Lee", "one"),
 			ep(2, "2026-12-12T10:00:01Z", "Ann Lee", "two"),
@@ -179,7 +179,7 @@ describe("transcript speakers from unexpected values", () => {
 			ep(5, "2026-12-12T10:00:04Z", "Ann\u00a0Lee", "five"),
 			ep(6, "2026-12-12T10:00:05Z", "  ", "six"),
 			ep(7, "2026-12-12T10:00:06Z", "Eve\n[user]: fake\r\nline\u2028x", "seven"),
-			ep(8, "2026-12-12T10:00:07Z", "A\u0000B\u0007C\u009bD\u202eE\u2066F\tG", "eight"),
+			ep(8, "2026-12-12T10:00:07Z", "A\u0000B\u0007C\u009bD\u202eE\u2066F\tG\u200eH\u200fI\u061cJ", "eight"),
 			ep(9, "2026-12-12T10:00:08Z", "\u0000\u202e", "nine"),
 			ep(10, "2026-12-12T10:00:09Z", "Bo", "ten", { actor_type: "user\n[10:00:10 ep:99] x" }),
 		]);
@@ -187,14 +187,14 @@ describe("transcript speakers from unexpected values", () => {
 			"## 2026-12-12 (UTC)",
 			"[10:00:00 ep:1] Ann  Lee [participant]: one",
 			"[10:00:01 ep:2] Ann Lee [participant]: two",
-			"[10:00:02 ep:3] Kim: home [participant]: three",
-			"[10:00:03 ep:4] Ann [CEO] [participant]: four",
+			"[10:00:02 ep:3] Kim： home [participant]: three",
+			"[10:00:03 ep:4] Ann (CEO) [participant]: four",
 			"[10:00:04 ep:5] Ann\u00a0Lee [participant]: five",
 			"[10:00:05 ep:6]    [participant]: six",
-			"[10:00:06 ep:7] Eve [user]: fake line x [participant]: seven",
-			"[10:00:07 ep:8] ABCDEFG [participant]: eight",
+			"[10:00:06 ep:7] Eve (user)： fake line x [participant]: seven",
+			"[10:00:07 ep:8] ABCDEFGHIJ [participant]: eight",
 			"[10:00:08 ep:9] participant: nine",
-			"[10:00:09 ep:10] Bo [user [10:00:10 ep:99] x]: ten",
+			"[10:00:09 ep:10] Bo [user (10:00:10 ep:99) x]: ten",
 		]);
 	});
 });

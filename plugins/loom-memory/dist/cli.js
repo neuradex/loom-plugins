@@ -33916,9 +33916,13 @@ async function drain(store, fetcher = fetch, force = false) {
 
 // plugins/loom-memory/src/agent/speaker.ts
 var LINE_BREAK = /\r\n|[\n\r\u000b\u000c\u0085\u2028\u2029]/g;
-var CONTROL = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+var CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 function speakerName(value) {
   return value.replace(LINE_BREAK, " ").replace(CONTROL, "");
+}
+function labelledSpeaker(label, role) {
+  const plain = (text) => text.replace(/\[/g, "(").replace(/\]/g, ")");
+  return `${plain(label)} [${plain(role)}]`;
 }
 
 // plugins/loom-memory/src/agent/recall-lines.ts
@@ -33929,8 +33933,11 @@ var SPOKEN_TYPES = /* @__PURE__ */ new Set(["text", "input_text", "output_text"]
 function unescapeXml(s) {
   return s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
 }
+function attrMatch(attrs, name) {
+  return new RegExp(`\\b${name}="([^"]*)"`).exec(attrs);
+}
 function attr(attrs, name) {
-  return new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1];
+  return attrMatch(attrs, name)?.[1];
 }
 var NAMED = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
 function decodeLabel(value) {
@@ -33946,18 +33953,20 @@ function episodeLabel(attrs) {
   const names = [];
   const values = [];
   let at = 0;
+  let start = 0;
   for (; ; ) {
     attribute.lastIndex = at;
     const m = attribute.exec(attrs);
     if (!m) break;
     names.push(m[1]);
     values.push(m[2] ?? m[3]);
+    start = m.index;
     at = attribute.lastIndex;
   }
   if (!/^\s*$/.test(attrs.slice(at))) return void 0;
   const once = (name) => names.filter((n) => n === name).length === 1;
   if (!once("id") || !once("role") || !once("label") || names.at(-1) !== "label") return void 0;
-  return { label: values.at(-1), role: values[names.indexOf("role")] };
+  return { label: values.at(-1), start, role: values[names.indexOf("role")] };
 }
 function squash(s) {
   return s.replace(/\s+/g, " ").trim();
@@ -34015,8 +34024,13 @@ function compactCandidateLine(line, snippetChars = RECALL_SNIPPET_CHARS) {
   if (!text) return null;
   const role = attr(attrs, "role");
   const tag2 = episodeLabel(attrs);
-  const label = tag2 && tag2.role === role ? speakerName(decodeLabel(tag2.label)).trim() : "";
-  const speaker = label ? `${label} [${speakerName(role)}]` : role;
+  const before = (name) => {
+    const m2 = attrMatch(attrs, name);
+    return !m2 || m2.index + m2[0].length <= tag2.start;
+  };
+  const trusted = tag2 && tag2.role === role && before("id") && before("role") && before("date") && (attr(attrs, "date") !== void 0 || before("last"));
+  const label = trusted ? speakerName(decodeLabel(tag2.label)).trim() : "";
+  const speaker = label ? labelledSpeaker(label, speakerName(role)).replace(/(^|\s)·(?=\s|$)/g, "$1\u30FB") : role;
   return { ref: ref2, line: `${[ref2, kind, speaker, date5].filter(Boolean).join(" ")} \xB7 ${snippet(text, snippetChars)}` };
 }
 function buildRecallBlock(result, options = {}) {
@@ -42652,7 +42666,8 @@ function speakerOf(ep, options) {
   if (ep.withheld) return WITHHELD_SPEAKER;
   const role = ep.actor_type ?? "unknown";
   const label = ownLabel(ep.actor_label) ?? (role === "assistant" ? agentLabel(options.agentName) : null);
-  return label ? `${label} [${typeof role === "string" ? speakerName(role) : String(role)}]` : role;
+  if (!label) return role;
+  return labelledSpeaker(label, typeof role === "string" ? speakerName(role) : String(role)).replace(/:(?=\s|$)/g, "\uFF1A");
 }
 function splitTs(ts) {
   const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(ts);

@@ -23,7 +23,7 @@
  * importer's, not the speaker's, so printing it would put the wrong role on the line.
  */
 import type { MemorySessionEpisode } from "../memory.js";
-import { speakerName } from "./speaker.js";
+import { labelledSpeaker, speakerName } from "./speaker.js";
 
 /** Shown in place of a line whose text belongs to another member's personal graph. */
 export const WITHHELD_TEXT = "(text not visible to you)";
@@ -59,12 +59,15 @@ function agentLabel(name: unknown): string | null {
 }
 
 /** Unlabelled lines keep the role exactly as it always printed; next to a label the
- * role is cleaned like the label, so neither can break the line. */
+ * role is cleaned like the label, so neither can break the line or fake a speaker. */
 function speakerOf(ep: MemorySessionEpisode, options: TranscriptOptions): unknown {
 	if (ep.withheld) return WITHHELD_SPEAKER;
 	const role = ep.actor_type ?? "unknown";
 	const label = ownLabel(ep.actor_label) ?? (role === "assistant" ? agentLabel(options.agentName) : null);
-	return label ? `${label} [${typeof role === "string" ? speakerName(role) : String(role)}]` : role;
+	if (!label) return role;
+	// `: ` ends the speaker on a transcript line, so a colon the speaker would end
+	// with or follow by a space prints as a full-width look-alike.
+	return labelledSpeaker(label, typeof role === "string" ? speakerName(role) : String(role)).replace(/:(?=\s|$)/g, "：");
 }
 
 function splitTs(ts: string): { date: string; time: string } {
