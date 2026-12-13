@@ -1,140 +1,300 @@
 // Reads what the loom-memory plugin keeps on this machine, the way loom-memory itself does
-// (plugins/loom-memory/src/agent/config.ts, project.ts, store.ts, graphs.ts). Worker-only: it
-// uses node:fs. The access token is read into memory to call Loom and to name the queue
-// directory of a legacy enrollment; it is never returned, stored, logged or put in an error.
+// (plugins/loom-memory/src/agent/config.ts, project.ts, store.ts, routing.ts, graphs.ts,
+// capture-lock.ts). Worker-only: it uses node:fs. tests/orca-loom-parity.test.ts (run by the
+// repository's CI) checks the copied rules against loom-memory's own functions.
+//
+// The access token lives only in a `Secret`, which nothing returns to a panel, stores or logs.
+// Text from Loom's answers passes `safeText` before it can reach a panel or the status bar.
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { parse, parseDocument } from '../vendor/yaml.js'
 
 export const DEFAULT_API_URL = 'https://api.neuradex.ai'
 /** Same rule as loom-memory's graphs.ts: what .loom.yml may hold. */
 export const GRAPH_SLUG = /^[a-z0-9][a-z0-9-]{0,49}(\/[a-z0-9][a-z0-9-]{0,49})?$/
+const PROJECT_FILE_MAX = 65_536
 
 /** loom-memory's dataHome(): LOOM_MEMORY_HOME, else ~/.loom/agent-memory. */
 export function dataHome(env: Record<string, string | undefined> = process.env): string {
   return resolve(env.LOOM_MEMORY_HOME ?? join(homedir(), '.loom', 'agent-memory'))
 }
 
-export type Connection = 'connected' | 'not_connected' | 'reconnect_needed' | 'config_error'
+/** loom-memory's validateConfig() URL rule: https, or http on loopback only; no credentials,
+ * query or fragment; trailing slashes dropped. null where loom-memory would refuse the config,
+ * so a bearer is never sent anywhere loom-memory itself would not send it. */
+export function validApiUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    return null
+  }
+  if (url.username || url.password || url.search || url.hash) return null
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) return null
+  return value.replace(/\/+$/, '')
+}
 
-/** config.json without its secrets. */
+export type Connection = 'connected' | 'expired' | 'not_connected' | 'reconnect_needed' | 'config_error'
+
+/** config.json as a panel may see it: no credential, no full URL. */
 export interface Enrollment {
   connection: Connection
   userId: string | null
-  url: string
+  /** Origin of the validated API URL; null when config.json has none loom-memory accepts. */
+  apiOrigin: string | null
   /** The installation-wide graph (rare; normally .loom.yml decides). */
   graph: string | null
-  /** When the access token stops working; loom-memory refreshes it on its next call. */
+  /** When the access token stops working; loom-memory renews it on its next call. */
   tokenExpiresAt: number | null
 }
 
-/** Kept apart from Enrollment so that nothing that is returned to a panel can carry it. */
-interface Secret {
-  token: string | null
+/** What only loom.ts uses to call Loom and to name queue directories. Never leaves the worker. */
+export interface Secret {
+  token: string
+  url: string
+  userId: string | null
 }
 
-export function readEnrollment(home: string): Enrollment & Secret {
-  const none = { userId: null, url: DEFAULT_API_URL, graph: null, tokenExpiresAt: null, token: null }
+export function readEnrollment(home: string, now = Date.now()): { enrollment: Enrollment; secret: Secret | null } {
+  const empty: Enrollment = { connection: 'not_connected', userId: null, apiOrigin: null, graph: null, tokenExpiresAt: null }
   let value: unknown
   try {
     value = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'))
   } catch (error) {
     const missing = (error as NodeJS.ErrnoException).code === 'ENOENT'
-    return { ...none, connection: missing ? 'not_connected' : 'config_error' }
+    return { enrollment: { ...empty, connection: missing ? 'not_connected' : 'config_error' }, secret: null }
   }
-  const config = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>
+  const config = (value && typeof value === 'object' && !Array.isArray(value) ? value : {}) as Record<string, unknown>
   const oauth = (config.oauth && typeof config.oauth === 'object' ? config.oauth : null) as Record<string, unknown> | null
   const token = typeof config.token === 'string' && config.token ? config.token : null
-  const url = typeof config.url === 'string' ? config.url.replace(/\/+$/, '') : DEFAULT_API_URL
-  const enrollment = {
-    userId: typeof config.userId === 'string' ? config.userId : null,
-    url,
+  const url = validApiUrl(config.url ?? DEFAULT_API_URL)
+  const userId = typeof config.userId === 'string' ? config.userId : null
+  const enrollment: Enrollment = {
+    connection: 'config_error',
+    userId,
+    apiOrigin: url ? new URL(url).origin : null,
     graph: typeof config.graph === 'string' && config.graph ? config.graph : null,
-    tokenExpiresAt: oauth && typeof oauth.expiresAt === 'number' ? oauth.expiresAt : null,
-    token
+    tokenExpiresAt: oauth && typeof oauth.expiresAt === 'number' ? oauth.expiresAt : null
   }
-  if (!token) return { ...enrollment, connection: 'config_error' }
-  return { ...enrollment, connection: oauth?.needsReconnect === true ? 'reconnect_needed' : 'connected' }
+  // loom-memory refuses this config (validateConfig), so it captures nothing and so do we.
+  if (!token || !url || (oauth && !userId)) return { enrollment, secret: null }
+  if (oauth?.needsReconnect === true) enrollment.connection = 'reconnect_needed'
+  else if (enrollment.tokenExpiresAt !== null && enrollment.tokenExpiresAt <= now) enrollment.connection = 'expired'
+  else enrollment.connection = 'connected'
+  return { enrollment, secret: { token, url, userId } }
 }
 
 /** loom-memory's accountKey(): the queue directory of one account and graph. */
-export function accountKey(e: Enrollment & Secret, graph: string | null): string {
-  const owner = e.userId ? `user:${e.userId}` : e.token
+export function accountKey(secret: Secret, graph: string | null): string {
+  const owner = secret.userId ? `user:${secret.userId}` : secret.token
   return createHash('sha256')
-    .update(JSON.stringify([e.url, graph ?? '', owner]))
+    .update(JSON.stringify([secret.url, graph ?? '', owner]))
     .digest('hex')
+}
+
+/** Text from a Loom answer, or null when it is not safe to show: not a one-line string of at
+ * most `max` characters, or it could be a credential (the token itself, a bearer, a JWT). */
+export function safeText(value: unknown, secret: Secret | null, max = 200): string | null {
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  if (!text || text.length > max || /[\u0000-\u001f\u007f\u2028\u2029]/.test(text)) return null
+  if (secret && (text.includes(secret.token) || (secret.token.length >= 16 && secret.token.includes(text) && text.length >= 16))) return null
+  if (/bearer\s/i.test(text) || /eyJ[\w-]{4,}\.[\w-]{4,}/.test(text)) return null
+  return text
 }
 
 export interface ProjectFile {
   /** Nearest .loom.yml at or above the workspace, as loom-memory's resolveProject() finds it. */
   file: string | null
-  /** null = personal memory (no file, empty or missing `graph`). */
+  /** null = personal memory (no file, empty or missing `graph`). Meaningless when `error`. */
   graph: string | null
+  /** loom-memory pauses capture for a file it cannot read; the graph is then unknown. */
   error?: string
 }
 
-/** Reads only the top-level `graph:` line. loom-memory parses the whole YAML document; this
- * spike has no YAML library (no bundling), which is enough for the files loom-memory and
- * Loom CLI write. */
-export function readGraphLine(source: string): string | null {
-  for (const line of source.split(/\r?\n/)) {
-    const match = /^graph:\s*(.*)$/.exec(line)
-    if (!match) continue
-    let value = match[1]!.replace(/\s+#.*$/, '').trim()
-    if (/^(["']).*\1$/.test(value)) value = value.slice(1, -1).trim()
-    return value && value !== '~' && value !== 'null' ? value : null
-  }
-  return null
+/** loom-memory's readProjectFile(): at most 64 KiB, YAML with at most 20 aliases, a mapping. */
+function readProjectFile(file: string): Record<string, unknown> {
+  if (statSync(file).size > PROJECT_FILE_MAX) throw new Error('too large')
+  const value = parse(readFileSync(file, 'utf8'), { maxAliasCount: 20 }) ?? {}
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error('not a mapping')
+  return value as Record<string, unknown>
 }
 
+/** loom-memory's resolveProject(): nearest .loom.yml, `graph` a string (blank = personal). */
 export function resolveProject(cwd: string): ProjectFile {
   if (!isAbsolute(cwd)) return { file: null, graph: null, error: 'not an absolute path' }
   for (let dir = resolve(cwd); ; dir = dirname(dir)) {
     const file = join(dir, '.loom.yml')
     if (existsSync(file)) {
+      let doc: Record<string, unknown>
       try {
-        if (statSync(file).size > 65_536) throw new Error('too large')
-        return { file, graph: readGraphLine(readFileSync(file, 'utf8')) }
+        doc = readProjectFile(file)
       } catch {
-        return { file, graph: null, error: '.loom.yml cannot be read' }
+        return { file, graph: null, error: '.loom.yml cannot be read; loom-memory pauses capture until it is repaired' }
       }
+      if (doc.graph != null && typeof doc.graph !== 'string') {
+        return { file, graph: null, error: '.loom.yml graph is not a string; loom-memory pauses capture until it is repaired' }
+      }
+      return { file, graph: typeof doc.graph === 'string' ? doc.graph.trim() || null : null }
     }
     if (dirname(dir) === dir) return { file: null, graph: null }
   }
 }
 
-/** Sets the top-level `graph:` line (adding it when missing) and keeps every other line, as
- * loom-memory's writeProjectGraph() keeps comments and other settings. null writes `graph: ""`
- * (personal memory), as loom-memory does. Atomic: a temporary file, then rename. */
-export function writeGraphLine(file: string, graph: string | null): void {
-  if (graph !== null && !GRAPH_SLUG.test(graph)) throw new Error('not a graph slug')
-  const value = graph === null ? '""' : graph
-  const source = existsSync(file) ? readFileSync(file, 'utf8') : ''
-  const lines = source === '' ? [] : source.split('\n')
-  const at = lines.findIndex((line) => /^graph:/.test(line))
-  if (at >= 0) lines[at] = `graph: ${value}`
-  else lines.unshift(`graph: ${value}`)
-  let text = lines.join('\n')
-  if (!text.endsWith('\n')) text += '\n'
-  const temporary = `${file}.${randomUUID()}.tmp`
+// --- loom-memory's capture.lock (capture-lock.ts): graph switches write .loom.yml under it. ---
+const STALE_HOLD_MS = 120_000
+const UNPUBLISHED_GRACE_MS = 30_000
+
+function alive(pid: number): boolean {
   try {
-    writeFileSync(temporary, text, { flag: 'wx', mode: existsSync(file) ? statSync(file).mode & 0o777 : 0o644 })
-    renameSync(temporary, file)
-  } finally {
-    rmSync(temporary, { force: true })
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
   }
 }
 
+function evictIfStale(path: string): boolean {
+  let info
+  try {
+    info = statSync(path)
+  } catch {
+    return true
+  }
+  const age = Date.now() - info.mtimeMs
+  let pid = NaN
+  try {
+    pid = Number(readFileSync(join(path, 'pid'), 'utf8'))
+  } catch {
+    /* not published yet */
+  }
+  const published = Number.isInteger(pid) && pid > 0
+  if (published ? alive(pid) && age <= STALE_HOLD_MS : age <= UNPUBLISHED_GRACE_MS) return false
+  const again = (() => {
+    try {
+      return statSync(path)
+    } catch {
+      return undefined
+    }
+  })()
+  if (!again || again.ino !== info.ino) return true
+  const tomb = `${path}.${randomUUID()}.evicted`
+  try {
+    renameSync(path, tomb)
+  } catch {
+    return true
+  }
+  rmSync(tomb, { recursive: true, force: true })
+  return true
+}
+
+/** The same directory lock, pid and owner files as loom-memory's captureLock(). */
+export async function withCaptureLock<T>(home: string, fn: () => T, waitMs = 3000): Promise<T> {
+  const path = join(home, 'capture.lock')
+  const owner = randomUUID()
+  const deadline = Date.now() + waitMs
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  for (;;) {
+    try {
+      mkdirSync(path, { mode: 0o700 })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      if (evictIfStale(path)) continue
+      if (Date.now() >= deadline) throw new LockBusyError()
+      await new Promise((done) => setTimeout(done, 25))
+      continue
+    }
+    try {
+      writeFileSync(join(path, 'pid'), String(process.pid))
+      writeFileSync(join(path, 'owner'), owner)
+    } catch (error) {
+      rmSync(path, { recursive: true, force: true })
+      throw error
+    }
+    break
+  }
+  try {
+    return fn()
+  } finally {
+    let current: string | undefined
+    try {
+      current = readFileSync(join(path, 'owner'), 'utf8')
+    } catch {
+      current = undefined
+    }
+    if (current === owner) rmSync(path, { recursive: true, force: true })
+  }
+}
+
+/** A refusal whose message is this file's own sentence (a path at most): safe to show. */
+export class WriteRefusedError extends Error {}
+
+export class LockBusyError extends WriteRefusedError {
+  constructor() {
+    super('loom-memory is busy (capture.lock); try again shortly. Nothing was changed.')
+  }
+}
+
+/** Sets `graph` in `<workspace>/.loom.yml`, as loom-memory's writeProjectGraph() does: the yaml
+ * library edits the document (comments and other keys kept, the value quoted where YAML needs
+ * it), and null writes "" (personal memory). Only that file: never an ancestor's .loom.yml,
+ * never through a symlink, never a file loom-memory could not read. Under capture.lock. */
+export async function writeWorkspaceGraph(home: string, workspace: string, graph: string | null): Promise<string> {
+  if (!isAbsolute(workspace)) throw new WriteRefusedError('The workspace path is not absolute.')
+  if (graph !== null && !GRAPH_SLUG.test(graph)) throw new WriteRefusedError('That is not a graph slug.')
+  const file = join(workspace, '.loom.yml')
+  return withCaptureLock(home, () => {
+    let source = ''
+    let mode = 0o644
+    let info
+    try {
+      info = lstatSync(file)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new WriteRefusedError(`${file} cannot be read.`)
+    }
+    if (info) {
+      if (!info.isFile()) throw new WriteRefusedError(`${file} is not a regular file (a symlink?); it was left as it is.`)
+      if (info.size > PROJECT_FILE_MAX) throw new WriteRefusedError(`${file} is larger than loom-memory reads; it was left as it is.`)
+      source = readFileSync(file, 'utf8')
+      mode = info.mode & 0o777
+    }
+    const doc = parseDocument(source, { maxAliasCount: 20 })
+    if (doc.errors.length) throw new WriteRefusedError(`Repair ${file} before picking a graph; it was left as it is.`)
+    const value = doc.toJS({ maxAliasCount: 20 }) ?? {}
+    if (typeof value !== 'object' || Array.isArray(value)) throw new WriteRefusedError(`${file} is not a mapping; it was left as it is.`)
+    doc.set('graph', graph ?? '')
+    const temporary = `${file}.${randomUUID()}.tmp`
+    try {
+      writeFileSync(temporary, doc.toString(), { flag: 'wx', mode })
+      renameSync(temporary, file)
+    } finally {
+      rmSync(temporary, { force: true })
+    }
+    return file
+  })
+}
+
 export interface Queue {
-  /** Records waiting to upload for this workspace's graph; null when unknown. */
+  /** Records waiting for this workspace's graph; null when its graph or store is unknown. */
   events: number | null
-  /** Records waiting in every graph of this machine. */
+  /** Records waiting in every graph of this account (loom-memory's routing ledger). */
   allEvents: number | null
-  /** Last successful upload for this workspace's graph (ms), null when none yet. */
+  /** Last successful upload for this workspace's graph (ms), null when none or unknown. */
   lastUpload: number | null
-  /** Last successful upload in any graph. */
-  anyLastUpload: number | null
   error?: string
 }
 
@@ -149,8 +309,15 @@ async function sqlite(): Promise<Sqlite | null> {
   }
 }
 
-function readStore(lib: Sqlite, file: string): { events: number; lastUpload: number | null } {
-  const db = new lib.DatabaseSync(file, { readOnly: true })
+function open(lib: Sqlite, home: string, key: string) {
+  const file = join(home, 'accounts', key, 'capture.sqlite')
+  if (!existsSync(file)) return null
+  return new lib.DatabaseSync(file, { readOnly: true })
+}
+
+function readStore(lib: Sqlite, home: string, key: string): { events: number; lastUpload: number | null } | null {
+  const db = open(lib, home, key)
+  if (!db) return null
   try {
     const row = db.prepare('SELECT COUNT(*) AS n FROM outbox').get() as { n: number } | undefined
     const delivery = db.prepare("SELECT value FROM settings WHERE key='delivery'").get() as { value: string } | undefined
@@ -162,38 +329,57 @@ function readStore(lib: Sqlite, file: string): { events: number; lastUpload: num
   }
 }
 
-/** Reads every queue under <home>/accounts read-only. loom-memory keeps one SQLite store per
- * account and graph (accountKey), so the workspace's graph is the one whose key matches. */
-export async function readQueue(home: string, enrollment: Enrollment & Secret, graph: string | null): Promise<Queue> {
-  const empty: Queue = { events: null, allEvents: null, lastUpload: null, anyLastUpload: null }
-  if (enrollment.connection === 'not_connected' || enrollment.connection === 'config_error') return empty
-  const lib = await sqlite()
-  if (!lib) return { ...empty, error: 'node:sqlite is not available in this worker runtime' }
-  const want = accountKey(enrollment, graph)
-  let dirs: string[]
+/** The graphs loom-memory's Routing.all() drains for this account: the installation graph and
+ * every graph its routing ledger (the base store) names. */
+function routedGraphs(lib: Sqlite, home: string, secret: Secret, base: string | null): (string | null)[] {
+  const graphs = new Set<string | null>([base])
+  const db = open(lib, home, accountKey(secret, base))
+  if (!db) return [...graphs]
   try {
-    dirs = readdirSync(join(home, 'accounts'))
-  } catch {
-    return { ...empty, events: 0, allEvents: 0 }
+    const rows = db
+      .prepare("SELECT graph FROM project_sessions UNION SELECT NULLIF(graph,'') graph FROM project_graphs")
+      .all() as { graph: string | null }[]
+    for (const row of rows) graphs.add(row.graph || null)
+  } finally {
+    db.close()
   }
-  const queue: Queue = { events: 0, allEvents: 0, lastUpload: null, anyLastUpload: null }
-  let failed = 0
-  for (const dir of dirs) {
-    const file = join(home, 'accounts', dir, 'capture.sqlite')
-    if (!existsSync(file)) continue
+  return [...graphs]
+}
+
+/** Reads this account's queues read-only. `graph` undefined = the workspace's graph is unknown. */
+export async function readQueue(home: string, secret: Secret | null, base: string | null, graph: string | null | undefined): Promise<Queue> {
+  const unknown: Queue = { events: null, allEvents: null, lastUpload: null }
+  if (!secret) return unknown
+  const lib = await sqlite()
+  if (!lib) return { ...unknown, error: 'node:sqlite is not available in this worker runtime' }
+  let graphs: (string | null)[]
+  try {
+    graphs = routedGraphs(lib, home, secret, base)
+  } catch {
+    return { ...unknown, error: 'loom-memory’s queue could not be read' }
+  }
+  const queue: Queue = { events: graph === undefined ? null : 0, allEvents: 0, lastUpload: null }
+  let failed = false
+  for (const g of graphs) {
+    let store
     try {
-      const store = readStore(lib, file)
-      queue.allEvents! += store.events
-      if (store.lastUpload && store.lastUpload > (queue.anyLastUpload ?? 0)) queue.anyLastUpload = store.lastUpload
-      if (dir === want) {
-        queue.events = store.events
-        queue.lastUpload = store.lastUpload
-      }
+      store = readStore(lib, home, accountKey(secret, g))
     } catch {
-      failed++
+      failed = true
+      if (graph !== undefined && g === graph) queue.events = null
+      continue
+    }
+    if (!store) continue
+    queue.allEvents! += store.events
+    if (graph !== undefined && g === graph) {
+      queue.events = store.events
+      queue.lastUpload = store.lastUpload
     }
   }
-  if (failed) queue.error = `${failed} queue file(s) could not be read`
+  if (failed) {
+    queue.allEvents = null
+    queue.error = 'Part of loom-memory’s queue could not be read'
+  }
   return queue
 }
 
@@ -201,30 +387,31 @@ export interface Graph {
   /** null for personal memory. */
   slug: string | null
   label: string
-  kind: string
   isOrgDefault: boolean
 }
 
 export interface Graphs {
   graphs: Graph[]
-  /** The personal graph's name, which Loom sets to the account's e-mail. */
+  /** The personal graph's name, which Loom sets to the account's e-mail; null if not safe. */
   accountName: string | null
 }
 
-/** list_graphs through Loom's public MCP endpoint, as loom-memory's graphs.ts does. The worker
- * does not refresh an expired token: a refresh rotates the refresh token, which only
- * loom-memory may do (under its auth.lock). */
-export async function fetchGraphs(enrollment: Enrollment & Secret, fetcher: typeof fetch = fetch): Promise<Graphs> {
-  if (enrollment.connection !== 'connected' || !enrollment.token) throw new Error('Loom is not signed in')
-  if (enrollment.tokenExpiresAt !== null && enrollment.tokenExpiresAt < Date.now() + 10_000) {
-    throw new Error('The Loom access token has expired; loom-memory renews it the next time an agent uses Loom')
+/** Why the graph list is missing. Fixed sentences: no server text ever reaches them. */
+export class GraphsError extends Error {
+  constructor(readonly kind: 'unreachable' | 'rejected' | 'unavailable' | 'bad_answer', message: string) {
+    super(message)
   }
+}
+
+/** list_graphs through Loom's public MCP endpoint, as loom-memory's graphs.ts does. Never
+ * refreshes the token: a refresh rotates the refresh token, which only loom-memory may do. */
+export async function fetchGraphs(secret: Secret, fetcher: typeof fetch = fetch): Promise<Graphs> {
   let response: Response
   try {
-    response = await fetcher(`${enrollment.url}/mcp`, {
+    response = await fetcher(`${secret.url}/mcp`, {
       method: 'POST',
       headers: {
-        authorization: `Bearer ${enrollment.token}`,
+        authorization: `Bearer ${secret.token}`,
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream'
       },
@@ -233,29 +420,34 @@ export async function fetchGraphs(enrollment: Enrollment & Secret, fetcher: type
       signal: AbortSignal.timeout(8000)
     })
   } catch {
-    throw new Error('Loom could not be reached')
+    throw new GraphsError('unreachable', 'Loom could not be reached.')
   }
-  if (!response.ok) throw new Error(`Loom answered HTTP ${response.status}`)
-  let rpc: { result?: { isError?: boolean; content?: { type: string; text?: string }[] } }
+  if (response.status === 401 || response.status === 403) {
+    throw new GraphsError('rejected', 'Loom refused the saved sign-in. Sign in again.')
+  }
+  if (!response.ok) throw new GraphsError('unavailable', `Loom answered HTTP ${response.status}.`)
+  let listed: unknown[]
   try {
-    rpc = (await response.json()) as typeof rpc
+    const rpc = (await response.json()) as { result?: { isError?: boolean; content?: { type: string; text?: string }[] } }
+    const text = rpc.result?.content?.find((item) => item.type === 'text')?.text
+    if (rpc.result?.isError || typeof text !== 'string') throw new Error()
+    const body = JSON.parse(text) as { graphs?: unknown }
+    if (!Array.isArray(body.graphs)) throw new Error()
+    listed = body.graphs
   } catch {
-    throw new Error('Loom sent an unreadable answer')
+    throw new GraphsError('bad_answer', 'Loom sent an answer this plugin cannot read.')
   }
-  const text = rpc.result?.content?.find((item) => item.type === 'text')?.text
-  if (rpc.result?.isError || !text) throw new Error('Loom refused list_graphs')
-  const listed = (JSON.parse(text) as { graphs?: Record<string, unknown>[] }).graphs ?? []
   const graphs: Graph[] = []
   let accountName: string | null = null
-  for (const g of listed) {
-    const kind = typeof g.kind === 'string' ? g.kind : 'shared'
-    const slug = typeof g.slug === 'string' ? g.slug : null
-    if (kind === 'personal') {
-      accountName = typeof g.name === 'string' ? g.name : null
-      graphs.push({ slug: null, label: 'Personal', kind, isOrgDefault: false })
-    } else if (slug) {
-      const label = typeof g.label === 'string' ? g.label : typeof g.name === 'string' ? g.name : slug
-      graphs.push({ slug, label, kind, isOrgDefault: g.isOrgDefault === true })
+  for (const item of listed) {
+    if (!item || typeof item !== 'object') continue
+    const g = item as Record<string, unknown>
+    if (g.kind === 'personal') {
+      accountName = safeText(g.name, secret, 254)
+      graphs.push({ slug: null, label: 'Personal', isOrgDefault: false })
+    } else if (typeof g.slug === 'string' && GRAPH_SLUG.test(g.slug)) {
+      const label = safeText(g.label, secret) ?? safeText(g.name, secret) ?? g.slug
+      graphs.push({ slug: g.slug, label, isOrgDefault: g.isOrgDefault === true })
     }
   }
   return { graphs, accountName }

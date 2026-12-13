@@ -20,33 +20,52 @@ import {
   type PanelContext
 } from 'orca'
 
-const PERSONAL = 'personal'
+/** The Select value for personal memory. Graph slugs never contain ':', so none can be it. */
+export const PERSONAL = ':personal'
 
 const status = atom<LoomStatus | null>(null)
 const error = atom<string | null>(null)
 const message = atom<string | null>(null)
-/** The graph chosen in the Select, before "Use" is pressed. */
-const choice = atom<string | null>(null)
+/** The graph chosen in the Select, before "Use" is pressed, for the workspace it was chosen in. */
+const choice = atom<{ workspaceId: string; value: string } | null>(null)
+
+/** Keeps the newest status: an older read that finishes late is dropped. */
+function accept(next: LoomStatus): void {
+  const current = read(status)
+  if (current && next.seq < current.seq) return
+  set(status, next)
+}
 
 async function load(refresh = false): Promise<void> {
   try {
-    set(status, await plugin.request('loom.status', { refresh }))
+    accept(await plugin.request('loom.status', { refresh }))
     set(error, null)
-  } catch (e) {
-    set(error, e instanceof Error ? e.message : 'The Loom worker did not answer.')
+  } catch {
+    set(error, 'The Loom worker did not answer.')
   }
+}
+
+const toValue = (graph: string | null) => graph ?? PERSONAL
+const fromValue = (value: string) => (value === PERSONAL ? null : value)
+
+function selectedValue(s: LoomStatus): string {
+  const drafted = read(choice)
+  if (drafted && drafted.workspaceId === s.workspace?.id) return drafted.value
+  if (s.picked) return toValue(s.picked.graph)
+  return s.destination.known ? toValue(s.destination.graph) : PERSONAL
 }
 
 async function pick(clear = false): Promise<void> {
   const s = read(status)
-  const wanted = read(choice) ?? s?.picked ?? s?.graph ?? PERSONAL
+  const workspaceId = s?.workspace?.id
+  if (!s || !workspaceId) return
   try {
-    const answer = await plugin.request('loom.pickGraph', { graph: wanted === PERSONAL ? null : wanted, clear })
-    set(status, answer.status)
+    const answer = await plugin.request('loom.pickGraph', { workspaceId, graph: fromValue(selectedValue(s)), clear })
+    accept(answer.status)
     set(message, answer.message)
     set(choice, null)
-  } catch (e) {
-    set(message, e instanceof Error ? e.message : 'The graph could not be picked.')
+  } catch {
+    set(message, 'The graph could not be picked.')
   }
 }
 
@@ -59,7 +78,7 @@ async function logIn(): Promise<void> {
 }
 
 export function setup(ctx: PanelContext): void {
-  ctx.subscriptions.push(plugin.on('loom.status', (payload) => set(status, payload)))
+  ctx.subscriptions.push(plugin.on('loom.status', accept))
   void load()
 }
 
@@ -67,18 +86,26 @@ function connectionText(s: LoomStatus): { text: string; tone: 'success' | 'warni
   switch (s.connection) {
     case 'connected':
       return { text: 'Signed in', tone: 'success' }
+    case 'expired':
+      return { text: 'Access token expired', tone: 'warning' }
+    case 'rejected':
+      return { text: 'Loom refused the sign-in', tone: 'danger' }
     case 'reconnect_needed':
-      return { text: 'Sign-in expired', tone: 'danger' }
+      return { text: 'Sign-in needs renewing', tone: 'danger' }
     case 'config_error':
-      return { text: 'config.json is unreadable', tone: 'danger' }
+      return { text: 'config.json is not usable', tone: 'danger' }
     default:
       return { text: 'Not signed in', tone: 'warning' }
   }
 }
 
-function modeText(mode: LoomStatus['graphMode']): string {
-  if (mode === 'loom-yml') return "Writes the workspace's .loom.yml, as /loom-memory:switch does. New sessions use it."
-  if (mode === 'env') return 'Starts new agents with LOOM_MEMORY_GRAPH set. loom-memory does not read it yet.'
+function modeText(s: LoomStatus): string {
+  if (s.graphMode === 'loom-yml') {
+    return s.writeTarget
+      ? `Writes graph into ${s.writeTarget} (only that file). New sessions here use it; running ones keep theirs.`
+      : 'Writes the workspace .loom.yml, which needs a workspace on this machine.'
+  }
+  if (s.graphMode === 'env') return 'Starts new agents here with LOOM_MEMORY_GRAPH set. loom-memory does not read it yet.'
   return 'Graph selection is off in Settings.'
 }
 
@@ -90,17 +117,25 @@ export default function Panel() {
     return (
       <Stack gap="md">
         <Heading>Loom</Heading>
-        {failed ? <Callout tone="danger" title="No status">{failed}</Callout> : <Skeleton lines={4} label="Reading Loom status" />}
+        {failed ? (
+          <Callout tone="danger" title="No status">
+            {failed}
+          </Callout>
+        ) : (
+          <Skeleton lines={4} label="Reading Loom status" />
+        )}
       </Stack>
     )
   }
   const connection = connectionText(s)
   const signedIn = s.connection === 'connected'
+  const canLogIn = s.connection !== 'connected' && s.connection !== 'expired'
   const options = (s.graphs ?? []).map((g) => ({
-    value: g.slug ?? PERSONAL,
+    value: toValue(g.slug),
     label: g.slug ? `${g.label}${g.isOrgDefault ? '' : ` · ${g.slug}`}` : 'Personal'
   }))
-  const selected = read(choice) ?? s.picked ?? s.graph ?? PERSONAL
+  const where = s.destination.known ? (s.destination.graph ?? 'personal') : 'unknown'
+  const blocked = !s.workspace || s.graphMode === 'off' || !options.length
   return (
     <Stack gap="md">
       <Row justify="between">
@@ -111,12 +146,23 @@ export default function Panel() {
       {!signedIn ? (
         <Callout tone={connection.tone === 'danger' ? 'danger' : 'warning'} title={connection.text}>
           <Stack gap="sm">
-            <Text>Capture and recall are off until you sign in.</Text>
-            <Row>
-              <Button icon="open-external" onPress={logIn}>
-                Log in
-              </Button>
-            </Row>
+            <Text>
+              {s.connection === 'expired'
+                ? 'loom-memory renews it the next time an agent uses Loom; capture is queued meanwhile.'
+                : 'Capture and recall are off until you sign in.'}
+            </Text>
+            {canLogIn ? (
+              <Stack gap="xs">
+                <Row>
+                  <Button icon="open-external" onPress={logIn}>
+                    Log in
+                  </Button>
+                </Row>
+                <Text muted size="xs">
+                  Opens the Loom website. Connecting loom-memory itself still goes through an agent's /mcp sign-in.
+                </Text>
+              </Stack>
+            ) : null}
           </Stack>
         </Callout>
       ) : null}
@@ -126,7 +172,7 @@ export default function Panel() {
         items={[
           { label: 'Status', value: connection.text, tone: connection.tone },
           { label: 'Account', value: s.accountName ?? s.userId ?? '-' },
-          { label: 'Server', value: s.apiUrl, code: true }
+          { label: 'Server', value: s.apiOrigin ?? 'not set', code: Boolean(s.apiOrigin) }
         ]}
       />
 
@@ -134,24 +180,35 @@ export default function Panel() {
         label="This workspace"
         items={[
           { label: 'Workspace', value: s.workspace?.name ?? 'none focused' },
-          { label: 'Captures to', value: s.graph ?? 'personal', tone: 'accent' },
+          { label: 'New sessions capture to', value: where, tone: s.destination.known ? 'accent' : 'warning' },
           {
             label: '.loom.yml',
-            value: s.workspace && !s.workspace.local ? 'on another host' : (s.loomYml?.file ?? 'none (personal)'),
+            value: s.loomYml === null ? 'not readable from here' : (s.loomYml.file ?? 'none'),
             code: Boolean(s.loomYml?.file)
           },
           { label: 'Queued here', value: s.queue.events ?? '-' },
           { label: 'Queued in all graphs', value: s.queue.allEvents ?? '-' }
         ]}
       />
+      {!s.destination.known ? (
+        <Text tone="warning" size="sm">
+          {s.destination.reason}
+        </Text>
+      ) : null}
       <Row gap="xs">
         <Text muted size="sm">
           Last upload
         </Text>
         {s.queue.lastUpload ? <RelativeTime at={s.queue.lastUpload} muted /> : <Text size="sm">none yet</Text>}
       </Row>
-      {s.queue.error ? <Text tone="warning" size="sm">{s.queue.error}</Text> : null}
-      {s.loomYml?.error ? <Text tone="warning" size="sm">{s.loomYml.error}</Text> : null}
+      {s.queue.error ? (
+        <Text tone="warning" size="sm">
+          {s.queue.error}
+        </Text>
+      ) : null}
+      <Text muted size="xs">
+        Sessions already running keep the graph they started with.
+      </Text>
 
       {signedIn ? (
         <Stack gap="sm">
@@ -159,20 +216,20 @@ export default function Panel() {
           {options.length ? (
             <Select
               label="Graph"
-              value={selected}
+              value={selectedValue(s)}
               options={options}
               disabled={!s.workspace || s.graphMode === 'off'}
-              onChange={(value) => set(choice, value)}
+              onChange={(value) => s.workspace && set(choice, { workspaceId: s.workspace.id, value })}
             />
-          ) : (
-            <Text muted size="sm">{s.graphsError ?? 'The graph list is not loaded.'}</Text>
-          )}
+          ) : null}
+          {s.graphsError ? (
+            <Text tone="warning" size="sm">
+              {s.graphsError}
+            </Text>
+          ) : null}
           <Row gap="xs">
-            <Button
-              disabled={!s.workspace || s.graphMode === 'off' || !options.length}
-              onPress={() => pick()}
-            >
-              Use for this workspace
+            <Button disabled={blocked} onPress={() => pick()}>
+              {s.graphMode === 'loom-yml' && s.writeTarget ? 'Write .loom.yml' : 'Use for this workspace'}
             </Button>
             {s.picked ? (
               <Button variant="ghost" onPress={() => pick(true)}>
@@ -180,8 +237,14 @@ export default function Panel() {
               </Button>
             ) : null}
           </Row>
-          <Text muted size="xs">{modeText(s.graphMode)}</Text>
+          <Text muted size="xs">
+            {modeText(s)}
+          </Text>
         </Stack>
+      ) : s.graphsError ? (
+        <Text tone="warning" size="sm">
+          {s.graphsError}
+        </Text>
       ) : null}
 
       {note ? <Text size="sm">{note}</Text> : null}

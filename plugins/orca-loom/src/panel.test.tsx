@@ -1,15 +1,24 @@
-// The panel against a stand-in worker: what each plugin.request answers.
-import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
-import { SIGNED_IN, SIGNED_OUT } from './fixtures/status.ts'
+import { afterEach, assert, mockHost, mount, mountWorker, test, type TestPanel, type TestWorker } from 'orca/testing'
+import { fakeLoom, makeHome } from './fixtures/home.ts'
+import { EXPIRED, REMOTE, SIGNED_IN, SIGNED_OUT } from './fixtures/status.ts'
 import * as panel from './panel.tsx'
+import { PERSONAL } from './panel.tsx'
+import * as main from './worker.ts'
 
 let view: TestPanel | undefined
-/** Whether `text` is drawn anywhere, KeyValue values and Callout titles included. */
-const shows = (v: TestPanel, text: string) => JSON.stringify(v.tree()).includes(JSON.stringify(text))
+let worker: TestWorker | undefined
+const realFetch = globalThis.fetch
 afterEach(async () => {
   await view?.unmount()
+  await worker?.deactivate()
   view = undefined
+  worker = undefined
+  globalThis.fetch = realFetch
+  delete process.env.LOOM_MEMORY_HOME
 })
+
+/** Whether `text` is drawn anywhere, KeyValue values and Callout titles included. */
+const shows = (v: TestPanel, text: string) => JSON.stringify(v.tree()).includes(JSON.stringify(text))
 
 test('signed out: offers the login page, opened only by a press', async () => {
   const host = mockHost({ requests: { 'loom.status': () => SIGNED_OUT } })
@@ -22,32 +31,93 @@ test('signed out: offers the login page, opened only by a press', async () => {
   assert.deepEqual(view.refusals, [])
 })
 
-test('signed in: shows the account and graph, and picks another', async () => {
-  let picked: { graph: string | null } | undefined
+test('expired: says so even though graphs were listed before, and offers no login', async () => {
+  const host = mockHost({ requests: { 'loom.status': () => EXPIRED } })
+  view = await mount(panel, { host })
+  assert.ok(shows(view, 'Access token expired'))
+  assert.ok(shows(view, EXPIRED.graphsError!))
+  assert.equal(view.find({ role: 'button', text: 'Log in' }), null)
+})
+
+test('remote workspace: the destination is unknown, not the desktop’s graph', async () => {
+  view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => REMOTE } }) })
+  assert.ok(shows(view, 'unknown'))
+  assert.ok(shows(view, 'not readable from here'))
+})
+
+test('picks personal memory and a slug named "personal" as different things', async () => {
+  const sent: unknown[] = []
   const host = mockHost({
     requests: {
       'loom.status': () => SIGNED_IN,
       'loom.pickGraph': (input) => {
-        picked = input
-        return { applied: 'env', message: 'New agents start with LOOM_MEMORY_GRAPH=acme-research.', status: { ...SIGNED_IN, picked: 'acme-research' } }
+        sent.push(input)
+        return { applied: 'env', message: 'ok', status: SIGNED_IN }
       }
     }
   })
   view = await mount(panel, { host })
   assert.ok(shows(view, 'someone@example.com'))
   assert.equal(view.valueOf({ label: 'Graph' }), 'acme')
-  assert.equal(view.find({ role: 'button', text: 'Log in' }), null)
-  await view.select({ label: 'Graph' }, 'acme-research')
+  await view.select({ label: 'Graph' }, PERSONAL)
   await view.press({ role: 'button', text: 'Use for this workspace' })
-  assert.deepEqual(picked, { graph: 'acme-research', clear: false })
-  assert.ok(shows(view, 'New agents start with LOOM_MEMORY_GRAPH=acme-research.'))
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.refusals, [])
+  await view.select({ label: 'Graph' }, 'personal')
+  await view.press({ role: 'button', text: 'Use for this workspace' })
+  assert.deepEqual(sent, [
+    { workspaceId: 'wt-1', graph: null, clear: false },
+    { workspaceId: 'wt-1', graph: 'personal', clear: false }
+  ])
 })
 
-test('a worker post updates the panel', async () => {
-  const host = mockHost({ requests: { 'loom.status': () => SIGNED_OUT } })
+test('a draft choice does not follow the panel into another workspace', async () => {
+  const sent: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'loom.status': () => SIGNED_IN,
+      'loom.pickGraph': (input) => {
+        sent.push(input)
+        return { applied: 'env', message: 'ok', status: SIGNED_IN }
+      }
+    }
+  })
   view = await mount(panel, { host })
-  await view.post('loom.status', SIGNED_IN)
+  await view.select({ label: 'Graph' }, 'personal')
+  await view.post('loom.status', { ...SIGNED_IN, seq: 10, workspace: { ...SIGNED_IN.workspace!, id: 'wt-2', name: 'api' } })
+  assert.equal(view.valueOf({ label: 'Graph' }), 'acme')
+  await view.press({ role: 'button', text: 'Use for this workspace' })
+  assert.deepEqual(sent, [{ workspaceId: 'wt-2', graph: 'acme', clear: false }])
+})
+
+test('an older status arriving late does not replace a newer one', async () => {
+  view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => SIGNED_IN } }) })
+  await view.post('loom.status', { ...SIGNED_OUT, seq: 1 })
   assert.ok(shows(view, 'someone@example.com'))
+})
+
+test('against the real worker: signed in, picks a graph, the launch gets it', async () => {
+  const { home, workspace } = makeHome()
+  process.env.LOOM_MEMORY_HOME = home
+  globalThis.fetch = fakeLoom()
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'wt-1', branch: 'main', displayName: 'web', terminals: [] },
+      'workspace.list': {
+        workspaces: [{ id: 'wt-1', kind: 'worktree', name: 'web', path: workspace, branch: 'main', hostId: 'local' }],
+        truncated: false
+      },
+      'statusBar.update': { ok: true }
+    }
+  })
+  worker = await mountWorker(main, { host })
+  view = await mount(panel, { host })
+  assert.ok(shows(view, 'someone@example.com'), 'the panel did not get the worker’s status')
+  await view.select({ label: 'Graph' }, 'acme')
+  await view.press({ role: 'button', text: 'Use for this workspace' })
+  const decision = await worker.hooks.fire('agent.launch.before', {
+    agent: 'claude', workspaceId: 'wt-1', workspaceKind: 'worktree', command: 'claude', env: {}
+  })
+  assert.equal(decision.kind, 'continue')
+  if (decision.kind === 'continue') assert.deepEqual(decision.event.env, { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
 })

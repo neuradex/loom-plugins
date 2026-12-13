@@ -17,7 +17,7 @@ jobs:
       - run: npm ci
       - run: npm run check
       - name: Check committed runtime is current
-        run: git diff --exit-code -- plugins/loom-memory/dist/cli.js plugins/loom-memory/THIRD_PARTY_NOTICES.txt
+        run: git diff --exit-code -- plugins/loom-memory/dist/cli.js plugins/loom-memory/THIRD_PARTY_NOTICES.txt plugins/orca-loom/vendor
   lean:
     runs-on: ubuntu-latest
     steps:
