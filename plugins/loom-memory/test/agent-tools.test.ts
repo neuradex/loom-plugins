@@ -9,6 +9,8 @@ import { validateConfig } from "../src/agent/config.js";
 import { handleHook } from "../src/agent/hooks.js";
 import { createAgentServer, deliverUsage } from "../src/agent/server.js";
 import { saveConfig } from "../src/agent/config.js";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { TOOL_DEADLINE_MS } from "../src/agent/failure.js";
 import { SUPERVISOR_REQUEST_TIMEOUT_MS } from "../src/agent/supervisor.js";
 
@@ -261,10 +263,64 @@ describe("when Loom does not answer", () => {
 		const save = await refused.call("remember", { content: "a fact" });
 		expect(save.text).toContain("token service could not be reached");
 		expect(save.text).toContain("nothing was saved");
-		const hung = await slow(refresh(() => new Promise<Response>(() => {})), 300, true);
+		// A refresh keeps its own 8 s timeout and is not aborted by the tool's deadline:
+		// aborting it after the server rotated the refresh token would lose the new one.
+		let refreshSignal: AbortSignal | undefined;
+		const hungRefresh = (async (url, init) => {
+			if (new URL(String(url)).pathname === "/oauth/token") { refreshSignal = init?.signal ?? undefined; return hangUntilAborted(init); }
+			memoryCalls.push(new URL(String(url)).pathname); return hangUntilAborted(init);
+		}) as typeof fetch;
+		const hung = await slow(hungRefresh, 300, true);
 		const late = await hung.call("remember", { content: "a fact" });
 		expect(late.text).toContain("did not finish this request within 0.3 s");
 		expect(late.text).toContain("nothing was saved");
+		expect(refreshSignal?.aborted).toBe(false);
 		expect(memoryCalls).toEqual([]);
+	});
+	it("does not start a save once the deadline has passed, even if synchronous work kept its timers from firing", async () => {
+		const home = mkdtempSync(join(tmpdir(), "loom-sync-test-")); cleanup.push(() => rmSync(home, { force: true, recursive: true }));
+		const store = new Store(home, validateConfig({ token: "test-token", url: "http://127.0.0.1:9999" })); cleanup.push(() => store.close());
+		const sent: string[] = [];
+		const fetcher = (async (url) => { sent.push(String(url)); return Response.json({ ok: true, id: 1, related: [] }); }) as typeof fetch;
+		// Routing that blocks the event loop past the deadline (a slow SQLite read, for example).
+		const source = async () => { const until = Date.now() + 400; while (Date.now() < until) { /* busy */ } return store; };
+		const [a, b] = InMemoryTransport.createLinkedPair();
+		const server = createAgentServer(source, fetcher, undefined, undefined, { toolDeadlineMs: 200 }); const client = new Client({ name: "test", version: "1" });
+		await server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+		const result = await client.callTool({ name: "remember", arguments: { content: "a fact" } });
+		expect(sent).toEqual([]);
+		expect(JSON.stringify(result.content)).toContain("nothing was saved");
+	});
+	describe("after a save reached a real HTTP server", () => {
+		async function serve(handler: Parameters<typeof createServer>[1]): Promise<string> {
+			const server: Server = createServer(handler);
+			await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+			cleanup.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+			return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		}
+		async function save(url: string) {
+			const home = mkdtempSync(join(tmpdir(), "loom-http-test-")); cleanup.push(() => rmSync(home, { force: true, recursive: true }));
+			const store = new Store(home, validateConfig({ token: "test-token", url })); cleanup.push(() => store.close());
+			const [a, b] = InMemoryTransport.createLinkedPair();
+			const server = createAgentServer(store, fetch, undefined, undefined, { toolDeadlineMs: 5_000 }); const client = new Client({ name: "test", version: "1" });
+			await server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+			return JSON.stringify((await client.callTool({ name: "remember", arguments: { content: "a fact" } })).content);
+		}
+		it("a redirect to a refused port is not 'nothing was saved'", async () => {
+			// The save committed, then the server redirected to a port nothing listens on (1).
+			let received = 0;
+			const url = await serve((_req, res) => { received++; res.writeHead(303, { location: "http://127.0.0.1:1/" }).end(); });
+			const text = await save(url);
+			expect(received).toBe(1);
+			expect(text).not.toContain("nothing was saved");
+			expect(text).toContain("Do not save it again now");
+		});
+		it("a server's own 503 memory_unreachable body is not 'nothing was saved'", async () => {
+			const url = await serve((_req, res) => { res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: "memory_unreachable" })); });
+			const text = await save(url);
+			expect(text).toContain("HTTP 503");
+			expect(text).not.toContain("nothing was saved");
+			expect(text).toContain("Do not save it again now");
+		});
 	});
 });

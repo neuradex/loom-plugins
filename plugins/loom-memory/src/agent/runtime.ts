@@ -80,9 +80,13 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 		const graphs = error.detail.graphs ?? [];
 		const selection = { graphs, error: `Sessions in this directory were captured to more than one graph (${graphs.join(", ")}), so status cannot choose one without the current turn's receipt. The recall and queue of each of these graphs are listed under graphs.` };
 		const project = error.detail.project;
-		// Only the graphs this directory's sessions use: other projects' graphs are not its state.
-		const all = (await routing.all()).map(store => ({ graph: store.config.graph ?? "personal", ...store.status() }))
-			.filter(entry => graphs.includes(entry.graph));
+		// Only the graphs this directory's sessions use: other projects' graphs are not its
+		// state and are not opened. A graph whose database fails is reported, not fatal.
+		const all = (await routing.only(graphs)).map(({ graph, store, error }) => {
+			if (!store) return { graph, error };
+			try { return { graph, ...store.status() }; }
+			catch { return { graph, error: "This graph's local database could not be read." }; }
+		});
 		const common = { graph: null, selection, project, graphs: all, account: base.config.userId };
 		if (base.config.oauth?.needsReconnect) return { ...common, connection: "authentication_required", ...await signIn(start) };
 		return { ...readSettings(home, project?.file), ...common,

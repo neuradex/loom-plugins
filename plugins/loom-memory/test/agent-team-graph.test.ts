@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { resolveProject } from "../src/agent/project.js";
-import { saveConfig } from "../src/agent/config.js";
+import { accountKey, readConfig, saveConfig } from "../src/agent/config.js";
+import { mkdirSync } from "node:fs";
 import { createRuntime } from "../src/agent/runtime.js";
 import { resolveGraphTarget } from "../src/agent/graphs.js";
 
@@ -125,6 +126,21 @@ describe("a directory whose sessions went to two graphs", () => {
 		const byGraph = Object.fromEntries(body.graphs.map((g: { graph: string; recall: unknown }) => [g.graph, g.recall]));
 		expect(byGraph.personal).toMatchObject({ status: "ok" });
 		expect(byGraph.neuradex).toMatchObject({ status: "unavailable", failures: 7 });
+	});
+	it("an unrelated graph's damaged database neither breaks nor joins this directory's status", async () => {
+		const home = scratch(); await saveConfig({ token: "fixture", url: "http://127.0.0.1:9" }, home);
+		const config = await readConfig(home);
+		const damaged = join(home, "accounts", accountKey({ ...config, graph: "lawfirm-offer" }));
+		mkdirSync(damaged, { recursive: true }); writeFileSync(join(damaged, "capture.sqlite"), "not a database");
+		const runtime = createRuntime(home, (async () => Response.json({ ok: true })) as typeof fetch); cleanup.push(() => runtime.close());
+		const base = await runtime.routing.base();
+		const insert = base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)");
+		insert.run("before-pin", home, null, null);
+		insert.run("after-pin", home, null, "neuradex");
+		insert.run("elsewhere", join(home, "other-project"), null, "lawfirm-offer");
+		const status = await runtime.status({ cwd: home }) as { graphs: Array<{ graph: string }>; selection: { graphs: string[] } };
+		expect(status.selection.graphs).toEqual(["neuradex", "personal"]);
+		expect(status.graphs.map(g => g.graph).sort()).toEqual(["neuradex", "personal"]);
 	});
 	it("keeps the selection and graphs when the account must reconnect", async () => {
 		const { home, call } = await mixed({ refreshToken: "r", expiresAt: Date.now() + 3_600_000, needsReconnect: true });

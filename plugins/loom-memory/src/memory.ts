@@ -187,11 +187,14 @@ export function createMemoryClient(baseUrl: string, options: MemoryClientOptions
 				...init,
 				headers,
 				signal: options.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), options.signal]) : AbortSignal.timeout(timeoutMs),
+				// A redirect means a response already came back; following it could turn a
+				// committed write into a "connection refused" on the next hop.
+				redirect: "error",
 			});
 		} catch (err) {
 			// 네트워크·타임아웃은 **거절이 아니다.** 둘을 같은 코드로 뭉개면 클라이언트가
 			// "권한 없음"과 "서버에 못 닿음"을 구분하지 못한다 (0025 의 교훈과 같은 축).
-			throw transportError(err);
+			throw transportError(err, "request");
 		}
 
 		// The deadline also covers the body: a 200 whose JSON stalls aborts here.
@@ -199,7 +202,7 @@ export function createMemoryClient(baseUrl: string, options: MemoryClientOptions
 		try {
 			text = await res.text();
 		} catch (err) {
-			throw transportError(err);
+			throw transportError(err, "body");
 		}
 		const parsed: unknown = text ? safeJson(text) : null;
 
@@ -225,24 +228,33 @@ export function createMemoryClient(baseUrl: string, options: MemoryClientOptions
 	};
 }
 
+/** A failure of the transport itself, never built from a response body: a server that
+ * answers 503 `{ "error": "memory_unreachable" }` gives a plain MemoryApiError.
+ * - `unreachable`: the connection never opened (`reason`), so nothing was sent;
+ * - `timeout`: a deadline ended a request that may have reached the service;
+ * - `connection_lost`: the connection broke after it opened, or a redirect came back.
+ * Status stays 503, so none reads as an authentication failure. */
+export class MemoryTransportError extends MemoryApiError {
+	constructor(readonly kind: "unreachable" | "timeout" | "connection_lost", readonly reason?: "refused" | "dns" | "connect_timeout" | "network", message?: string) {
+		super(503, `memory_${kind}`, { reason, message });
+		this.name = "MemoryTransportError";
+	}
+}
+
 /** Errors a connection gives before any request byte is sent: nothing reached the service. */
 const NOT_SENT: Record<string, "refused" | "dns" | "connect_timeout" | "network"> = {
 	ECONNREFUSED: "refused", ENOTFOUND: "dns", EAI_AGAIN: "dns", UND_ERR_CONNECT_TIMEOUT: "connect_timeout",
 	EHOSTUNREACH: "network", ENETUNREACH: "network", ENETDOWN: "network",
 };
 
-/** Transport failures, by what they show about the request:
- * - `memory_unreachable`: the connection never opened (detail.reason), so nothing was sent;
- * - `memory_timeout`: a deadline ended a request that may have reached the service;
- * - `memory_connection_lost`: the connection broke after it opened (reset, closed).
- * All keep 503, so none reads as an authentication failure. */
-function transportError(err: unknown): MemoryApiError {
+/** Once headers arrived (phase "body"), the request was sent whatever the cause says. */
+function transportError(err: unknown, phase: "request" | "body"): MemoryTransportError {
 	const message = err instanceof Error ? err.message : String(err);
-	const cause = err instanceof Error ? (err as { cause?: { code?: unknown } }).cause : undefined;
-	const reason = typeof cause?.code === "string" ? NOT_SENT[cause.code] : undefined;
-	if (reason) return new MemoryApiError(503, "memory_unreachable", { reason, message });
 	const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
-	return new MemoryApiError(503, timedOut ? "memory_timeout" : "memory_connection_lost", { message });
+	if (timedOut) return new MemoryTransportError("timeout", undefined, message);
+	const cause = err instanceof Error ? (err as { cause?: { code?: unknown } }).cause : undefined;
+	const reason = phase === "request" && typeof cause?.code === "string" ? NOT_SENT[cause.code] : undefined;
+	return reason ? new MemoryTransportError("unreachable", reason, message) : new MemoryTransportError("connection_lost", undefined, message);
 }
 
 function safeJson(text: string): unknown {

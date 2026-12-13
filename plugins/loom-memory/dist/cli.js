@@ -34444,6 +34444,18 @@ var Routing = class {
     const rows = base.db.prepare("SELECT graph FROM project_sessions UNION SELECT NULLIF(graph,'') graph FROM project_graphs").all();
     return [.../* @__PURE__ */ new Set([base, ...rows.map((row) => this.open({ ...base.config, graph: row.graph ?? void 0 }))])];
   }
+  /** The stores of the named graphs only ("personal" is the account's own), so a
+   * damaged database of another graph is never opened. */
+  async only(graphs2) {
+    const base = await this.base();
+    return graphs2.map((graph) => {
+      try {
+        return { graph, store: graph === "personal" ? base : this.open({ ...base.config, graph }) };
+      } catch {
+        return { graph, error: "This graph's local database could not be opened." };
+      }
+    });
+  }
   async select(scope = {}) {
     const base = await this.base();
     if (scope.receipt) {
@@ -42540,16 +42552,19 @@ function createMemoryClient(baseUrl, options = {}) {
       res = await doFetch(`${baseUrl}${path}`, {
         ...init,
         headers,
-        signal: options.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), options.signal]) : AbortSignal.timeout(timeoutMs)
+        signal: options.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), options.signal]) : AbortSignal.timeout(timeoutMs),
+        // A redirect means a response already came back; following it could turn a
+        // committed write into a "connection refused" on the next hop.
+        redirect: "error"
       });
     } catch (err) {
-      throw transportError(err);
+      throw transportError(err, "request");
     }
     let text;
     try {
       text = await res.text();
     } catch (err) {
-      throw transportError(err);
+      throw transportError(err, "body");
     }
     const parsed = text ? safeJson(text) : null;
     if (!res.ok) {
@@ -42569,6 +42584,16 @@ function createMemoryClient(baseUrl, options = {}) {
     topicSources: (auth, body) => call(auth, "/retrieve/topic-sources", { method: "POST", body: JSON.stringify(body) })
   };
 }
+var MemoryTransportError = class extends MemoryApiError {
+  constructor(kind, reason, message2) {
+    super(503, `memory_${kind}`, { reason, message: message2 });
+    this.kind = kind;
+    this.reason = reason;
+    this.name = "MemoryTransportError";
+  }
+  kind;
+  reason;
+};
 var NOT_SENT = {
   ECONNREFUSED: "refused",
   ENOTFOUND: "dns",
@@ -42578,13 +42603,13 @@ var NOT_SENT = {
   ENETUNREACH: "network",
   ENETDOWN: "network"
 };
-function transportError(err) {
+function transportError(err, phase) {
   const message2 = err instanceof Error ? err.message : String(err);
-  const cause = err instanceof Error ? err.cause : void 0;
-  const reason = typeof cause?.code === "string" ? NOT_SENT[cause.code] : void 0;
-  if (reason) return new MemoryApiError(503, "memory_unreachable", { reason, message: message2 });
   const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
-  return new MemoryApiError(503, timedOut ? "memory_timeout" : "memory_connection_lost", { message: message2 });
+  if (timedOut) return new MemoryTransportError("timeout", void 0, message2);
+  const cause = err instanceof Error ? err.cause : void 0;
+  const reason = phase === "request" && typeof cause?.code === "string" ? NOT_SENT[cause.code] : void 0;
+  return reason ? new MemoryTransportError("unreachable", reason, message2) : new MemoryTransportError("connection_lost", void 0, message2);
 }
 function safeJson(text) {
   try {
@@ -42632,13 +42657,12 @@ function memoryFailureMessage(error51, write = false, sent = true) {
   } else if (error51 instanceof AuthRefreshError) {
     message2 = `Loom could not refresh its sign-in: ${{ timeout: "the token service did not answer in time", unreachable: "the token service could not be reached", invalid_response: "the token service returned an unexpected response" }[error51.reason]}.`;
     delivered = false;
-  } else if (error51 instanceof MemoryApiError && error51.code === "memory_unreachable") {
-    const reason = error51.detail?.reason;
-    message2 = `The Loom memory service could not be reached: ${REASONS[reason ?? ""] ?? "the connection failed"}.`;
+  } else if (error51 instanceof MemoryTransportError && error51.kind === "unreachable") {
+    message2 = `The Loom memory service could not be reached: ${REASONS[error51.reason ?? ""] ?? "the connection failed"}.`;
     delivered = false;
-  } else if (error51 instanceof MemoryApiError && error51.code === "memory_timeout") {
+  } else if (error51 instanceof MemoryTransportError && error51.kind === "timeout") {
     message2 = "The Loom memory service did not answer in time.";
-  } else if (error51 instanceof MemoryApiError && error51.code === "memory_connection_lost") {
+  } else if (error51 instanceof MemoryTransportError) {
     message2 = "The connection to the Loom memory service broke before it answered.";
   } else if (error51 instanceof MemoryApiError && error51.status >= 500) {
     message2 = `The Loom memory service returned an error (HTTP ${error51.status}).`;
@@ -43014,6 +43038,7 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
   registerBugReportTools(server, getStore, fetcher);
   const memoryFor = (store, call) => createMemoryClient(store.config.url, { signal: call.http, fetch: (async (url2, init) => {
     init?.signal?.throwIfAborted();
+    if (Date.now() >= call.httpDeadlineAt) throw new ToolDeadlineError(deadlineMs);
     call.sent = true;
     return fetcher(url2, init);
   }) });
@@ -43031,7 +43056,13 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
   const json2 = (value2) => ({ content: [{ type: "text", text: JSON.stringify(value2) }] });
   const run = async (fn, scope = {}, write = false) => {
     const controller = new AbortController();
-    const call = { signal: controller.signal, http: AbortSignal.any([controller.signal, AbortSignal.timeout(deadlineMs - httpMarginMs(deadlineMs))]), sent: false };
+    const httpMs = deadlineMs - httpMarginMs(deadlineMs);
+    const call = {
+      signal: controller.signal,
+      http: AbortSignal.any([controller.signal, AbortSignal.timeout(httpMs)]),
+      httpDeadlineAt: Date.now() + httpMs,
+      sent: false
+    };
     let timer;
     const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => {
@@ -43733,7 +43764,14 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
     const graphs2 = error51.detail.graphs ?? [];
     const selection = { graphs: graphs2, error: `Sessions in this directory were captured to more than one graph (${graphs2.join(", ")}), so status cannot choose one without the current turn's receipt. The recall and queue of each of these graphs are listed under graphs.` };
     const project = error51.detail.project;
-    const all = (await routing.all()).map((store) => ({ graph: store.config.graph ?? "personal", ...store.status() })).filter((entry) => graphs2.includes(entry.graph));
+    const all = (await routing.only(graphs2)).map(({ graph, store, error: error52 }) => {
+      if (!store) return { graph, error: error52 };
+      try {
+        return { graph, ...store.status() };
+      } catch {
+        return { graph, error: "This graph's local database could not be read." };
+      }
+    });
     const common = { graph: null, selection, project, graphs: all, account: base.config.userId };
     if (base.config.oauth?.needsReconnect) return { ...common, connection: "authentication_required", ...await signIn(start) };
     return {

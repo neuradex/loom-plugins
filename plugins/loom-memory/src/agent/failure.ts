@@ -1,4 +1,4 @@
-import { MemoryApiError } from "../memory.js";
+import { MemoryApiError, MemoryTransportError } from "../memory.js";
 
 /** One deadline for a whole tool call in the worker: the auth lock, a token refresh,
  * every HTTP request and its body (read_session on a tp: ref makes two). It must end
@@ -40,13 +40,12 @@ export function memoryFailureMessage(error: unknown, write = false, sent = true)
 	} else if (error instanceof AuthRefreshError) {
 		message = `Loom could not refresh its sign-in: ${{ timeout: "the token service did not answer in time", unreachable: "the token service could not be reached", invalid_response: "the token service returned an unexpected response" }[error.reason]}.`;
 		delivered = false;
-	} else if (error instanceof MemoryApiError && error.code === "memory_unreachable") {
-		const reason = (error.detail as { reason?: string } | null)?.reason;
-		message = `The Loom memory service could not be reached: ${REASONS[reason ?? ""] ?? "the connection failed"}.`;
+	} else if (error instanceof MemoryTransportError && error.kind === "unreachable") {
+		message = `The Loom memory service could not be reached: ${REASONS[error.reason ?? ""] ?? "the connection failed"}.`;
 		delivered = false;
-	} else if (error instanceof MemoryApiError && error.code === "memory_timeout") {
+	} else if (error instanceof MemoryTransportError && error.kind === "timeout") {
 		message = "The Loom memory service did not answer in time.";
-	} else if (error instanceof MemoryApiError && error.code === "memory_connection_lost") {
+	} else if (error instanceof MemoryTransportError) {
 		message = "The connection to the Loom memory service broke before it answered.";
 	} else if (error instanceof MemoryApiError && error.status >= 500) {
 		message = `The Loom memory service returned an error (HTTP ${error.status}).`;

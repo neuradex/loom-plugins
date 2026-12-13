@@ -46,6 +46,15 @@ export class Routing {
 		const rows = base.db.prepare("SELECT graph FROM project_sessions UNION SELECT NULLIF(graph,'') graph FROM project_graphs").all();
 		return [...new Set([base, ...rows.map(row => this.open({ ...base.config, graph: (row.graph as string | null) ?? undefined }))])];
 	}
+	/** The stores of the named graphs only ("personal" is the account's own), so a
+	 * damaged database of another graph is never opened. */
+	async only(graphs: readonly string[]): Promise<Array<{ graph: string; store?: Store; error?: string }>> {
+		const base = await this.base();
+		return graphs.map(graph => {
+			try { return { graph, store: graph === "personal" ? base : this.open({ ...base.config, graph }) }; }
+			catch { return { graph, error: "This graph's local database could not be opened." }; }
+		});
+	}
 	async select(scope: Scope = {}): Promise<{ store: Store; project?: Project | undefined }> {
 		const base = await this.base();
 		if (scope.receipt) {

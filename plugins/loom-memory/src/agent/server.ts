@@ -35,7 +35,7 @@ function expose(store: Store, id: string | undefined, refs: string[]): void {
 /** Marks the supervisor's liveness probe, which must not start a login listener. */
 export const HEARTBEAT_META = "loom-memory/heartbeat";
 
-interface Call { signal: AbortSignal; http: AbortSignal; sent: boolean }
+interface Call { signal: AbortSignal; http: AbortSignal; httpDeadlineAt: number; sent: boolean }
 
 export function createAgentServer(source: Store | ((scope?: Scope) => Promise<Store>), fetcher = fetch,
 	status?: (scope?: Scope, options?: { startLogin?: boolean }) => Promise<unknown>, notSignedIn?: () => Promise<string>,
@@ -48,10 +48,16 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	// commit afterwards. `sent` records that a request may have left this machine.
 	const memoryFor = (store: Store, call: Call) => createMemoryClient(store.config.url, { signal: call.http, fetch: (async (url, init) => {
 		init?.signal?.throwIfAborted();
+		// Timers cannot fire while synchronous work (routing, SQLite) holds the event loop,
+		// so the signal alone can be late: check the clock before anything is sent.
+		if (Date.now() >= call.httpDeadlineAt) throw new ToolDeadlineError(deadlineMs);
 		call.sent = true;
 		return fetcher(url, init);
 	}) as typeof fetch });
 	// A refresh that stalls or cannot connect fails before memory is asked anything.
+	// It deliberately does not take the call's deadline: aborting a refresh after the
+	// server rotated the refresh token would lose the new one and force a reconnect.
+	// It stays bounded by its own 8 s timeout (auth.ts) and saves the rotated token.
 	const authFor = async (store: Store) => {
 		try { return { token: await accessToken(store.home, store.config, fetcher), graph: store.config.graph }; }
 		catch (error) {
@@ -69,7 +75,9 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	// the agent never saw. `write` marks calls whose outcome is unknown once sent.
 	const run = async (fn: (store: Store, call: Call) => Promise<unknown> | unknown, scope: Scope = {}, write = false) => {
 		const controller = new AbortController();
-		const call: Call = { signal: controller.signal, http: AbortSignal.any([controller.signal, AbortSignal.timeout(deadlineMs - httpMarginMs(deadlineMs))]), sent: false };
+		const httpMs = deadlineMs - httpMarginMs(deadlineMs);
+		const call: Call = { signal: controller.signal, http: AbortSignal.any([controller.signal, AbortSignal.timeout(httpMs)]),
+			httpDeadlineAt: Date.now() + httpMs, sent: false };
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const deadline = new Promise<never>((_, reject) => {
 			timer = setTimeout(() => { controller.abort(); reject(new ToolDeadlineError(deadlineMs)); }, deadlineMs);
