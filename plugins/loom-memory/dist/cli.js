@@ -33933,7 +33933,7 @@ function attr(attrs, name) {
   return new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1];
 }
 var NAMED = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
-function decodeAttr(value) {
+function decodeLabel(value) {
   return value.replace(/&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-fA-F]+);/g, (whole, ref2) => {
     if (!ref2.startsWith("#")) return NAMED[ref2];
     const code = ref2[1] === "x" ? Number.parseInt(ref2.slice(2), 16) : Number.parseInt(ref2.slice(1), 10);
@@ -33941,27 +33941,22 @@ function decodeAttr(value) {
     return valid ? String.fromCodePoint(code) : whole;
   });
 }
-function parseElement(line) {
-  const open2 = /^\s*<(knowledge|topic|episode)\b/.exec(line);
-  if (!open2) return null;
-  const kind = open2[1];
-  const attrs = /* @__PURE__ */ new Map();
+function episodeLabel(attrs) {
   const attribute = /\s+([A-Za-z_:][-\w:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
-  let at = open2[0].length;
+  const names = [];
+  let value;
+  let at = 0;
   for (; ; ) {
     attribute.lastIndex = at;
-    const m = attribute.exec(line);
+    const m = attribute.exec(attrs);
     if (!m) break;
-    if (attrs.has(m[1])) return null;
-    attrs.set(m[1], m[2] ?? m[3]);
+    names.push(m[1]);
+    value = m[2] ?? m[3];
     at = attribute.lastIndex;
   }
-  const close = /\s*>/y;
-  close.lastIndex = at;
-  if (!close.exec(line)) return null;
-  const rest = line.slice(close.lastIndex);
-  const end = new RegExp(`</${kind}>\\s*$`).exec(rest);
-  return end ? { kind, attrs, inner: rest.slice(0, end.index) } : null;
+  if (!/^\s*$/.test(attrs.slice(at))) return void 0;
+  const once = (name) => names.filter((n) => n === name).length === 1;
+  return once("id") && once("role") && once("label") && names.at(-1) === "label" ? value : void 0;
 }
 function squash(s) {
   return s.replace(/\s+/g, " ").trim();
@@ -33988,25 +33983,15 @@ function spokenText(record2) {
   return parts.join(" ").trim() || null;
 }
 function compactCandidateLine(line, snippetChars = RECALL_SNIPPET_CHARS) {
-  let kind;
-  let inner;
-  let get;
-  const element = parseElement(line);
-  if (element) {
-    ({ kind, inner } = element);
-    get = (name) => element.attrs.get(name);
-  } else {
-    const m = /^\s*<(knowledge|topic|episode)\b([^>]*)>([\s\S]*?)<\/\1>\s*$/.exec(line);
-    if (!m) return null;
-    kind = m[1];
-    inner = m[3];
-    const attrs = m[2];
-    get = (name) => name === "label" ? void 0 : attr(attrs, name);
-  }
-  const id = get("id");
+  const m = /^\s*<(knowledge|topic|episode)\b([^>]*)>([\s\S]*?)<\/\1>\s*$/.exec(line);
+  if (!m) return null;
+  const kind = m[1];
+  const attrs = m[2];
+  const inner = m[3];
+  const id = attr(attrs, "id");
   if (!id || !/^\d+$/.test(id)) return null;
   const ref2 = `${PREFIX[kind]}:${id}`;
-  const date5 = get("date") ?? get("last") ?? "";
+  const date5 = attr(attrs, "date") ?? attr(attrs, "last") ?? "";
   if (kind === "topic") {
     const title = squash(unescapeXml(/<title>([\s\S]*?)<\/title>/.exec(inner)?.[1] ?? ""));
     const summary = unescapeXml(/<summary>([\s\S]*?)<\/summary>/.exec(inner)?.[1] ?? "");
@@ -34027,9 +34012,9 @@ function compactCandidateLine(line, snippetChars = RECALL_SNIPPET_CHARS) {
     }
   }
   if (!text) return null;
-  const role = get("role");
-  const label = speakerName(decodeAttr(get("label") ?? ""));
-  const speaker = label ? `${label} [${role ?? "unknown"}]` : role;
+  const role = attr(attrs, "role");
+  const label = speakerName(decodeLabel(episodeLabel(attrs) ?? ""));
+  const speaker = label ? `${label} [${role}]` : role;
   return { ref: ref2, line: `${[ref2, kind, speaker, date5].filter(Boolean).join(" ")} \xB7 ${snippet(text, snippetChars)}` };
 }
 function buildRecallBlock(result, options = {}) {
@@ -42659,9 +42644,6 @@ function primitive(value) {
   if (typeof value === "number") return value;
   return null;
 }
-function rolePrimitive(value) {
-  return typeof value === "string" || typeof value === "number" ? value : null;
-}
 function labelKey(label) {
   return label ? primitive(label) : null;
 }
@@ -42674,8 +42656,7 @@ function agentLabel(name) {
 }
 function speakerOf(ep, options) {
   if (ep.withheld) return WITHHELD_SPEAKER;
-  const raw = rolePrimitive(ep.actor_type);
-  const role = raw === null ? "unknown" : String(raw);
+  const role = ep.actor_type ?? "unknown";
   const label = ownLabel(ep.actor_label) ?? (role === "assistant" ? agentLabel(options.agentName) : null);
   return label ? `${label} [${role}]` : role;
 }

@@ -50,55 +50,47 @@ describe("compact recall cards", () => {
 	it("unwraps a Codex response_item to its output_text", () => {
 		expect(compactCandidateLine(codexAssistant(94840, "[loom-plugins] main에 올렸어."))!.line).toBe("ep:94840 episode assistant 2026-09-16 · [loom-plugins] main에 올렸어.");
 	});
-	it("names the speaker when the server sends a label, in the form read_session prints", () => {
-		const labelled = (attrs: string, text: string) => `<episode id="7" ${attrs} date="2026-12-12" score="1.00">\n${esc(text)}\n</episode>`;
-		expect(compactCandidateLine(labelled('role="participant" label="金潤洙"', "一旦 bmax 側のやつは組織グラフに向けてくれ"))!.line)
+	it("names the speaker when the server sends a label as the episode's last attribute", () => {
+		const labelled = (label: string, text = "hi", role = "participant") =>
+			`<episode id="7" role="${role}" date="2026-12-12" score="1.00" label=${label}>\n${esc(text)}\n</episode>`;
+		expect(compactCandidateLine(labelled('"金潤洙"', "一旦 bmax 側のやつは組織グラフに向けてくれ"))!.line)
 			.toBe("ep:7 episode 金潤洙 [participant] 2026-12-12 · 一旦 bmax 側のやつは組織グラフに向けてくれ");
-		// Escaped and multi-line labels come out as one line of plain text.
-		expect(compactCandidateLine(labelled('role="assistant" label="Loom &amp; Co\n  Bot"', "done"))!.line)
-			.toBe("ep:7 episode Loom & Co Bot [assistant] 2026-12-12 · done");
-		// No label, or an empty one: the role alone, as before.
-		expect(compactCandidateLine(labelled('role="participant" label=" "', "hello"))!.line).toBe("ep:7 episode participant 2026-12-12 · hello");
-		expect(compactCandidateLine(labelled('label="Ann"', "hello"))!.line).toBe("ep:7 episode Ann [unknown] 2026-12-12 · hello");
+		// Escaped, multi-line and single-quoted labels come out as one line of plain text.
+		expect(compactCandidateLine(labelled('"Loom &amp; Co\n  Bot"', "done", "assistant"))!.line).toBe("ep:7 episode Loom & Co Bot [assistant] 2026-12-12 · done");
+		expect(compactCandidateLine(labelled("'Ann'"))!.line).toBe("ep:7 episode Ann [participant] 2026-12-12 · hi");
+		// A blank label is no label.
+		expect(compactCandidateLine(labelled('" "'))!.line).toBe("ep:7 episode participant 2026-12-12 · hi");
 	});
-	it("reads only the attribute called label, and decodes numeric character references in it", () => {
-		const line = (attrs: string) => `<episode id="8" role="participant" ${attrs} date="2026-12-12">\nhi\n</episode>`;
-		expect(compactCandidateLine(line('data-label="Unrelated"'))!.line).toBe("ep:8 episode participant 2026-12-12 · hi");
-		expect(compactCandidateLine(line('data-label="Unrelated" label="Ann"'))!.line).toBe("ep:8 episode Ann [participant] 2026-12-12 · hi");
-		expect(compactCandidateLine(line('label="&#37329;&#x6F64;&#27929; &amp;lt;x&amp;gt;"'))!.line).toBe("ep:8 episode 金潤洙 &lt;x&gt; [participant] 2026-12-12 · hi");
-		// A reference that names no character is left as written.
-		expect(compactCandidateLine(line('label="A&#xD800;B&#99999999;"'))!.line).toBe("ep:8 episode A&#xD800;B&#99999999; [participant] 2026-12-12 · hi");
+	it("reads a label only as the single last attribute, after one id and one role", () => {
+		const line = (attrs: string) => `<episode${attrs}>\nhi\n</episode>`;
+		const plain = "ep:8 episode participant 2026-12-12 · hi";
+		expect(compactCandidateLine(line(' id="8" role="participant" date="2026-12-12" label="Ann"'))!.line).toBe("ep:8 episode Ann [participant] 2026-12-12 · hi");
+		// Not last, repeated, before the role, without a role, or in a list that does not parse: no label.
+		expect(compactCandidateLine(line(' id="8" role="participant" label="Ann" date="2026-12-12"'))!.line).toBe(plain);
+		expect(compactCandidateLine(line(' id="8" role="participant" date="2026-12-12" label="A" label="B"'))!.line).toBe(plain);
+		expect(compactCandidateLine(line(' id="8" date="2026-12-12" label="Ann"'))!.line).toBe("ep:8 episode 2026-12-12 · hi");
+		expect(compactCandidateLine(line(' id="8" role="participant" role="user" date="2026-12-12" label="Ann"'))!.line).toBe(plain);
+		expect(compactCandidateLine(line(' id="8" role="participant" date="2026-12-12" junk label="Ann"'))!.line).toBe(plain);
+		expect(compactCandidateLine(line(' id="8" role="participant" date="2026-12-12" data-label="Ann"'))!.line).toBe(plain);
+		expect(compactCandidateLine(line(` id="8" role="participant" date="2026-12-12" note='label="Ann"'`))!.line).toBe(plain);
+		// A > inside a quoted value cuts the tag as it always did, and leaves no label.
+		expect(compactCandidateLine(line(' id="8" role="participant" date="2026-12-12" label="a>b"'))?.line ?? "").not.toContain("[participant]");
 	});
-	it("takes the label only from the tag's own attributes, never from inside another attribute's value", () => {
-		const line = (attrs: string) => `<episode id="8" role="participant"${attrs} date="2026-12-12">\nhi\n</episode>`;
-		expect(compactCandidateLine(line(` note='label="Other"'`))!.line).toBe("ep:8 episode participant 2026-12-12 · hi");
-		expect(compactCandidateLine(line(` note='label="Other"' label='Ann'`))!.line).toBe("ep:8 episode Ann [participant] 2026-12-12 · hi");
-		expect(compactCandidateLine(line(` note="x label='Other'"`))!.line).toBe("ep:8 episode participant 2026-12-12 · hi");
-		// An attribute list that does not parse names no speaker.
-		expect(compactCandidateLine(line(` label="Ann" junk`))!.line).toBe("ep:8 episode participant 2026-12-12 · hi");
+	it("decodes references in the label only, numeric ones included, and drops control characters", () => {
+		const line = (label: string, body = "hi") => `<episode id="8" role="participant" date="2026-12-12" label="${label}">\n${body}\n</episode>`;
+		expect(compactCandidateLine(line("&#37329;&#x6F64;&#27929; &amp;lt;x&amp;gt;"))!.line).toBe("ep:8 episode 金潤洙 &lt;x&gt; [participant] 2026-12-12 · hi");
+		expect(compactCandidateLine(line("A&#xD800;B&#99999999;"))!.line).toBe("ep:8 episode A&#xD800;B&#99999999; [participant] 2026-12-12 · hi");
+		expect(compactCandidateLine(line("A&#0;B&#x1F;C\u0007D"))!.line).toBe("ep:8 episode A B C D [participant] 2026-12-12 · hi");
+		expect(compactCandidateLine(line("&#0;"))!.line).toBe("ep:8 episode participant 2026-12-12 · hi");
+		// The card's text is decoded exactly as before.
+		expect(compactCandidateLine(line("&#x41;nn", "A &amp;#x26; B &amp;amp;"))!.line).toBe("ep:8 episode Ann [participant] 2026-12-12 · A &#x26; B &amp;");
 	});
-	it("reads id, role and date from the parsed tag, never from inside a quoted label", () => {
-		const line = `<episode label='id="9" role="user" date="1999-01-01"' id="8" role="participant" date="2026-12-12">\nhi\n</episode>`;
-		expect(compactCandidateLine(line)!.line).toBe('ep:8 episode id="9" role="user" date="1999-01-01" [participant] 2026-12-12 · hi');
-	});
-	it("keeps a quoted > inside the tag, and reads a tag with a repeated attribute the old way, without a label", () => {
-		expect(compactCandidateLine(`<episode id="8" role="participant" label="a>b" date="2026-12-12">\nhi\n</episode>`)!.line)
-			.toBe("ep:8 episode a›b [participant] 2026-12-12 · hi");
-		expect(compactCandidateLine(`<episode id="8" role="participant" label="A" label="B" date="2026-12-12">\nhi\n</episode>`)!.line)
-			.toBe("ep:8 episode participant 2026-12-12 · hi");
-	});
-	it("drops control characters from a label, NUL included, whether written or referenced", () => {
-		const line = `<episode id="8" role="participant" label="A&#0;B&#x1F;C\u0007D" date="2026-12-12">\nhi\n</episode>`;
-		expect(compactCandidateLine(line)!.line).toBe("ep:8 episode A B C D [participant] 2026-12-12 · hi");
-		expect(compactCandidateLine(line.replace(/label="[^"]*"/, 'label="&#0;"'))!.line).toBe("ep:8 episode participant 2026-12-12 · hi");
-	});
-	it("leaves the text of a card exactly as before: only the label's references are decoded", () => {
-		const line = `<episode id="8" role="user" label="&#x41;nn" date="2026-12-12">\nA &amp;#x26; B &amp;#0; &amp;amp;\n</episode>`;
-		expect(compactCandidateLine(line)!.line).toBe("ep:8 episode Ann [user] 2026-12-12 · A &#x26; B &#0; &amp;");
-		expect(compactCandidateLine(line.replace(' label="&#x41;nn"', ""))!.line).toBe("ep:8 episode user 2026-12-12 · A &#x26; B &#0; &amp;");
+	it("never takes id or role from inside a label", () => {
+		const line = `<episode id="8" role="participant" date="2026-12-12" label='id="9" role="user"'>\nhi\n</episode>`;
+		expect(compactCandidateLine(line)!.line).toBe('ep:8 episode id="9" role="user" [participant] 2026-12-12 · hi');
 	});
 	it("keeps markup and the card's delimiters out of a speaker label", () => {
-		const line = `<episode id="9" role="participant" label="&lt;note&gt; Memo: pending [x] · y" date="2026-12-12">\nhi\n</episode>`;
+		const line = `<episode id="9" role="participant" date="2026-12-12" label="&lt;note&gt; Memo: pending [x] · y">\nhi\n</episode>`;
 		expect(compactCandidateLine(line)!.line).toBe("ep:9 episode ‹note› Memo： pending (x) ・ y [participant] 2026-12-12 · hi");
 	});
 	it("drops machine records that carry no spoken text", () => {

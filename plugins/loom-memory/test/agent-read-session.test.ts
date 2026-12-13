@@ -121,18 +121,18 @@ describe("transcript speakers from unexpected values", () => {
 				"## 2026-12-12 (UTC)\n[10:00:00 ep:1] assistant: hello\n[10:00:01 ep:2] 42 [participant]: numbered");
 		}
 	});
-	it("never calls into a label or role that is not a string or number, withheld or not", () => {
+	it("never calls into a label that is not a string or number, and prints an unlabelled role as main did", () => {
 		const hostile = { toString: 0, valueOf: () => { throw new Error("called"); } } as unknown as string;
 		const text = renderTranscript([
 			ep(1, "2026-12-12T10:00:00Z", hostile, "", { withheld: true }),
 			ep(2, "2026-12-12T10:00:01Z", hostile, "readable"),
-			ep(3, "2026-12-12T10:00:02Z", null, "odd role", { actor_type: hostile }),
+			ep(3, "2026-12-12T10:00:02Z", null, "odd role", { actor_type: false as unknown as string }),
 		]);
 		expect(text.split("\n")).toEqual([
 			"## 2026-12-12 (UTC)",
 			`[10:00:00 ep:1] ${WITHHELD_SPEAKER}: ${WITHHELD_TEXT}`,
 			"[10:00:01 ep:2] participant: readable",
-			"[10:00:02 ep:3] unknown: odd role",
+			"[10:00:02 ep:3] false: odd role",
 		]);
 	});
 	it("treats falsy labels as no label, as main did", () => {

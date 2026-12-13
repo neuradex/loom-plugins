@@ -35,7 +35,7 @@ interface Line {
 	time: string;
 	ref: string;
 	extra: number;
-	speaker: string;
+	speaker: unknown;
 	/** The episode's own label as sent. Lines merge when they print the same speaker
 	 * and carry exactly this same label (===), so two labels that print alike
 	 * ("Ann  Lee", "Ann Lee") stay apart; unlabelled lines merge as they always did. */
@@ -60,12 +60,6 @@ function primitive(value: unknown): Primitive {
 	return null;
 }
 
-/** A role as the API sent it: text (empty included, printed as it always was) or a
- * number; anything else is null and prints as "unknown". */
-function rolePrimitive(value: unknown): Primitive {
-	return typeof value === "string" || typeof value === "number" ? value : null;
-}
-
 /** An episode's own label as sent: falsy values (null, "", 0) are no label, as they
  * always printed; a string or a number is a label; anything else is treated as none. */
 function labelKey(label: unknown): Primitive {
@@ -82,10 +76,10 @@ function agentLabel(name: unknown): string | null {
 	return typeof name === "string" ? speakerName(name) : null;
 }
 
-function speakerOf(ep: MemorySessionEpisode, options: TranscriptOptions): string {
+/** Unlabelled lines keep the role exactly as main printed and compared it. */
+function speakerOf(ep: MemorySessionEpisode, options: TranscriptOptions): unknown {
 	if (ep.withheld) return WITHHELD_SPEAKER;
-	const raw = rolePrimitive(ep.actor_type);
-	const role = raw === null ? "unknown" : String(raw);
+	const role = ep.actor_type ?? "unknown";
 	const label = ownLabel(ep.actor_label) ?? (role === "assistant" ? agentLabel(options.agentName) : null);
 	return label ? `${label} [${role}]` : role;
 }

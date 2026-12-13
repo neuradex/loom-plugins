@@ -23,12 +23,11 @@ function unescapeXml(s: string): string {
 function attr(attrs: string, name: string): string | undefined {
 	return new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1];
 }
-
 const NAMED: Record<string, string> = { lt: "<", gt: ">", quot: "\"", apos: "'", amp: "&" };
-/** An attribute value as text, in one pass so `&amp;lt;` stays `&lt;`. Numeric
- * references are decoded when they name a valid code point; anything else is left
- * as written. Control characters are dropped later by speakerName. */
-function decodeAttr(value: string): string {
+/** A label value as text, in one pass so `&amp;lt;` stays `&lt;`. Numeric references
+ * are decoded when they name a valid code point; anything else is left as written.
+ * Control characters are dropped later by speakerName. */
+function decodeLabel(value: string): string {
 	return value.replace(/&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-fA-F]+);/g, (whole, ref: string) => {
 		if (!ref.startsWith("#")) return NAMED[ref]!;
 		const code = ref[1] === "x" ? Number.parseInt(ref.slice(2), 16) : Number.parseInt(ref.slice(1), 10);
@@ -36,32 +35,27 @@ function decodeAttr(value: string): string {
 		return valid ? String.fromCodePoint(code) : whole;
 	});
 }
-/** A candidate line read as one element: its kind, its attributes and its body.
- * The opening tag is parsed attribute by attribute (double or single quotes, `>`
- * allowed inside a quoted value), so a value can never be mistaken for another
- * attribute. A tag that does not parse that way, or names an attribute twice, is
- * null, and the caller reads the line the way it always has, without a label. */
-function parseElement(line: string): { kind: Kind; attrs: Map<string, string>; inner: string } | null {
-	const open = /^\s*<(knowledge|topic|episode)\b/.exec(line);
-	if (!open) return null;
-	const kind = open[1] as Kind;
-	const attrs = new Map<string, string>();
+/** The speaker label of an `<episode>` tag. The server sends it as the tag's last
+ * attribute, after id and role, so the lookups above (first match wins) never read
+ * id or role from inside it. It is read only when the attribute list parses as
+ * attributes, each of id, role and label appears exactly once, and label is last;
+ * otherwise the card has no label and reads exactly as it always did. */
+function episodeLabel(attrs: string): string | undefined {
 	const attribute = /\s+([A-Za-z_:][-\w:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
-	let at = open[0].length;
+	const names: string[] = [];
+	let value: string | undefined;
+	let at = 0;
 	for (;;) {
 		attribute.lastIndex = at;
-		const m = attribute.exec(line);
+		const m = attribute.exec(attrs);
 		if (!m) break;
-		if (attrs.has(m[1]!)) return null;
-		attrs.set(m[1]!, m[2] ?? m[3]!);
+		names.push(m[1]!);
+		value = m[2] ?? m[3];
 		at = attribute.lastIndex;
 	}
-	const close = /\s*>/y;
-	close.lastIndex = at;
-	if (!close.exec(line)) return null;
-	const rest = line.slice(close.lastIndex);
-	const end = new RegExp(`</${kind}>\\s*$`).exec(rest);
-	return end ? { kind, attrs, inner: rest.slice(0, end.index) } : null;
+	if (!/^\s*$/.test(attrs.slice(at))) return undefined;
+	const once = (name: string) => names.filter((n) => n === name).length === 1;
+	return once("id") && once("role") && once("label") && names.at(-1) === "label" ? value : undefined;
 }
 function squash(s: string): string { return s.replace(/\s+/g, " ").trim(); }
 function snippet(s: string, max: number): string {
@@ -93,23 +87,13 @@ export function spokenText(record: unknown): string | null {
 /** One server candidate line → one card, or null when it is not a recallable
  * knowledge/topic/episode line or carries no readable text. */
 export function compactCandidateLine(line: string, snippetChars = RECALL_SNIPPET_CHARS): RecallCard | null {
-	let kind: Kind; let inner: string; let get: (name: string) => string | undefined;
-	const element = parseElement(line);
-	if (element) {
-		({ kind, inner } = element);
-		get = (name) => element.attrs.get(name);
-	} else {
-		// The legacy reading, for a line whose tag does not parse cleanly: no label.
-		const m = /^\s*<(knowledge|topic|episode)\b([^>]*)>([\s\S]*?)<\/\1>\s*$/.exec(line);
-		if (!m) return null;
-		kind = m[1] as Kind; inner = m[3]!;
-		const attrs = m[2]!;
-		get = (name) => name === "label" ? undefined : attr(attrs, name);
-	}
-	const id = get("id");
+	const m = /^\s*<(knowledge|topic|episode)\b([^>]*)>([\s\S]*?)<\/\1>\s*$/.exec(line);
+	if (!m) return null;
+	const kind = m[1] as Kind; const attrs = m[2]!; const inner = m[3]!;
+	const id = attr(attrs, "id");
 	if (!id || !/^\d+$/.test(id)) return null;
 	const ref = `${PREFIX[kind]}:${id}`;
-	const date = get("date") ?? get("last") ?? "";
+	const date = attr(attrs, "date") ?? attr(attrs, "last") ?? "";
 	if (kind === "topic") {
 		const title = squash(unescapeXml(/<title>([\s\S]*?)<\/title>/.exec(inner)?.[1] ?? ""));
 		const summary = unescapeXml(/<summary>([\s\S]*?)<\/summary>/.exec(inner)?.[1] ?? "");
@@ -127,10 +111,10 @@ export function compactCandidateLine(line: string, snippetChars = RECALL_SNIPPET
 	}
 	if (!text) return null;
 	// Who said it, when the server names the speaker: `金潤洙 [participant]`, the same
-	// form read_session prints. Without a label the role stays as before.
-	const role = get("role");
-	const label = speakerName(decodeAttr(get("label") ?? ""));
-	const speaker = label ? `${label} [${role ?? "unknown"}]` : role;
+	// form read_session prints. Without a label the card is exactly as before.
+	const role = attr(attrs, "role");
+	const label = speakerName(decodeLabel(episodeLabel(attrs) ?? ""));
+	const speaker = label ? `${label} [${role}]` : role;
 	return { ref, line: `${[ref, kind, speaker, date].filter(Boolean).join(" ")} · ${snippet(text, snippetChars)}` };
 }
 
