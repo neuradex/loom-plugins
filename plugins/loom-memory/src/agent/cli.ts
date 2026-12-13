@@ -17,9 +17,10 @@ const CLI_PATH = fileURLToPath(import.meta.url);
 /** Hooks and the MCP worker hand out a login link served by a detached listener. */
 /** A hook may wait up to 8 seconds for a listener's cold start, within the hooks' 12. */
 const LOGIN = { launch: detachedListener(CLI_PATH), cliPath: CLI_PATH, loginWaitMs: 8_000 };
-/** Hooks have 12 seconds: their output is ready by 10 seconds after this process
- * started, whatever capture and recall took before the sign-in part. */
-const hookDeadline = () => Date.now() - process.uptime() * 1_000 + 10_000;
+/** Hooks have 12 seconds: their sign-in part aims to be done 9 seconds after this
+ * process started, whatever capture and recall took before it, leaving room for a
+ * listener probe (1.5 s at most) that overruns. */
+const hookDeadline = () => Date.now() - process.uptime() * 1_000 + 9_000;
 async function stdin(): Promise<unknown> {
 	const chunks: Buffer[] = []; let bytes = 0;
 	for await (const chunk of process.stdin) {

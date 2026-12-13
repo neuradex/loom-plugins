@@ -43518,7 +43518,7 @@ async function connectionHook(input, home = dataHome(), options = {}) {
   if (!["SessionStart", "UserPromptSubmit"].includes(event)) return {};
   const left = () => options.deadline === void 0 ? Infinity : options.deadline - Date.now();
   let link;
-  const waitMs = Math.max(0, Math.min(options.loginWaitMs ?? 5e3, left() - 2500));
+  const waitMs = Math.max(0, Math.min(options.loginWaitMs ?? 5e3, left() - 3e3));
   try {
     link = await loginLink(home, { launch: options.launch, waitMs });
   } catch {
@@ -44544,7 +44544,7 @@ function createSupervisedServer(workerPath, options = {}) {
 process.umask(63);
 var CLI_PATH = fileURLToPath(import.meta.url);
 var LOGIN = { launch: detachedListener(CLI_PATH), cliPath: CLI_PATH, loginWaitMs: 8e3 };
-var hookDeadline = () => Date.now() - process.uptime() * 1e3 + 1e4;
+var hookDeadline = () => Date.now() - process.uptime() * 1e3 + 9e3;
 async function stdin() {
   const chunks = [];
   let bytes = 0;

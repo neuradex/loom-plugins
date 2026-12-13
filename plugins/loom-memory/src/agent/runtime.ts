@@ -134,7 +134,7 @@ export async function connectionHook(input: Record<string, unknown>, home = data
 	const left = () => options.deadline === undefined ? Infinity : options.deadline - Date.now();
 	let link: LoginLink | undefined;
 	// Time is kept for the auth lock and the notice record after the listener wait.
-	const waitMs = Math.max(0, Math.min(options.loginWaitMs ?? 5_000, left() - 2_500));
+	const waitMs = Math.max(0, Math.min(options.loginWaitMs ?? 5_000, left() - 3_000));
 	try { link = await loginLink(home, { launch: options.launch, waitMs }); } catch { /* the hand-off path below still works */ }
 	// Another process may hold the auth lock (a refresh): the hook does not wait past its
 	// deadline for it; the request is then left to memory_status.

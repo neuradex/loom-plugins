@@ -105,7 +105,7 @@ still alive. Before, it gave up after 2 seconds if `login.json` was not written 
 session then started with no link line at all, only the host's "MCP server needs authentication"
 notice. If the link still is not ready at session start, or it changed since, the first prompt
 shows it, once per session and link (`login-notice/` keeps one atomically written digest file
-per session, never the link). The sign-in part of a hook keeps to a deadline 10 seconds after
+per session, never the link). The sign-in part of a hook keeps to a deadline 9 seconds after
 the hook process started, within the hooks' 12. The listener wait and the auth-lock wait are cut
 to fit, and if the lock is busy the request is left to `memory_status`.
 
