@@ -21,21 +21,29 @@ function deadUploader(pid: unknown): boolean {
 }
 
 export async function api<T>(store: Store, path: string, body: unknown, fetcher = fetch, timeoutMs = 10_000): Promise<T> {
-	const credential = async (rejected?: string) => {
-		try { return await accessToken(store.home, store.config, fetcher, rejected); }
+	const credential = async (rejected?: string, until?: number) => {
+		try { return await accessToken(store.home, store.config, fetcher, rejected, until); }
 		catch { throw new CredentialUnavailableError(); }
 	};
 	const token = await credential();
+	// `timeoutMs` bounds the request and its one retry together, so a recall that
+	// meets a 401 still ends within the hook's time.
+	const end = Date.now() + timeoutMs;
 	const send = (credential: string) => fetcher(`${store.config.url}${path}`, {
 		method: "POST", headers: {
 			authorization: `Bearer ${credential}`, "content-type": "application/json",
 			...(store.config.graph ? { "x-loom-graph": store.config.graph } : {}),
-		}, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs), redirect: "error",
+		}, body: JSON.stringify(body), signal: AbortSignal.timeout(Math.max(1, end - Date.now())), redirect: "error",
 	});
 	let response = await send(token);
 	// An explicit 401 means the request was rejected before ingestion, so one
 	// refreshed retry is safe even for non-idempotent feedback.
-	if (response.status === 401 && store.config.oauth) response = await send(await credential(token));
+	if (response.status === 401 && store.config.oauth) {
+		await response.body?.cancel().catch(() => {});
+		const next = await credential(token, end - 1_000);
+		if (end - Date.now() < 1_000) throw new CredentialUnavailableError();
+		response = await send(next);
+	}
 	if (!response.ok) {
 		const retry = response.headers.get("retry-after");
 		const ms = retry ? (/^\d+(\.\d+)?$/.test(retry) ? Number(retry) * 1000 : Date.parse(retry) - Date.now()) : 0;

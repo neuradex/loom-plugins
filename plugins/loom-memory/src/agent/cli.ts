@@ -1,4 +1,4 @@
-import { authLock } from "./auth.js";
+import { authLock, detachedRefresher, refreshPolicy, refreshStored } from "./auth.js";
 import { captureLock } from "./capture-lock.js";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -10,6 +10,10 @@ import { connectionHook, createRuntime } from "./runtime.js";
 import { createSupervisedServer } from "./supervisor.js";
 
 process.umask(0o077);
+const CLI_PATH = fileURLToPath(import.meta.url);
+// Any of these processes can be stopped by the host at any moment; a refresh token
+// rotation must not be, so it always runs in its own detached process.
+refreshPolicy.start = detachedRefresher(CLI_PATH);
 async function stdin(): Promise<unknown> {
 	const chunks: Buffer[] = []; let bytes = 0;
 	for await (const chunk of process.stdin) {
@@ -28,11 +32,20 @@ async function main(): Promise<void> {
 		await authLock(dataHome(), () => saveConfig(config));
 		console.log("Loom Memory configured. Full experience capture is enabled unless capture=false was supplied."); return;
 	}
+	if (command === "refresh-token") {
+		// Detached; started when a credential is due. Prints nothing (no token, ever).
+		// Lock wait, Loom's answer and its body are each bounded (20 + 8 + 15 s); this
+		// process never outlives a minute, even if a socket would keep it open.
+		setTimeout(() => process.exit(1), 60_000).unref();
+		const at = process.argv.indexOf("--rejected");
+		const ok = await refreshStored(dataHome(), at > 0 ? process.argv[at + 1] : undefined, fetch, 20_000).then(() => true, () => false);
+		process.exit(ok ? 0 : 1);
+	}
 	if (!["hook", "mcp", "mcp-worker", "flush", "status"].includes(command ?? "")) {
 		console.log("Usage: node cli.js configure < config.json | mcp | hook | flush | status"); return;
 	}
 	if (command === "mcp") {
-		const supervisor = createSupervisedServer(fileURLToPath(import.meta.url));
+		const supervisor = createSupervisedServer(CLI_PATH);
 		const shutdown = () => { void supervisor.close().finally(() => process.exit(0)); };
 		// The SDK's stdio transport does not close itself on stdin EOF. Without
 		// this, the heartbeat keeps an orphaned supervisor and worker alive.
@@ -66,6 +79,9 @@ async function main(): Promise<void> {
 		return;
 	}
 	const input = command === "hook" ? await stdin() as Record<string, unknown> : undefined;
+	// A hook waits for a due refresh only until 4 seconds after it started, leaving
+	// recall's own 6 within the host's 12. The detached refresh saves its result anyway.
+	if (input) refreshPolicy.deadline = Date.now() - process.uptime() * 1_000 + 4_000;
 	let config;
 	try { config = await readConfig(); }
 	catch (error) {
@@ -104,7 +120,7 @@ async function main(): Promise<void> {
 				output = { ...output, ...(systemMessage ? { systemMessage } : {}), hookSpecificOutput: { hookEventName: event, additionalContext: orientation.additionalContext } };
 			}
 			console.log(JSON.stringify(config.oauth?.needsReconnect ? { ...output, ...await connectionHook(input) } : output));
-			if (event === "SessionEnd") startFinalDrain(fileURLToPath(import.meta.url));
+			if (event === "SessionEnd") startFinalDrain(CLI_PATH);
 		} else if (command === "flush") {
 			await runtime.pump(true);
 			console.log(JSON.stringify(await runtime.status()));

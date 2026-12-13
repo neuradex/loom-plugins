@@ -86,6 +86,28 @@ disk until then. Bug-report previews use the same redactor, and a credential pas
 prompt no longer reaches the recall query or the local receipt. Record ids still hash the line
 as read, so re-reading a line does not upload it twice.
 
+Token refresh is built so that a rotated refresh token is never lost or sent twice. Loom
+rotates the refresh token as it answers a refresh, so the process that sends it must live
+until the new one is saved. Hooks (stopped by the host after 12 seconds) and MCP servers
+(stopped at session end) therefore never refresh themselves. A due refresh runs in a detached
+`cli.js refresh-token` process, which the host does not stop. The caller only waits for the
+saved result: a hook until 4 seconds after it started, other callers up to 10 seconds.
+Otherwise the credential counts as temporarily unavailable, and queued experiences stay
+queued.
+- Every wait in that process is bounded: 20 seconds for the lock, 8 for Loom to answer and
+  15 to read the answer. A watchdog ends the process after a minute.
+- The auth lock records its owner. It is released only by the acquisition that took it. It
+  is never broken while its owner process is alive. Only the one process holding an
+  exclusive eviction ticket for that very owner removes it once the owner is gone (a lock
+  with no owner recorded, as earlier versions make, after 30 seconds).
+- A refusal marks the sign-in to need reconnecting only if the stored credentials are still
+  the ones Loom refused. A new token is saved only over the credential that was sent, even
+  when the retired-credential list cannot be written.
+- A token Loom issues for less than the refresh margin (60 seconds) is used, not refreshed
+  again at once.
+- An API request and its one retry after a 401 share one time bound, so a recall stays
+  within its 6 seconds.
+
 The plugin keeps the host MCP connection in a supervisor and runs capture/tools
 in a replaceable worker. Requests have a 30-second response deadline; an independent
 status probe detects idle stalls, and a 60-second collection watchdog ends a stuck

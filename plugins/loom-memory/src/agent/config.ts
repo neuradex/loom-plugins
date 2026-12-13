@@ -59,7 +59,10 @@ export async function readConfig(home = dataHome()): Promise<Config> {
 export async function saveConfig(value: unknown, home = dataHome()): Promise<void> {
 	const config = validateConfig(value);
 	await mkdir(home, { recursive: true, mode: 0o700 });
-	await retireCredentials(home, config);
+	// The new configuration is saved even if the retired list cannot be: a rotated
+	// refresh token that is not saved is lost for good, while the list only extends
+	// scrubbing of values that are no longer live.
+	await retireCredentials(home, config).catch(() => {});
 	await atomicJson(join(home, "config.json"), config);
 }
 
