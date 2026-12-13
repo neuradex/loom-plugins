@@ -180,6 +180,29 @@ describe("working board: landing", () => {
 		await deliverBoard(store, fetcher);
 		expect(requests.filter((request) => request.path === "/ingest/inquiries")).toHaveLength(1);
 	});
+	it("scrubs credentials from what the model wrote before the row leaves the machine", async () => {
+		const { store, fetcher, requests } = fixture();
+		const secret = "eyJhbGciOiJSUzI1NiJ9.c2VjcmV0LXZhbHVl.c2lnbmF0dXJlLXZhbHVl";
+		openInquiry(store, "host-session", `Why does the call send Authorization: Bearer ${secret} twice?`, `refresh_token=${secret}`);
+		closeInquiry(store, "host-session", "q1", { answer: `It reads "accessToken": "${secret}" from config.json.` });
+		await deliverBoard(store, fetcher);
+		const [landed] = requests.filter((request) => request.path === "/ingest/inquiries");
+		expect(JSON.stringify(landed!.body)).not.toContain(secret);
+		expect(landed!.body.question).toContain("[REDACTED]");
+		expect(landed!.body.answer).toContain("[REDACTED]");
+		expect(store.db.prepare("SELECT title FROM inquiries").get()).toMatchObject({ title: expect.stringContaining(secret) });
+	});
+	it("keeps a scrubbed field within the server's limit when [REDACTED] is longer than the value", async () => {
+		const { store, fetcher, requests } = fixture();
+		const why = `${"w".repeat(1_974)} "accessToken": "abcd1234"`;
+		expect(why.length).toBeLessThanOrEqual(2_000);
+		openInquiry(store, "host-session", "q", why);
+		await deliverBoard(store, fetcher);
+		const [landed] = requests.filter((request) => request.path === "/ingest/inquiries");
+		expect(landed!.body.why).toContain("w".repeat(1_974));
+		expect(landed!.body.why).not.toContain("abcd1234");
+		expect(landed!.body.why.length).toBeLessThanOrEqual(2_000);
+	});
 	it("backs off instead of hammering when the graph is unavailable", async () => {
 		const { store, fetcher, requests } = fixture();
 		openInquiry(store, "host-session", "q");

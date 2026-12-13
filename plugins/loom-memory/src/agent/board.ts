@@ -31,6 +31,8 @@ export const AUTO_GROUNDED_MAX = 8;
  * than none, so grounding is never guessed from an older acknowledgement. */
 export const LANDING_GROUNDING_WAIT_MS = 60_000;
 const SERVER_ANSWER_MAX = 32_000;
+/** The server's limit on question and why. */
+const SERVER_TEXT_MAX = 2_000;
 
 export type InquiryState = "open" | "resolved" | "abandoned";
 export interface Inquiry {
@@ -115,7 +117,7 @@ export function openInquiry(store: Store, session: string, question: string, why
 		const here = currentFile(store, session);
 		const anchors = here ? [`file:${here}`] : [];
 		store.db.prepare(`INSERT INTO inquiries(session,id,title,why,anchors,opened_at,opened_seq) VALUES (?,?,?,?,?,?,?)`)
-			.run(session, id, gist(question, TITLE_MAX), why?.trim() ? gist(why, 2000) : null, JSON.stringify(anchors), Date.now(), touchSeq(store, session));
+			.run(session, id, gist(question, TITLE_MAX), why?.trim() ? gist(why, SERVER_TEXT_MAX) : null, JSON.stringify(anchors), Date.now(), touchSeq(store, session));
 		return getInquiry(store, session, id)!;
 	});
 }
@@ -261,12 +263,17 @@ export async function deliverBoard(store: Store, fetcher = fetch): Promise<void>
 		if (queued && Date.now() < eventAt + LANDING_GROUNDING_WAIT_MS) continue;
 		const grounding = store.get<Grounding | null>(groundingKey(item.session), null);
 		const groundedBy = grounding && grounding.at <= eventAt ? [grounding.id] : [];
-		const anchors = normalizeAnchors(item.state === "open" ? item.anchors : [...item.grounded, ...item.anchors]);
+		// The model writes these fields itself; like captured records, they leave the
+		// machine only after the plugin's own credentials are scrubbed. "[REDACTED]" can
+		// be longer than the value it replaces, so the server's limits apply again after.
+		const redactor = store.redactor();
+		const scrub = (text: string, max: number) => redactor.text(text).slice(0, max);
+		const anchors = normalizeAnchors((item.state === "open" ? item.anchors : [...item.grounded, ...item.anchors]).map((anchor) => redactor.text(anchor)));
 		const body = {
-			question: item.title, status: item.state,
+			question: scrub(item.title, SERVER_TEXT_MAX), status: item.state,
 			...(item.ref ? { id: item.ref } : {}),
-			...(item.why ? { why: item.why } : {}),
-			...(item.answer ? { answer: item.answer } : {}),
+			...(item.why ? { why: scrub(item.why, SERVER_TEXT_MAX) } : {}),
+			...(item.answer ? { answer: scrub(item.answer, SERVER_ANSWER_MAX) } : {}),
 			...(anchors.length ? { anchors } : {}),
 			...(groundedBy.length ? { grounded_by: groundedBy } : {}),
 			// Open and close must differ; the same key would hand the close the open's idempotent reply.

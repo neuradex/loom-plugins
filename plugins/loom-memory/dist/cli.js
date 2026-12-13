@@ -33763,6 +33763,7 @@ var MAX_ANCHORS = 16;
 var AUTO_GROUNDED_MAX = 8;
 var LANDING_GROUNDING_WAIT_MS = 6e4;
 var SERVER_ANSWER_MAX = 32e3;
+var SERVER_TEXT_MAX = 2e3;
 var rowToInquiry = (row) => ({
   ...row,
   grounded: JSON.parse(String(row.grounded ?? "[]")),
@@ -33827,7 +33828,7 @@ function openInquiry(store, session, question, why) {
     const id = `q${count + 1}`;
     const here = currentFile(store, session);
     const anchors = here ? [`file:${here}`] : [];
-    store.db.prepare(`INSERT INTO inquiries(session,id,title,why,anchors,opened_at,opened_seq) VALUES (?,?,?,?,?,?,?)`).run(session, id, gist(question, TITLE_MAX), why?.trim() ? gist(why, 2e3) : null, JSON.stringify(anchors), Date.now(), touchSeq(store, session));
+    store.db.prepare(`INSERT INTO inquiries(session,id,title,why,anchors,opened_at,opened_seq) VALUES (?,?,?,?,?,?,?)`).run(session, id, gist(question, TITLE_MAX), why?.trim() ? gist(why, SERVER_TEXT_MAX) : null, JSON.stringify(anchors), Date.now(), touchSeq(store, session));
     return getInquiry(store, session, id);
   });
 }
@@ -33945,13 +33946,15 @@ async function deliverBoard(store, fetcher = fetch) {
     if (queued && Date.now() < eventAt + LANDING_GROUNDING_WAIT_MS) continue;
     const grounding = store.get(groundingKey(item.session), null);
     const groundedBy = grounding && grounding.at <= eventAt ? [grounding.id] : [];
-    const anchors = normalizeAnchors(item.state === "open" ? item.anchors : [...item.grounded, ...item.anchors]);
+    const redactor = store.redactor();
+    const scrub2 = (text, max) => redactor.text(text).slice(0, max);
+    const anchors = normalizeAnchors((item.state === "open" ? item.anchors : [...item.grounded, ...item.anchors]).map((anchor) => redactor.text(anchor)));
     const body = {
-      question: item.title,
+      question: scrub2(item.title, SERVER_TEXT_MAX),
       status: item.state,
       ...item.ref ? { id: item.ref } : {},
-      ...item.why ? { why: item.why } : {},
-      ...item.answer ? { answer: item.answer } : {},
+      ...item.why ? { why: scrub2(item.why, SERVER_TEXT_MAX) } : {},
+      ...item.answer ? { answer: scrub2(item.answer, SERVER_ANSWER_MAX) } : {},
       ...anchors.length ? { anchors } : {},
       ...groundedBy.length ? { grounded_by: groundedBy } : {},
       // Open and close must differ; the same key would hand the close the open's idempotent reply.
