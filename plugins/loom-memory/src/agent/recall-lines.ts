@@ -1,3 +1,5 @@
+import { speakerName } from "./speaker.js";
+
 /** Compact recall cards — what the prompt hook injects per candidate.
  *
  * The server's candidate lines are full renders: a topic carries its tag list and
@@ -15,11 +17,20 @@ type Kind = "knowledge" | "topic" | "episode";
 const PREFIX: Record<Kind, string> = { knowledge: "kn", topic: "tp", episode: "ep" };
 const SPOKEN_TYPES = new Set(["text", "input_text", "output_text"]);
 
+const NAMED: Record<string, string> = { lt: "<", gt: ">", quot: "\"", apos: "'", amp: "&" };
+/** One pass, so `&amp;lt;` stays `&lt;`. Numeric references are decoded when they
+ * name a valid code point; anything else is left as written. */
 function unescapeXml(s: string): string {
-	return s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+	return s.replace(/&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-fA-F]+);/g, (whole, ref: string) => {
+		if (!ref.startsWith("#")) return NAMED[ref]!;
+		const code = ref[1] === "x" ? Number.parseInt(ref.slice(2), 16) : Number.parseInt(ref.slice(1), 10);
+		const valid = code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff);
+		return valid ? String.fromCodePoint(code) : whole;
+	});
 }
+/** The attribute called exactly `name`: `data-label="…"` is not `label`. */
 function attr(attrs: string, name: string): string | undefined {
-	return new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1];
+	return new RegExp(`(?:^|\\s)${name}="([^"]*)"`).exec(attrs)?.[1];
 }
 function squash(s: string): string { return s.replace(/\s+/g, " ").trim(); }
 function snippet(s: string, max: number): string {
@@ -77,7 +88,7 @@ export function compactCandidateLine(line: string, snippetChars = RECALL_SNIPPET
 	// Who said it, when the server names the speaker: `金潤洙 [participant]`, the same
 	// form read_session prints. Without a label the role stays as before.
 	const role = attr(attrs, "role");
-	const label = squash(unescapeXml(attr(attrs, "label") ?? ""));
+	const label = speakerName(unescapeXml(attr(attrs, "label") ?? ""));
 	const speaker = label ? `${label} [${role ?? "unknown"}]` : role;
 	return { ref, line: `${[ref, kind, speaker, date].filter(Boolean).join(" ")} · ${snippet(text, snippetChars)}` };
 }

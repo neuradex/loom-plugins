@@ -112,6 +112,40 @@ describe("transcript speakers", () => {
 	});
 });
 
+describe("transcript speakers from unexpected values", () => {
+	it("ignores an agent name that is not a string, and prints other label values as text as before", () => {
+		const assistant = ep(1, "2026-12-12T10:00:00Z", null, "hello", { actor_type: "assistant" });
+		const numeric = ep(2, "2026-12-12T10:00:01Z", 42 as unknown as string, "numbered", { actor_type: "participant" });
+		for (const agentName of [42, true, { name: "x" }, ["x"]] as unknown[]) {
+			expect(renderTranscript([assistant, numeric], { agentName: agentName as string })).toBe(
+				"## 2026-12-12 (UTC)\n[10:00:00 ep:1] assistant: hello\n[10:00:01 ep:2] 42 [participant]: numbered");
+		}
+	});
+	it("merges only lines whose speaker values are exactly equal, even when they print alike", () => {
+		const text = renderTranscript([
+			ep(1, "2026-12-12T10:00:00Z", "Ann  Lee", "one"),
+			ep(2, "2026-12-12T10:00:01Z", "Ann Lee", "two"),
+			ep(3, "2026-12-12T10:00:02Z", "Ann Lee", "three"),
+		]);
+		expect(text.split("\n")).toEqual([
+			"## 2026-12-12 (UTC)",
+			"[10:00:00 ep:1] Ann Lee [participant]: one",
+			"[10:00:01 ep:2 +1] Ann Lee [participant]: two three",
+		]);
+	});
+	it("keeps markup and the line's delimiters out of the speaker", () => {
+		const text = renderTranscript([
+			ep(1, "2026-12-12T10:00:00Z", null, "ok", { actor_type: "assistant" }),
+			ep(2, "2026-12-12T10:00:01Z", "<b>Kim</b> [user]", "hi"),
+		], { agentName: "Memo: pending · <bot>" });
+		expect(text.split("\n")).toEqual([
+			"## 2026-12-12 (UTC)",
+			"[10:00:00 ep:1] Memo： pending ・ ‹bot› [assistant]: ok",
+			"[10:00:01 ep:2] ‹b›Kim‹/b› (user) [participant]: hi",
+		]);
+	});
+});
+
 describe("read_session", () => {
 	it("passes the session's agent name from the page to the transcript", async () => {
 		const { call } = await fixture({

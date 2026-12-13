@@ -23,6 +23,7 @@
  * importer's, not the speaker's, so printing it would put the wrong role on the line.
  */
 import type { MemorySessionEpisode } from "../memory.js";
+import { speakerName } from "./speaker.js";
 
 /** Shown in place of a line whose text belongs to another member's personal graph. */
 export const WITHHELD_TEXT = "(text not visible to you)";
@@ -35,6 +36,9 @@ interface Line {
 	ref: string;
 	extra: number;
 	speaker: string;
+	/** The raw values the speaker was printed from: lines merge only when these match
+	 * exactly, so two labels that print alike ("Ann  Lee", "Ann Lee") stay apart. */
+	key: string;
 	texts: string[];
 	mergeable: boolean;
 }
@@ -44,17 +48,28 @@ export interface TranscriptOptions {
 	agentName?: string | null | undefined;
 }
 
-/** A label is one line of plain text: no line breaks, no runs of spaces. */
-function cleanLabel(label: string | null | undefined): string | null {
-	const text = label ? oneLine(label) : "";
-	return text || null;
+/** An episode's own label. The API sends a string or null; any other truthy value
+ * is printed as text, as the renderer always did, rather than failing the page. */
+function ownLabel(label: unknown): string | null {
+	if (!label) return null;
+	return speakerName(typeof label === "string" ? label : String(label));
+}
+
+/** The session's agent name counts only when it is a string. */
+function agentLabel(name: unknown): string | null {
+	return typeof name === "string" ? speakerName(name) : null;
 }
 
 function speakerOf(ep: MemorySessionEpisode, options: TranscriptOptions): string {
 	if (ep.withheld) return WITHHELD_SPEAKER;
 	const role = ep.actor_type ?? "unknown";
-	const label = cleanLabel(ep.actor_label) ?? (role === "assistant" ? cleanLabel(options.agentName) : null);
+	const label = ownLabel(ep.actor_label) ?? (role === "assistant" ? agentLabel(options.agentName) : null);
 	return label ? `${label} [${role}]` : role;
+}
+
+function speakerKey(ep: MemorySessionEpisode): string {
+	const value = (v: unknown) => v === null || v === undefined ? "-" : `${typeof v}:${String(v)}`;
+	return `${value(ep.actor_type)}|${value(ep.actor_label)}`;
 }
 
 function splitTs(ts: string): { date: string; time: string } {
@@ -73,14 +88,15 @@ export function mergeTurns(episodes: readonly MemorySessionEpisode[], options: T
 	for (const ep of episodes) {
 		const { date, time } = splitTs(ep.ts);
 		const speaker = speakerOf(ep, options);
+		const key = speakerKey(ep);
 		const mergeable = !ep.withheld;
 		const text = ep.withheld ? WITHHELD_TEXT : oneLine(ep.content);
 		const prev = lines.at(-1);
-		if (prev && prev.mergeable && mergeable && prev.speaker === speaker && prev.date === date) {
+		if (prev && prev.mergeable && mergeable && prev.key === key && prev.date === date) {
 			lines[lines.length - 1] = { ...prev, extra: prev.extra + 1, texts: [...prev.texts, text] };
 			continue;
 		}
-		lines.push({ date, time, ref: ep.ref, extra: 0, speaker, texts: [text], mergeable });
+		lines.push({ date, time, ref: ep.ref, extra: 0, speaker, key, texts: [text], mergeable });
 	}
 	return lines;
 }

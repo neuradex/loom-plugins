@@ -61,6 +61,18 @@ describe("compact recall cards", () => {
 		expect(compactCandidateLine(labelled('role="participant" label=" "', "hello"))!.line).toBe("ep:7 episode participant 2026-12-12 · hello");
 		expect(compactCandidateLine(labelled('label="Ann"', "hello"))!.line).toBe("ep:7 episode Ann [unknown] 2026-12-12 · hello");
 	});
+	it("reads only the attribute called label, and decodes numeric character references in it", () => {
+		const line = (attrs: string) => `<episode id="8" role="participant" ${attrs} date="2026-12-12">\nhi\n</episode>`;
+		expect(compactCandidateLine(line('data-label="Unrelated"'))!.line).toBe("ep:8 episode participant 2026-12-12 · hi");
+		expect(compactCandidateLine(line('data-label="Unrelated" label="Ann"'))!.line).toBe("ep:8 episode Ann [participant] 2026-12-12 · hi");
+		expect(compactCandidateLine(line('label="&#37329;&#x6F64;&#27929; &amp;lt;x&amp;gt;"'))!.line).toBe("ep:8 episode 金潤洙 &lt;x&gt; [participant] 2026-12-12 · hi");
+		// A reference that names no character is left as written.
+		expect(compactCandidateLine(line('label="A&#xD800;B&#99999999;"'))!.line).toBe("ep:8 episode A&#xD800;B&#99999999; [participant] 2026-12-12 · hi");
+	});
+	it("keeps markup and the card's delimiters out of a speaker label", () => {
+		const line = `<episode id="9" role="participant" label="&lt;note&gt; Memo: pending [x] · y" date="2026-12-12">\nhi\n</episode>`;
+		expect(compactCandidateLine(line)!.line).toBe("ep:9 episode ‹note› Memo： pending (x) ・ y [participant] 2026-12-12 · hi");
+	});
 	it("drops machine records that carry no spoken text", () => {
 		expect(compactCandidateLine(hookObservation(119244))).toBeNull();
 		expect(compactCandidateLine(toolResult(5))).toBeNull();
