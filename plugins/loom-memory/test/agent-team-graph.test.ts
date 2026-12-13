@@ -142,6 +142,40 @@ describe("a directory whose sessions went to two graphs", () => {
 		expect(status.selection.graphs).toEqual(["neuradex", "personal"]);
 		expect(status.graphs.map(g => g.graph).sort()).toEqual(["neuradex", "personal"]);
 	});
+	it("labels a null-graph session personal and shows the personal database, also when config.json names a graph", async () => {
+		// Legacy enrollment: config.json carries graph acme, so the enrollment store is acme's,
+		// while a session bound to no graph writes to the personal database.
+		const home = scratch(); await saveConfig({ token: "fixture", url: "http://127.0.0.1:9", graph: "acme" }, home);
+		const runtime = createRuntime(home, (async () => Response.json({ ok: true })) as typeof fetch); cleanup.push(() => runtime.close());
+		const base = await runtime.routing.base();
+		expect(base.config.graph).toBe("acme");
+		const insert = base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)");
+		insert.run("personal-session", home, null, null);
+		insert.run("team-session", home, null, "neuradex");
+		base.set("recall", { status: "unavailable", failures: 99 });
+		const personal = (await runtime.routing.select({ session: "personal-session" })).store;
+		expect(personal).not.toBe(base);
+		personal.set("recall", { status: "ok", failures: 0, lastSuccessAt: 5 });
+		const status = await runtime.status({ cwd: home }) as { graphs: Array<{ graph: string; recall?: unknown }> };
+		const byGraph = Object.fromEntries(status.graphs.map(g => [g.graph, g.recall]));
+		expect(Object.keys(byGraph).sort()).toEqual(["neuradex", "personal"]);
+		expect(byGraph.personal).toMatchObject({ status: "ok", lastSuccessAt: 5 });
+	});
+	it("reports a damaged personal database instead of showing the enrollment store under personal", async () => {
+		const home = scratch(); await saveConfig({ token: "fixture", url: "http://127.0.0.1:9", graph: "acme" }, home);
+		const config = await readConfig(home);
+		const damaged = join(home, "accounts", accountKey({ ...config, graph: undefined }));
+		mkdirSync(damaged, { recursive: true }); writeFileSync(join(damaged, "capture.sqlite"), "not a database");
+		const runtime = createRuntime(home, (async () => Response.json({ ok: true })) as typeof fetch); cleanup.push(() => runtime.close());
+		const base = await runtime.routing.base();
+		const insert = base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)");
+		insert.run("personal-session", home, null, null);
+		insert.run("team-session", home, null, "neuradex");
+		const status = await runtime.status({ cwd: home }) as { graphs: Array<{ graph: string; error?: string; recall?: unknown }> };
+		const personal = status.graphs.find(g => g.graph === "personal")!;
+		expect(personal.error).toContain("could not be opened");
+		expect(personal.recall).toBeUndefined();
+	});
 	it("keeps the selection and graphs when the account must reconnect", async () => {
 		const { home, call } = await mixed({ refreshToken: "r", expiresAt: Date.now() + 3_600_000, needsReconnect: true });
 		const { body } = await call("memory_status", { cwd: home });

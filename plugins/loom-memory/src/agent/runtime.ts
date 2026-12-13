@@ -82,7 +82,7 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 		const project = error.detail.project;
 		// Only the graphs this directory's sessions use: other projects' graphs are not its
 		// state and are not opened. A graph whose database fails is reported, not fatal.
-		const all = (await routing.only(graphs)).map(({ graph, store, error }) => {
+		const all = (await routing.only(error.detail.bindings ?? [])).map(({ graph, store, error }) => {
 			if (!store) return { graph, error };
 			try { return { graph, ...store.status() }; }
 			catch { return { graph, error: "This graph's local database could not be read." }; }

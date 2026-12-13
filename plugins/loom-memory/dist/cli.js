@@ -34444,13 +34444,15 @@ var Routing = class {
     const rows = base.db.prepare("SELECT graph FROM project_sessions UNION SELECT NULLIF(graph,'') graph FROM project_graphs").all();
     return [.../* @__PURE__ */ new Set([base, ...rows.map((row) => this.open({ ...base.config, graph: row.graph ?? void 0 }))])];
   }
-  /** The stores of the named graphs only ("personal" is the account's own), so a
-   * damaged database of another graph is never opened. */
-  async only(graphs2) {
+  /** The stores of these session bindings only, opened exactly as select() opens a
+   * binding: null is no graph header (personal), which is not the enrollment store
+   * when config.json names a graph. A damaged database of another graph is never opened. */
+  async only(bindings) {
     const base = await this.base();
-    return graphs2.map((graph) => {
+    return bindings.map((binding) => {
+      const graph = binding ?? "personal";
       try {
-        return { graph, store: graph === "personal" ? base : this.open({ ...base.config, graph }) };
+        return { graph, store: this.open({ ...base.config, graph: binding ?? void 0 }) };
       } catch {
         return { graph, error: "This graph's local database could not be opened." };
       }
@@ -34492,7 +34494,11 @@ var Routing = class {
       if (graphs2.size > 1) throw new RoutingError(
         "Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.",
         "ambiguous_cwd",
-        { project, graphs: [...graphs2].map((graph) => graph ?? "personal").sort() }
+        {
+          project,
+          graphs: [...graphs2].map((graph) => graph ?? "personal").sort(),
+          bindings: [...graphs2].sort((a, b) => (a ?? "personal").localeCompare(b ?? "personal"))
+        }
       );
       if (bindings[0]) project.graph = bindings[0].graph;
       return { store: this.open({ ...base.config, graph: bindings[0] || project.file ? project.graph ?? void 0 : base.config.graph }), project };
@@ -42558,6 +42564,7 @@ function createMemoryClient(baseUrl, options = {}) {
         redirect: "error"
       });
     } catch (err) {
+      if (!isFetchFailure(err)) throw err;
       throw transportError(err, "request");
     }
     let text;
@@ -42603,6 +42610,9 @@ var NOT_SENT = {
   ENETUNREACH: "network",
   ENETDOWN: "network"
 };
+function isFetchFailure(err) {
+  return err instanceof TypeError || err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
+}
 function transportError(err, phase) {
   const message2 = err instanceof Error ? err.message : String(err);
   const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
@@ -43764,7 +43774,7 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
     const graphs2 = error51.detail.graphs ?? [];
     const selection = { graphs: graphs2, error: `Sessions in this directory were captured to more than one graph (${graphs2.join(", ")}), so status cannot choose one without the current turn's receipt. The recall and queue of each of these graphs are listed under graphs.` };
     const project = error51.detail.project;
-    const all = (await routing.only(graphs2)).map(({ graph, store, error: error52 }) => {
+    const all = (await routing.only(error51.detail.bindings ?? [])).map(({ graph, store, error: error52 }) => {
       if (!store) return { graph, error: error52 };
       try {
         return { graph, ...store.status() };

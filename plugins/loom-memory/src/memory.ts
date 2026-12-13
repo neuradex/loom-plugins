@@ -194,6 +194,9 @@ export function createMemoryClient(baseUrl: string, options: MemoryClientOptions
 		} catch (err) {
 			// 네트워크·타임아웃은 **거절이 아니다.** 둘을 같은 코드로 뭉개면 클라이언트가
 			// "권한 없음"과 "서버에 못 닿음"을 구분하지 못한다 (0025 의 교훈과 같은 축).
+			// Only fetch's own failures are transport errors; anything else the injected
+			// fetch throws (a caller's deadline before sending) keeps its meaning.
+			if (!isFetchFailure(err)) throw err;
 			throw transportError(err, "request");
 		}
 
@@ -246,6 +249,10 @@ const NOT_SENT: Record<string, "refused" | "dns" | "connect_timeout" | "network"
 	ECONNREFUSED: "refused", ENOTFOUND: "dns", EAI_AGAIN: "dns", UND_ERR_CONNECT_TIMEOUT: "connect_timeout",
 	EHOSTUNREACH: "network", ENETUNREACH: "network", ENETDOWN: "network",
 };
+
+function isFetchFailure(err: unknown): boolean {
+	return err instanceof TypeError || err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
+}
 
 /** Once headers arrived (phase "body"), the request was sent whatever the cause says. */
 function transportError(err: unknown, phase: "request" | "body"): MemoryTransportError {

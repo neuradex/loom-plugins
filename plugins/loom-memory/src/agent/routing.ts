@@ -13,7 +13,7 @@ export class RoutingError extends Error {
 	override name = "RoutingError";
 	/** ambiguous_cwd: the cwd's sessions went to more than one graph (`graphs`, `project`). */
 	constructor(message: string, readonly kind: "receipt_not_found" | "ambiguous_cwd" | "scope_required",
-		readonly detail: { project?: Project; graphs?: string[] } = {}) { super(message); }
+		readonly detail: { project?: Project; graphs?: string[]; bindings?: Array<string | null> } = {}) { super(message); }
 }
 
 export interface Scope { receipt?: string | undefined; cwd?: string | undefined; session?: string | undefined }
@@ -46,12 +46,14 @@ export class Routing {
 		const rows = base.db.prepare("SELECT graph FROM project_sessions UNION SELECT NULLIF(graph,'') graph FROM project_graphs").all();
 		return [...new Set([base, ...rows.map(row => this.open({ ...base.config, graph: (row.graph as string | null) ?? undefined }))])];
 	}
-	/** The stores of the named graphs only ("personal" is the account's own), so a
-	 * damaged database of another graph is never opened. */
-	async only(graphs: readonly string[]): Promise<Array<{ graph: string; store?: Store; error?: string }>> {
+	/** The stores of these session bindings only, opened exactly as select() opens a
+	 * binding: null is no graph header (personal), which is not the enrollment store
+	 * when config.json names a graph. A damaged database of another graph is never opened. */
+	async only(bindings: ReadonlyArray<string | null>): Promise<Array<{ graph: string; store?: Store; error?: string }>> {
 		const base = await this.base();
-		return graphs.map(graph => {
-			try { return { graph, store: graph === "personal" ? base : this.open({ ...base.config, graph }) }; }
+		return bindings.map(binding => {
+			const graph = binding ?? "personal";
+			try { return { graph, store: this.open({ ...base.config, graph: binding ?? undefined }) }; }
 			catch { return { graph, error: "This graph's local database could not be opened." }; }
 		});
 	}
@@ -88,7 +90,8 @@ export class Routing {
 			const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=?").all(project.cwd) as unknown as Binding[];
 			const graphs = new Set(bindings.map(binding => binding.graph));
 			if (graphs.size > 1) throw new RoutingError("Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.", "ambiguous_cwd",
-				{ project, graphs: [...graphs].map(graph => graph ?? "personal").sort() });
+				{ project, graphs: [...graphs].map(graph => graph ?? "personal").sort(),
+					bindings: [...graphs].sort((a, b) => (a ?? "personal").localeCompare(b ?? "personal")) });
 			if (bindings[0]) project.graph = bindings[0].graph;
 			return { store: this.open({ ...base.config, graph: bindings[0] || project.file ? project.graph ?? undefined : base.config.graph }), project };
 		}

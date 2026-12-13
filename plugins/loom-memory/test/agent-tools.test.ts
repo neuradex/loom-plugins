@@ -289,7 +289,10 @@ describe("when Loom does not answer", () => {
 		await server.connect(a); await client.connect(b); cleanup.push(() => client.close());
 		const result = await client.callTool({ name: "remember", arguments: { content: "a fact" } });
 		expect(sent).toEqual([]);
-		expect(JSON.stringify(result.content)).toContain("nothing was saved");
+		const text = JSON.stringify(result.content);
+		expect(text).toContain("did not finish this request within 0.2 s");
+		expect(text).not.toContain("connection");
+		expect(text).toContain("nothing was saved");
 	});
 	describe("after a save reached a real HTTP server", () => {
 		async function serve(handler: Parameters<typeof createServer>[1]): Promise<string> {
