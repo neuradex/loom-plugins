@@ -32,11 +32,9 @@ const LIVE_SESSION_MS = 6 * 3_600_000;
  * moved is not live even if it touched files. Board history (inquiries) is not
  * activity: an ended session's questions stay in the ledger. */
 function boardSession(store: Store, receipt: string | undefined): string {
-	if (receipt) {
-		const row = store.db.prepare("SELECT session FROM receipts WHERE id=?").get(receipt);
-		if (!row) throw new Error("This Loom receipt was not found in the current account.");
-		return String(row.session);
-	}
+	// Only the current turn's receipt: an earlier one would bypass the ambiguity
+	// check below and act on another session's board.
+	if (receipt) return active(store, receipt).session;
 	const recent = store.db.prepare(`SELECT session, MAX(at) at FROM (
 	 SELECT session, last_seen at FROM sources WHERE ended=0 AND sealed=0 UNION ALL SELECT session, at FROM touches)
 	 WHERE at>? AND session NOT LIKE '%:agent:%'
@@ -140,7 +138,7 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	// reproduced zero calls in Loom CLI even after the prompt was fixed.
 	server.registerTool("inquiry_open", {
 		description: "Register a question whose answer will take a hunt — a grep, several files, tracing a call path. Open it before you start digging, or the moment you notice you are already digging; if you only realize afterwards, open it then and close it right away with what you found. You are expected to answer it yourself. Closed questions are written to the graph and come back to later sessions, so the next one skips your hunt.",
-		inputSchema: { question: z.string().min(1).max(2000).describe("The question, one self-contained sentence"), why: z.string().max(2000).optional().describe("What it would decide / what you would do differently (optional)"), receipt: receiptArg, cwd: cwdArg },
+		inputSchema: { question: z.string().trim().min(1).max(2000).describe("The question, one self-contained sentence"), why: z.string().max(2000).optional().describe("What it would decide / what you would do differently (optional)"), receipt: receiptArg, cwd: cwdArg },
 		annotations: { readOnlyHint: false, destructiveHint: false },
 	}, async ({ question, why, receipt, cwd }) => run((store) => {
 		const item = openInquiry(store, boardSession(store, receipt), question, why);
@@ -149,7 +147,7 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	server.registerTool("inquiry_close", {
 		description: "Close an open question with what you learned, the moment you learn it. Write the answer for someone who has the question and nothing else — put the path, symbol, or value in it. The files you opened are recorded automatically; pass grounded only to narrow it to what actually settled the question. Use status 'abandoned' if you could not settle it and say what you ruled out.",
 		inputSchema: {
-			id: z.string().min(1).describe("The inquiry id, e.g. q2"), answer: z.string().min(1).max(32_000).describe("What you learned, self-contained"),
+			id: z.string().min(1).describe("The inquiry id, e.g. q2"), answer: z.string().trim().min(1).max(32_000).describe("What you learned, self-contained"),
 			grounded: z.array(z.string().min(1)).max(16).optional().describe("Optional anchors that settled it, e.g. file:<repo path> or sym:<repo path>#<symbol>"),
 			status: z.enum(["resolved", "abandoned"]).optional(), receipt: receiptArg, cwd: cwdArg,
 		},

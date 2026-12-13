@@ -53,7 +53,7 @@ export function createRuntime(home = dataHome(), fetcher = fetch) {
 		async pump(force = false) {
 			if (busy) return;
 			busy = true;
-			try { await captureLock(home, () => routing.recover()); for (const current of await routing.all()) { await drain(current, fetcher, force); await deliverBoard(current, fetcher); await deliverUsage(current, fetcher); } }
+			try { await captureLock(home, () => routing.recover()); for (const current of await routing.all()) { await drain(current, fetcher, force); await deliverUsage(current, fetcher); await deliverBoard(current, fetcher); } }
 			catch (error) { if (!(error instanceof NotConnectedError)) console.error("Loom collector is waiting for recovery; queued experience is retained."); }
 			finally { busy = false; }
 		},

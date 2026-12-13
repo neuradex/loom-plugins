@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { JsonRecord } from "./collector.js";
-import { api, CredentialUnavailableError, DeliveryError } from "./delivery.js";
+import { randomUUID } from "node:crypto";
+import { api, CredentialUnavailableError, deadUploader, DeliveryError } from "./delivery.js";
 import { Store } from "./store.js";
 
 /**
@@ -31,9 +32,15 @@ export const AUTO_GROUNDED_MAX = 8;
  * than none, so grounding is never guessed from an older acknowledgement. */
 export const LANDING_GROUNDING_WAIT_MS = 60_000;
 /** The transcript's timestamp for a user message and the UserPromptSubmit hook's
- * clock can disagree by a moment; a grounding message this much before the turn
- * started still belongs to it. */
+ * clock can disagree by up to this much either way. A message within it of the
+ * turn's start may belong to the turn; one within it of the previous turn's start
+ * may belong to that turn instead, and is never cited. */
 export const TURN_SKEW_MS = 10_000;
+/** One pump lands at most this many board requests, and starts none after the
+ * budget: the MCP worker's 60 s watchdog covers the whole pump, usage and later
+ * graphs included. The backlog continues on the next pump, a second later. */
+export const BOARD_REQUESTS_PER_PUMP = 3;
+export const BOARD_PUMP_BUDGET_MS = 15_000;
 /** Acknowledged user messages kept per session, so a question from an earlier turn
  * whose message was acknowledged in the same batch as a later one still finds its own. */
 const GROUNDING_HISTORY = 16;
@@ -46,8 +53,12 @@ export interface Inquiry {
 	session: string; id: string; title: string; why: string | null; state: InquiryState; answer: string | null;
 	grounded: string[]; anchors: string[]; ref: number | null; opened_at: number; closed_at: number | null;
 	opened_seq: number; landed: string; landing_error: string | null; nudged: number;
-	/** When the turn that opened or closed it began, from UserPromptSubmit; null without hooks. */
-	turn_at: number | null;
+	/** Grounding window floors (exclusive) of the turns that opened and closed it; null without hooks. */
+	open_floor: number | null; close_floor: number | null;
+	/** grounded_by the open landed with (JSON), kept for the close's lineage. */
+	open_grounded: string | null;
+	/** Set before an open is sent: it may have committed even if its reply was lost. */
+	open_attempted: number;
 }
 export interface Todo { title: string; state: "pending" | "active" | "done" }
 export interface BoardSnapshot { todos: Todo[]; inquiries: Inquiry[] }
@@ -118,9 +129,20 @@ function currentFile(store: Store, session: string): string | null {
 }
 
 // ── Ledger ─────────────────────────────────────────────────────────────────────
+interface Turn { at: number; prev: number | null }
 function turnKey(session: string): string { return `turnAt:${session}`; }
-function turnStart(store: Store, session: string): number | null {
-	return store.get<number | null>(turnKey(session), null);
+function currentTurn(store: Store, session: string): Turn | null {
+	const value = store.get<Turn | number | null>(turnKey(session), null);
+	return typeof value === "number" ? { at: value, prev: null } : value;
+}
+/** Messages captured after this time (exclusive) may be the current turn's: at
+ * most TURN_SKEW_MS before its start, and more than TURN_SKEW_MS after the
+ * previous turn's start. Two prompts closer than twice the skew leave no window:
+ * neither message is cited rather than risking the wrong one. */
+function groundingFloor(store: Store, session: string): number | null {
+	const turn = currentTurn(store, session);
+	if (!turn) return null;
+	return Math.max(turn.at - TURN_SKEW_MS - 1, turn.prev === null ? -Infinity : turn.prev + TURN_SKEW_MS);
 }
 export function openInquiry(store: Store, session: string, question: string, why?: string): Inquiry {
 	return store.transaction(() => {
@@ -129,8 +151,14 @@ export function openInquiry(store: Store, session: string, question: string, why
 		// Where the model stands when it asks: the last file it opened, not a symbol it guesses.
 		const here = currentFile(store, session);
 		const anchors = here ? [`file:${here}`] : [];
-		store.db.prepare(`INSERT INTO inquiries(session,id,title,why,anchors,opened_at,opened_seq,turn_at) VALUES (?,?,?,?,?,?,?,?)`)
-			.run(session, id, gist(question, TITLE_MAX), why?.trim() ? gist(why, SERVER_TEXT_MAX) : null, JSON.stringify(anchors), Date.now(), touchSeq(store, session), turnStart(store, session));
+		// Scrub before shortening: a credential cut by the gist is no longer whole
+		// for the redactor to recognize, and its prefix would leave the machine.
+		const redactor = store.redactor();
+		const title = gist(redactor.text(question), TITLE_MAX);
+		if (!title) throw new Error("The question is empty.");
+		const reason = gist(redactor.text(why ?? ""), SERVER_TEXT_MAX);
+		store.db.prepare(`INSERT INTO inquiries(session,id,title,why,anchors,opened_at,opened_seq,open_floor) VALUES (?,?,?,?,?,?,?,?)`)
+			.run(session, id, title, reason || null, JSON.stringify(anchors), Date.now(), touchSeq(store, session), groundingFloor(store, session));
 		return getInquiry(store, session, id)!;
 	});
 }
@@ -143,7 +171,7 @@ export function closeInquiry(store: Store, session: string, id: string, input: {
 		const item = getInquiry(store, session, id);
 		if (!item) return { ok: false, reason: "not_found" };
 		if (item.state !== "open") return { ok: false, reason: "already_closed" };
-		const answer = String(input.answer ?? "").trim();
+		const answer = store.redactor().text(String(input.answer ?? "").trim());
 		if (!answer) return { ok: false, reason: "empty_answer" };
 		// The model's narrowing wins: what was read and what settled the answer differ,
 		// and only the reader knows the latter. Otherwise the files opened after the
@@ -156,8 +184,8 @@ export function closeInquiry(store: Store, session: string, id: string, input: {
 		// A close is a new body: an open landing the server rejected does not stop it,
 		// and it lands as one closed row (ref is still null). The close cites its own
 		// turn's message, so the turn is the close's.
-		store.db.prepare("UPDATE inquiries SET state=?,answer=?,grounded=?,closed_at=?,turn_at=?,landing_error=NULL WHERE session=? AND id=?")
-			.run(input.status === "abandoned" ? "abandoned" : "resolved", answer.slice(0, SERVER_ANSWER_MAX), JSON.stringify(grounded), Date.now(), turnStart(store, session), session, id);
+		store.db.prepare("UPDATE inquiries SET state=?,answer=?,grounded=?,closed_at=?,close_floor=?,landing_error=NULL WHERE session=? AND id=?")
+			.run(input.status === "abandoned" ? "abandoned" : "resolved", answer.slice(0, SERVER_ANSWER_MAX), JSON.stringify(grounded), Date.now(), groundingFloor(store, session), session, id);
 		return { ok: true, item: getInquiry(store, session, id)! };
 	});
 }
@@ -190,15 +218,19 @@ export function mirrorTodos(store: Store, session: string, toolInput: unknown): 
 // 88%, before it 50%. UserPromptSubmit's additionalContext is the winning position.
 const OPEN_TRIGGER = "About to grep or read around to settle something? Open it first: inquiry_open(\"...\") — then dig, and inquiry_close it yourself the moment you know.";
 
+const CLOSE_GUIDANCE = "Close one the moment you learn its answer: inquiry_close(id, answer, grounded). Do not carry an answered question into the next turn.";
+
+/** Rows in order while they fit; never one past the budget. */
 function fill(lines: string[], budget: number): { taken: string[]; dropped: number } {
 	const taken: string[] = []; let used = 0;
 	for (const line of lines) {
-		if (used + line.length > budget && taken.length > 0) break;
+		if (used + line.length + 1 > budget) break;
 		taken.push(line); used += line.length + 1;
 	}
 	return { taken, dropped: lines.length - taken.length };
 }
-/** Pure: the same snapshot renders the same bytes. Null when there is nothing to carry. */
+/** Pure: the same snapshot renders the same bytes. Null when there is nothing to carry.
+ * The whole block, tags and notices included, stays within BUDGET_CHARS. */
 export function renderBoardBlock(snap: BoardSnapshot, opts: { promptOpen?: boolean } = {}): string | null {
 	const openTodos = snap.todos.filter((todo) => todo.state !== "done");
 	const doneCount = snap.todos.length - openTodos.length;
@@ -208,25 +240,32 @@ export function renderBoardBlock(snap: BoardSnapshot, opts: { promptOpen?: boole
 	if (openTodos.length === 0 && open.length === 0 && !promptOpen) return null;
 	const todoLines = openTodos.map((todo) => `  ${todo.state === "active" ? "▸" : " "} ${gist(todo.title, LINE_MAX)}`);
 	const inquiryLines = open.map((item) => `    ${item.id} ${gist(item.title, LINE_MAX)}${item.why ? ` — ${gist(item.why, 60)}` : ""}`);
-	// Questions are the point of the board: reserve their share first, then let todos use the rest.
-	const need = (lines: string[]) => lines.reduce((n, line) => n + line.length + 1, 0);
-	const inquiryReserve = Math.min(need(inquiryLines), Math.floor(BUDGET_CHARS / 2));
-	let spent = 0;
-	const todoSection: string[] = [];
-	if (openTodos.length) {
-		const { taken, dropped } = fill(todoLines, BUDGET_CHARS - inquiryReserve);
-		todoSection.push(`todo ${doneCount}/${snap.todos.length} done`, ...taken);
-		if (dropped) todoSection.push(`    (+${dropped} more)`);
-		spent = need(taken);
-	}
-	const inquirySection: string[] = [];
+	const size = (lines: string[]) => lines.reduce((n, line) => n + line.length + 1, 0);
+	const inquiryHeader = `open inquiries (${open.length})`;
+	const todoHeader = `todo ${doneCount}/${snap.todos.length} done`;
+	const inquiryMore = (dropped: number) => `    (+${dropped} more — inquiry_list)`;
+	const todoMore = (dropped: number) => `    (+${dropped} more)`;
+	// Everything but the rows is fixed; overflow notices are reserved at their longest.
+	const fixed = [BOARD_TAG_OPEN, BOARD_TAG_CLOSE,
+		...(open.length ? [inquiryHeader, CLOSE_GUIDANCE, inquiryMore(open.length)] : []),
+		...(openTodos.length ? [todoHeader, todoMore(openTodos.length)] : []),
+		...(promptOpen ? [OPEN_TRIGGER] : [])];
+	const room = BUDGET_CHARS - size(fixed);
+	// Questions are the point of the board: they get at least half the room, and
+	// whatever the todos leave.
+	const inquiryRoom = Math.min(size(inquiryLines), Math.max(Math.floor(room / 2), room - size(todoLines)));
+	const inquiries = fill(inquiryLines, inquiryRoom);
+	const todos = fill(todoLines, room - size(inquiries.taken));
+	const sections: string[] = [];
 	if (open.length) {
-		const { taken, dropped } = fill(inquiryLines, BUDGET_CHARS - spent);
-		inquirySection.push(`open inquiries (${open.length})`, ...taken);
-		if (dropped) inquirySection.push(`    (+${dropped} more — inquiry_list)`);
-		inquirySection.push("Close one the moment you learn its answer: inquiry_close(id, answer, grounded). Do not carry an answered question into the next turn.");
+		sections.push(inquiryHeader, ...inquiries.taken);
+		if (inquiries.dropped) sections.push(inquiryMore(inquiries.dropped));
+		sections.push(CLOSE_GUIDANCE);
 	}
-	const sections = [...inquirySection, ...todoSection];
+	if (openTodos.length) {
+		sections.push(todoHeader, ...todos.taken);
+		if (todos.dropped) sections.push(todoMore(todos.dropped));
+	}
 	if (promptOpen) sections.push(OPEN_TRIGGER);
 	return [BOARD_TAG_OPEN, ...sections, BOARD_TAG_CLOSE].join("\n");
 }
@@ -254,7 +293,7 @@ export function boardHook(store: Store, input: JsonRecord): BoardHookOutput {
 	if (event === "PreToolUse") recordTouch(store, session, input.tool_name, input.tool_input, input.cwd);
 	if (event === "PostToolUse" && input.tool_name === "TodoWrite") mirrorTodos(store, session, input.tool_input);
 	if (event === "UserPromptSubmit") {
-		store.set(turnKey(session), Date.now());
+		store.set(turnKey(session), { at: Date.now(), prev: currentTurn(store, session)?.at ?? null } satisfies Turn);
 		const block = renderBoardBlock(snapshot(store, session), { promptOpen: touchSeq(store, session) > 0 });
 		return block ? { context: block } : {};
 	}
@@ -314,59 +353,141 @@ export function rememberGrounding(store: Store, rows: Array<{ id: string; body: 
 	}
 }
 
-/** The user message that began the turn: the latest acknowledged one between the
- * turn's start and the event. None when the turn is unknown or its message is not
- * acknowledged yet; a wrong turn's message is worse than none. */
-function groundingFor(store: Store, item: Inquiry, eventAt: number): number[] {
-	if (item.turn_at === null || item.turn_at === undefined) return [];
-	const from = item.turn_at - TURN_SKEW_MS;
-	const match = store.get<Grounding[]>(groundingKey(item.session), [])
-		.filter((candidate) => candidate.at >= from && candidate.at <= eventAt).at(-1);
+/** The user message that began a turn: the latest acknowledged one after the turn's
+ * floor and no later than the event. None when the turn is unknown or its message
+ * is not acknowledged yet; a wrong turn's message is worse than none. */
+function groundingFor(store: Store, session: string, floor: number | null, eventAt: number): number[] {
+	if (floor === null || floor === undefined) return [];
+	const match = store.get<Grounding[]>(groundingKey(session), [])
+		.filter((candidate) => candidate.at > floor && candidate.at <= eventAt).at(-1);
 	return match ? [match.id] : [];
 }
+function openGrounding(store: Store, item: Inquiry): number[] {
+	return item.open_grounded ? JSON.parse(item.open_grounded) as number[] : groundingFor(store, item.session, item.open_floor, item.opened_at);
+}
+
+const BOARD_LEASE = "boardUploader";
+/** One board uploader across processes (MCP workers, the detached SessionEnd flush),
+ * like the episode uploader's lease: two would race an open against its close. */
+function claimBoardLease(store: Store): string | null {
+	const owner = randomUUID();
+	return store.transaction(() => {
+		const lease = store.get<{ owner: string; until: number; pid?: number }>(BOARD_LEASE, { owner: "", until: 0 });
+		if (lease.until > Date.now() && !deadUploader(lease.pid)) return null;
+		store.set(BOARD_LEASE, { owner, until: Date.now() + 60_000, pid: process.pid });
+		return owner;
+	});
+}
+function releaseBoardLease(store: Store, owner: string): void {
+	store.transaction(() => { if (store.get(BOARD_LEASE, { owner: "" }).owner === owner) store.set(BOARD_LEASE, { owner: "", until: 0 }); });
+}
+
+/** A request the server rejects outright will be rejected again. */
+const rejected = (error: unknown) => error instanceof DeliveryError && [400, 404, 413, 422].includes(error.status);
 
 /** Opened questions land once as `open`; a close updates the same row. Sending a
  * second insert would split one question into an open row and a closed row, and
  * the open-inquiry channel would hold an answered question forever. */
-export async function deliverBoard(store: Store, fetcher = fetch): Promise<void> {
+export async function deliverBoard(store: Store, fetcher = fetch, limits = { requests: BOARD_REQUESTS_PER_PUMP, budgetMs: BOARD_PUMP_BUDGET_MS }): Promise<void> {
 	if (store.get("boardRetryAt", 0) > Date.now()) return;
+	const owner = claimBoardLease(store);
+	if (!owner) return;
+	try { await landPending(store, fetcher, limits); }
+	finally { releaseBoardLease(store, owner); }
+}
+
+async function landPending(store: Store, fetcher: typeof fetch, limits: { requests: number; budgetMs: number }): Promise<void> {
+	const started = Date.now(); let sent = 0;
+	const canSend = () => sent < limits.requests && Date.now() - started < limits.budgetMs;
+	const send = (body: JsonRecord) => { sent++; return api<{ ok?: boolean; id?: number }>(store, "/ingest/inquiries", body, fetcher); };
+	const acknowledged = (result: { ok?: boolean; id?: number }): number => {
+		if (!result?.ok || typeof result.id !== "number") throw new Error("Loom did not acknowledge the inquiry.");
+		return result.id;
+	};
+	const backOff = (error: unknown) => {
+		const denied = error instanceof CredentialUnavailableError || error instanceof DeliveryError && [401, 403].includes(error.status);
+		store.set("boardRetryAt", Date.now() + (denied ? 300_000 : Math.max(15_000, error instanceof DeliveryError ? error.retryAfterMs : 0)));
+	};
+	const where = "WHERE session=? AND id=?";
 	const pending = (store.db.prepare("SELECT * FROM inquiries WHERE landed<>state AND landing_error IS NULL ORDER BY opened_at, closed_at").all() as Row[]).map(rowToInquiry);
 	for (const item of pending) {
-		const eventAt = item.state === "open" ? item.opened_at : item.closed_at ?? item.opened_at;
-		const queued = store.db.prepare("SELECT 1 FROM outbox WHERE segment IN (SELECT segment FROM sources WHERE session=?) LIMIT 1").get(item.session);
+		if (!canSend()) return;
+		const closing = item.state !== "open";
+		const eventAt = closing ? item.closed_at ?? item.opened_at : item.opened_at;
+		// Episodes of this session still queued, in any of its segments (a source moves
+		// to a new segment while an older one drains): the grounding message may be
+		// among them. Wait for them, but not past the window.
+		const queued = store.db.prepare(`SELECT 1 FROM outbox WHERE segment IN
+		 (SELECT segments.id FROM segments JOIN sources ON sources.id=segments.source WHERE sources.session=?) LIMIT 1`).get(item.session);
 		if (queued && Date.now() < eventAt + LANDING_GROUNDING_WAIT_MS) continue;
-		const groundedBy = groundingFor(store, item, eventAt);
-		// The model writes these fields itself; like captured records, they leave the
-		// machine only after the plugin's own credentials are scrubbed. "[REDACTED]" can
-		// be longer than the value it replaces, so the server's limits apply again after.
+		// The fields were scrubbed when written; scrub again for credentials learned
+		// since. "[REDACTED]" can be longer than what it replaces, so cut to the
+		// server's limits after.
 		const redactor = store.redactor();
 		const scrub = (text: string, max: number) => redactor.text(text).slice(0, max);
-		const anchors = normalizeAnchors((item.state === "open" ? item.anchors : [...item.grounded, ...item.anchors]).map((anchor) => redactor.text(anchor)));
-		const body = {
-			question: scrub(item.title, SERVER_TEXT_MAX), status: item.state,
-			...(item.ref ? { id: item.ref } : {}),
+		const common = {
+			question: scrub(item.title, SERVER_TEXT_MAX),
 			...(item.why ? { why: scrub(item.why, SERVER_TEXT_MAX) } : {}),
-			...(item.answer ? { answer: scrub(item.answer, SERVER_ANSWER_MAX) } : {}),
-			...(anchors.length ? { anchors } : {}),
-			...(groundedBy.length ? { grounded_by: groundedBy } : {}),
-			// Open and close must differ; the same key would hand the close the open's idempotent reply.
-			idempotency_key: `inquiry:${item.session}:${item.id}:${item.opened_at}:${item.state === "open" ? "open" : "close"}`,
 		};
-		try {
-			const result = await api<{ ok?: boolean; id?: number }>(store, "/ingest/inquiries", body, fetcher);
-			if (!result?.ok || typeof result.id !== "number") throw new Error("Loom did not acknowledge the inquiry.");
-			store.db.prepare("UPDATE inquiries SET ref=?,landed=? WHERE session=? AND id=?").run(result.id, item.state, item.session, item.id);
-		} catch (error) {
-			// A request the server rejects outright will be rejected again; keep the
-			// ledger row, record the classification and stop retrying it. Anything
-			// else (network, 401, 429, 5xx) backs off and is retried in order.
-			if (error instanceof DeliveryError && [400, 404, 413, 422].includes(error.status)) {
-				store.db.prepare("UPDATE inquiries SET landing_error=? WHERE session=? AND id=?").run(error.message, item.session, item.id);
-				continue;
+		const keyBase = `inquiry:${item.session}:${item.id}:${item.opened_at}`;
+		const openGrounded = openGrounding(store, item);
+		const openAnchors = normalizeAnchors(item.anchors.map((anchor) => redactor.text(anchor)));
+		const openBody = {
+			...common, status: "open",
+			...(openAnchors.length ? { anchors: openAnchors } : {}),
+			...(openGrounded.length ? { grounded_by: openGrounded } : {}),
+			// Open and close must differ; the same key would hand the close the open's idempotent reply.
+			idempotency_key: `${keyBase}:open`,
+		};
+		let ref = item.ref;
+		if (closing && ref === null && item.open_attempted) {
+			// An earlier open may have committed while its reply was lost (a dropped
+			// response, a killed worker). The server keeps inquiry keys, so replaying the
+			// open returns that row's id instead of inserting; a close sent without it
+			// would insert a second row and leave the first open forever.
+			try {
+				ref = acknowledged(await send(openBody));
+				store.db.prepare(`UPDATE inquiries SET ref=?,open_attempted=0,open_grounded=? ${where}`).run(ref, JSON.stringify(openGrounded), item.session, item.id);
+			} catch (error) {
+				if (!rejected(error)) { backOff(error); return; }
+				// Rejected: no row was created by it, so the close lands as one closed row.
+				store.db.prepare(`UPDATE inquiries SET open_attempted=0 ${where}`).run(item.session, item.id);
 			}
-			const denied = error instanceof CredentialUnavailableError || error instanceof DeliveryError && [401, 403].includes(error.status);
-			store.set("boardRetryAt", Date.now() + (denied ? 300_000 : Math.max(15_000, error instanceof DeliveryError ? error.retryAfterMs : 0)));
-			return;
+			if (!canSend()) return;
+		}
+		let body: JsonRecord = openBody;
+		if (closing) {
+			const closeAnchors = normalizeAnchors([...item.grounded, ...item.anchors].map((anchor) => redactor.text(anchor)));
+			// Lineage is the question's turn and the answer's turn. The server replaces
+			// grounded_by with what a close sends, so the open's message is sent again.
+			const groundedBy = [...new Set([...openGrounded, ...groundingFor(store, item.session, item.close_floor, eventAt)])];
+			body = {
+				...common, status: item.state,
+				...(ref !== null ? { id: ref } : {}),
+				...(item.answer ? { answer: scrub(item.answer, SERVER_ANSWER_MAX) } : {}),
+				...(closeAnchors.length ? { anchors: closeAnchors } : {}),
+				...(groundedBy.length ? { grounded_by: groundedBy } : {}),
+				idempotency_key: `${keyBase}:close`,
+			};
+		} else {
+			// Committed before the request: if the reply is lost, the close knows to recover the row.
+			store.db.prepare(`UPDATE inquiries SET open_attempted=1 ${where}`).run(item.session, item.id);
+		}
+		try {
+			const id = acknowledged(await send(body));
+			// A close may have been written while this open was in flight; landed then
+			// trails state and the close goes next, with this id.
+			store.db.prepare(`UPDATE inquiries SET ref=?,landed=?,open_attempted=0${closing ? "" : ",open_grounded=?"} ${where}`)
+				.run(...(closing ? [id, item.state] : [id, item.state, JSON.stringify(openGrounded)]), item.session, item.id);
+		} catch (error) {
+			if (!rejected(error)) { backOff(error); return; }
+			// Keep the ledger row, record the classification and stop retrying what was
+			// sent. Only the state that was sent is marked: a close written while a
+			// rejected open was in flight is a new body and still lands.
+			store.transaction(() => {
+				if (!closing) store.db.prepare(`UPDATE inquiries SET open_attempted=0 ${where}`).run(item.session, item.id);
+				store.db.prepare(`UPDATE inquiries SET landing_error=? ${where} AND state=?`).run((error as Error).message, item.session, item.id, item.state);
+			});
 		}
 	}
 }

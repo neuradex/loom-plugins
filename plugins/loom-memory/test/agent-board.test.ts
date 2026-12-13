@@ -1,23 +1,29 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Store } from "../src/agent/store.js";
-import { validateConfig } from "../src/agent/config.js";
+import { saveConfig, validateConfig } from "../src/agent/config.js";
+import { createRuntime } from "../src/agent/runtime.js";
 import { handleHook } from "../src/agent/hooks.js";
 import { createAgentServer } from "../src/agent/server.js";
 import { drain } from "../src/agent/delivery.js";
-import { BOARD_TAG_OPEN, BUDGET_CHARS, closeInquiry, deliverBoard, groundingKey, openInquiry, rememberGrounding, renderBoardBlock, snapshot, toRepoRelative } from "../src/agent/board.js";
+import { BOARD_REQUESTS_PER_PUMP, BOARD_TAG_OPEN, BUDGET_CHARS, closeInquiry, deliverBoard, groundingKey, openInquiry, rememberGrounding, renderBoardBlock, snapshot, toRepoRelative, TURN_SKEW_MS } from "../src/agent/board.js";
 
 const cleanup: Array<() => unknown> = [];
-afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
+afterEach(async () => { vi.useRealTimers(); vi.restoreAllMocks(); for (const fn of cleanup.splice(0).reverse()) await fn(); });
+const unlimited = { requests: 1_000, budgetMs: 60_000 };
+const inquiriesSent = (requests: Request[]) => requests.filter((request) => request.path === "/ingest/inquiries");
+/** Resolves when released; for holding a request in flight. */
+function gate() { let open!: () => void; const opened = new Promise<void>((resolve) => { open = resolve; }); return { opened, open }; }
 
 interface Request { path: string; body: any }
-function fixture() {
+function fixture(token = "test-token") {
 	const home = mkdtempSync(join(tmpdir(), "loom-board-test-")); cleanup.push(() => rmSync(home, { force: true, recursive: true }));
-	const store = new Store(home, validateConfig({ token: "test-token", url: "http://127.0.0.1:9999" })); cleanup.push(() => store.close());
+	const store = new Store(home, validateConfig({ token, url: "http://127.0.0.1:9999" })); cleanup.push(() => store.close());
 	const cwd = join(home, "repo");
 	const transcript = join(home, "session.jsonl"); writeFileSync(transcript, "");
 	const requests: Request[] = [];
@@ -144,10 +150,20 @@ describe("working board: hook positions", () => {
 		await hook({ hook_event_name: "Stop", stop_hook_active: true });
 		expect(store.db.prepare("SELECT state FROM receipts WHERE id=?").get(receipt)).toMatchObject({ state: "open" });
 	});
-	it("renders within budget and reports what it dropped", () => {
-		const inquiries = Array.from({ length: 40 }, (_, i) => ({ id: `q${i}`, title: `question ${i} ${"x".repeat(100)}`, state: "open" as const }));
-		const block = renderBoardBlock({ todos: [], inquiries: inquiries as any })!;
-		expect(block.length).toBeLessThan(BUDGET_CHARS + 400); expect(block).toMatch(/\(\+\d+ more — inquiry_list\)/);
+	it("renders the whole block within budget and reports what it dropped", () => {
+		const inquiries = Array.from({ length: 40 }, (_, i) => ({ id: `q${i}`, title: `question ${i} ${"x".repeat(140)}`, why: "y".repeat(80), state: "open" as const }));
+		const todos = Array.from({ length: 40 }, (_, i) => ({ title: `todo ${i} ${"t".repeat(140)}`, state: i === 0 ? "active" as const : "pending" as const }));
+		for (const [snap, promptOpen] of [
+			[{ todos: [], inquiries }, false], [{ todos, inquiries: [] }, true], [{ todos, inquiries }, true],
+			[{ todos: todos.slice(0, 7), inquiries: [] }, true], [{ todos: todos.slice(0, 3), inquiries: inquiries.slice(0, 30) }, false],
+		] as const) {
+			const block = renderBoardBlock(snap as any, { promptOpen })!;
+			expect(block.length).toBeLessThanOrEqual(BUDGET_CHARS);
+			expect(block.startsWith(BOARD_TAG_OPEN) && block.endsWith("</loom.system.board>")).toBe(true);
+		}
+		const both = renderBoardBlock({ todos, inquiries } as any)!;
+		expect(both).toMatch(/\(\+\d+ more — inquiry_list\)/); expect(both).toMatch(/\(\+\d+ more\)\n/);
+		expect(both).toContain("q0 question 0"); expect(both).toContain("todo 0");
 		expect(renderBoardBlock({ todos: [], inquiries: [] })).toBeNull();
 	});
 });
@@ -212,29 +228,52 @@ describe("working board: landing", () => {
 		expect(sent).toHaveLength(1); expect(sent[0]!.body).toMatchObject({ status: "resolved", answer: "found it" });
 		expect(sent[0]!.body.id).toBeUndefined();
 	});
-	it("cites only the message that began the question's turn", async () => {
-		const { store, fetcher, requests } = fixture();
-		const now = Date.now();
+	it("cites only the message that began the question's turn, and the question's and answer's turns on close", async () => {
+		const { store, fetcher, requests, hook } = fixture();
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const t0 = Date.parse("2026-12-01T00:00:00Z");
 		const message = (key: string, at: number) => ({ id: key, body: JSON.stringify({ actor_type: "user", type: "message", created_at: new Date(at).toISOString(), metadata: { source_session_id: "host-session", part: 1 } }) });
-		// Turn 1's message is acknowledged; turn 2's is still queued when the wait runs out.
-		rememberGrounding(store, [message("m1", now - 300_000)], new Map([["m1", 501]]));
-		const late = openInquiry(store, "host-session", "asked in turn 2");
-		store.db.prepare("UPDATE inquiries SET turn_at=?, opened_at=? WHERE id=?").run(now - 100_000, now - 90_000, late.id);
+		const at = (ms: number) => vi.setSystemTime(t0 + ms);
+		const land = async () => { at(1_000_000); await deliverBoard(store, fetcher, unlimited); };
+		// Two prompts 4 s apart: turn 1's message is acknowledged, turn 2's is still queued
+		// when the wait runs out. Turn 1's message is inside the skew of turn 2's start,
+		// but it is not cited.
+		at(0); await hook({ hook_event_name: "UserPromptSubmit", prompt: "turn 1" });
+		at(4_000); await hook({ hook_event_name: "UserPromptSubmit", prompt: "turn 2" });
+		at(5_000); openInquiry(store, "host-session", "asked in turn 2");
+		rememberGrounding(store, [message("m1", 0 + t0)], new Map([["m1", 501]]));
+		await land();
+		expect(inquiriesSent(requests).at(-1)!.body).toMatchObject({ question: "asked in turn 2" });
+		expect(inquiriesSent(requests).at(-1)!.body.grounded_by).toBeUndefined();
+		// A turn well apart from the previous one finds its message within the skew.
+		at(100_000); await hook({ hook_event_name: "UserPromptSubmit", prompt: "turn 3" });
+		at(102_000); const asked = openInquiry(store, "host-session", "asked in turn 3");
+		// Turn 4 follows; both messages are acknowledged in one batch.
+		at(200_000); await hook({ hook_event_name: "UserPromptSubmit", prompt: "turn 4" });
+		at(201_000); closeInquiry(store, "host-session", asked.id, { answer: "settled in turn 4" });
+		rememberGrounding(store, [message("m3", t0 + 100_000 - TURN_SKEW_MS / 2), message("m4", t0 + 200_300)], new Map([["m3", 503], ["m4", 504]]));
+		await land();
+		// Pending in one pump: the closed row carries both turns' messages.
+		expect(inquiriesSent(requests).at(-1)!.body).toMatchObject({ question: "asked in turn 3", status: "resolved", grounded_by: [503, 504] });
+		// Without a known turn (no hooks for this session) nothing is cited.
+		openInquiry(store, "unhooked", "no turn");
+		await land();
+		expect(inquiriesSent(requests).at(-1)!.body).toMatchObject({ question: "no turn" });
+		expect(inquiriesSent(requests).at(-1)!.body.grounded_by).toBeUndefined();
+	});
+	it("re-sends the open's lineage with a close whose own turn has no acknowledged message", async () => {
+		const { store, fetcher, requests, hook } = fixture();
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const t0 = Date.parse("2026-12-01T00:00:00Z");
+		vi.setSystemTime(t0); await hook({ hook_event_name: "UserPromptSubmit", prompt: "ask" });
+		const item = openInquiry(store, "host-session", "q");
+		rememberGrounding(store, [{ id: "m", body: JSON.stringify({ actor_type: "user", type: "message", created_at: new Date(t0).toISOString(), metadata: { source_session_id: "host-session", part: 1 } }) }], new Map([["m", 700]]));
 		await deliverBoard(store, fetcher);
-		expect(requests.at(-1)!.body).toMatchObject({ question: "asked in turn 2" });
-		expect(requests.at(-1)!.body.grounded_by).toBeUndefined();
-		// Two turns acknowledged in one batch: the earlier turn's question finds its own message.
-		rememberGrounding(store, [message("m2", now - 100_000), message("m3", now - 50_000)], new Map([["m2", 502], ["m3", 503]]));
-		const early = openInquiry(store, "host-session", "asked in turn 2, landed late");
-		store.db.prepare("UPDATE inquiries SET turn_at=?, opened_at=? WHERE id=?").run(now - 100_500, now - 95_000, early.id);
+		expect(inquiriesSent(requests)[0]!.body).toMatchObject({ status: "open", grounded_by: [700] });
+		vi.setSystemTime(t0 + 300_000); await hook({ hook_event_name: "UserPromptSubmit", prompt: "answer it" });
+		closeInquiry(store, "host-session", item.id, { answer: "a" });
 		await deliverBoard(store, fetcher);
-		expect(requests.at(-1)!.body).toMatchObject({ question: "asked in turn 2, landed late", grounded_by: [502] });
-		// Without a known turn start (no hooks) nothing is cited.
-		const unhooked = openInquiry(store, "host-session", "no turn");
-		store.db.prepare("UPDATE inquiries SET turn_at=NULL WHERE id=?").run(unhooked.id);
-		await deliverBoard(store, fetcher);
-		expect(requests.at(-1)!.body.grounded_by).toBeUndefined();
-		expect(store.get(groundingKey("host-session"), []).map((item: any) => item.id)).toEqual([501, 502, 503]);
+		expect(inquiriesSent(requests)[1]!.body).toMatchObject({ id: 100, status: "resolved", grounded_by: [700] });
 	});
 	it("scrubs credentials from what the model wrote before the row leaves the machine", async () => {
 		const { store, fetcher, requests } = fixture();
@@ -246,7 +285,109 @@ describe("working board: landing", () => {
 		expect(JSON.stringify(landed!.body)).not.toContain(secret);
 		expect(landed!.body.question).toContain("[REDACTED]");
 		expect(landed!.body.answer).toContain("[REDACTED]");
-		expect(store.db.prepare("SELECT title FROM inquiries").get()).toMatchObject({ title: expect.stringContaining(secret) });
+		// The ledger keeps the scrubbed text too: it is scrubbed before it is shortened.
+		expect(JSON.stringify(snapshot(store, "host-session"))).not.toContain(secret);
+	});
+	it("scrubs a configured token that the question's shortening would cut", async () => {
+		const token = "Zx9".repeat(16);
+		const { store, fetcher, requests } = fixture(token);
+		const item = openInquiry(store, "host-session", `${"a".repeat(155)} ${token}`);
+		closeInquiry(store, "host-session", item.id, { answer: `${"b".repeat(31_990)} ${token}` });
+		await deliverBoard(store, fetcher);
+		const body = JSON.stringify(inquiriesSent(requests)[0]!.body);
+		expect(body).not.toContain(token.slice(0, 12));
+		expect(JSON.stringify(snapshot(store, "host-session"))).not.toContain(token.slice(0, 12));
+	});
+	it("recovers the row of an open whose reply was lost instead of inserting a second one", async () => {
+		const { store } = fixture();
+		// A server that keeps idempotency keys, as /ingest/inquiries does.
+		const rows = new Map<number, string>(); const keys = new Map<string, number>(); const bodies: any[] = [];
+		let loseNextReply = true;
+		const server = (async (url, init) => {
+			const body = JSON.parse(init!.body as string); bodies.push(body);
+			let id = keys.get(body.idempotency_key);
+			if (id === undefined) {
+				id = body.id ?? 100 + rows.size; rows.set(id!, body.status); keys.set(body.idempotency_key, id!);
+			}
+			if (loseNextReply) { loseNextReply = false; throw new TypeError("fetch failed"); }
+			return Response.json({ ok: true, id });
+		}) as typeof fetch;
+		const item = openInquiry(store, "host-session", "q");
+		await deliverBoard(store, server);
+		expect(rows).toEqual(new Map([[100, "open"]]));
+		closeInquiry(store, "host-session", item.id, { answer: "a" });
+		store.set("boardRetryAt", 0);
+		await deliverBoard(store, server);
+		expect(rows).toEqual(new Map([[100, "resolved"]]));
+		expect(bodies.map((body) => body.idempotency_key.split(":").at(-1))).toEqual(["open", "open", "close"]);
+		expect(snapshot(store, "host-session").inquiries[0]).toMatchObject({ ref: 100, landed: "resolved", open_attempted: 0 });
+	});
+	it("lands through one uploader at a time across processes", async () => {
+		const { store, fetcher, requests } = fixture();
+		openInquiry(store, "host-session", "q");
+		const hold = gate();
+		const slow = (async (url, init) => { await hold.opened; return fetcher(url, init); }) as typeof fetch;
+		const first = deliverBoard(store, slow);
+		await vi.waitFor(() => expect(store.get("boardUploader", { owner: "" }).owner).not.toBe(""));
+		await deliverBoard(store, fetcher);
+		hold.open(); await first;
+		expect(inquiriesSent(requests)).toHaveLength(1);
+		expect(store.get("boardUploader", { owner: "x" }).owner).toBe("");
+	});
+	it("still lands a close written while a rejected open was in flight", async () => {
+		const { store, fetcher, requests } = fixture();
+		const item = openInquiry(store, "host-session", "q");
+		const hold = gate(); let calls = 0;
+		const server = (async (url, init) => {
+			if (calls++ === 0) { await hold.opened; return new Response("{}", { status: 422 }); }
+			return fetcher(url, init);
+		}) as typeof fetch;
+		const landing = deliverBoard(store, server);
+		await vi.waitFor(() => expect(calls).toBe(1));
+		closeInquiry(store, "host-session", item.id, { answer: "found it" });
+		hold.open(); await landing;
+		expect(snapshot(store, "host-session").inquiries[0]).toMatchObject({ landing_error: null, open_attempted: 0 });
+		await deliverBoard(store, server);
+		expect(inquiriesSent(requests)).toHaveLength(1);
+		expect(inquiriesSent(requests)[0]!.body).toMatchObject({ status: "resolved", answer: "found it" });
+		expect(inquiriesSent(requests)[0]!.body.id).toBeUndefined();
+	});
+	it("keeps a batch queued when its grounding could not be recorded, so the acknowledgement is not lost", async () => {
+		const { store, fetcher, transcript, hook } = fixture();
+		writeFileSync(transcript, JSON.stringify({ type: "user", uuid: "u1", timestamp: new Date().toISOString(), message: { role: "user", content: "Fix the guard" } }) + "\n");
+		await hook({ hook_event_name: "UserPromptSubmit", prompt: "Fix the guard" });
+		const set = store.set.bind(store); let failed = false;
+		vi.spyOn(store, "set").mockImplementation((key: string, value: unknown) => {
+			if (!failed && key.startsWith("userEpisodes:")) { failed = true; throw new Error("database is locked"); }
+			return set(key, value);
+		});
+		await drain(store, fetcher, true);
+		expect(store.batch().length).toBeGreaterThan(0);
+		store.set("delivery", { retryAt: 0, failures: 0, lastSuccess: 0 });
+		await drain(store, fetcher, true);
+		expect(store.batch()).toHaveLength(0);
+		expect(store.get(groundingKey("host-session"), [])).toEqual([expect.objectContaining({ id: 500 })]);
+	});
+	it("bounds the requests and time one pump spends on the board", async () => {
+		const { store, fetcher, requests } = fixture();
+		for (let i = 0; i < 10; i++) openInquiry(store, "host-session", `q${i}`);
+		await deliverBoard(store, fetcher);
+		expect(inquiriesSent(requests)).toHaveLength(BOARD_REQUESTS_PER_PUMP);
+		const slow = (async (url, init) => { await new Promise((resolve) => setTimeout(resolve, 40)); return fetcher(url, init); }) as typeof fetch;
+		await deliverBoard(store, slow, { requests: 100, budgetMs: 60 });
+		expect(inquiriesSent(requests).length).toBeLessThanOrEqual(BOARD_REQUESTS_PER_PUMP + 2);
+		expect(inquiriesSent(requests).length).toBeGreaterThan(BOARD_REQUESTS_PER_PUMP);
+	});
+	it("waits for the session's episodes queued in an older segment", async () => {
+		const { store, fetcher, requests } = fixture();
+		const source = store.source("host-session", join(store.home, "t.jsonl"));
+		store.transaction(() => store.append(source, { idempotency_key: "k1", actor_type: "user", type: "message", content: "x", metadata: {} }));
+		// The source moves to a new segment while the old one still holds the row.
+		store.db.prepare("INSERT INTO segments(id,source) VALUES ('agent:rotated',?)").run(source.id);
+		store.db.prepare("UPDATE sources SET segment='agent:rotated' WHERE id=?").run(source.id);
+		openInquiry(store, "host-session", "q");
+		await deliverBoard(store, fetcher);
+		expect(inquiriesSent(requests)).toHaveLength(0);
 	});
 	it("keeps a scrubbed field within the server's limit when [REDACTED] is longer than the value", async () => {
 		const { store, fetcher, requests } = fixture();
@@ -296,6 +437,51 @@ describe("working board: MCP tools", () => {
 		store.db.prepare("INSERT INTO touches(session,file) VALUES (?,?)").run("other-session", "b.ts");
 		expect((await call("inquiry_open", { question: "q" })).isError).toBe(true);
 	});
+	it("refuses an earlier turn's receipt, which would act on another session's board", async () => {
+		const { store, fetcher, hook } = fixture();
+		const receiptOf = async (session: string) => String(((await hook({ session_id: session, hook_event_name: "UserPromptSubmit", prompt: "work" })).hookSpecificOutput as any).additionalContext).match(/Receipt: ([\w-]+)/)![1]!;
+		const stale = await receiptOf("session-a");
+		openInquiry(store, "session-a", "a's question"); openInquiry(store, "session-b", "b's question");
+		await hook({ session_id: "session-a", hook_event_name: "Stop" });
+		const call = await mcp(store, fetcher);
+		const closed = await call("inquiry_close", { id: "q1", answer: "x", receipt: stale });
+		expect(closed.isError).toBe(true);
+		expect(snapshot(store, "session-a").inquiries[0]).toMatchObject({ state: "open" });
+		expect((await call("inquiry_close", { id: "q1", answer: "x", receipt: await receiptOf("session-b") })).isError).toBeUndefined();
+	});
+	it("refuses a question that is only whitespace", async () => {
+		const { store, fetcher, hook } = fixture();
+		const receipt = String(((await hook({ hook_event_name: "UserPromptSubmit", prompt: "work" })).hookSpecificOutput as any).additionalContext).match(/Receipt: ([\w-]+)/)![1]!;
+		const call = await mcp(store, fetcher);
+		expect((await call("inquiry_open", { question: " \n\t ", receipt }).catch(() => ({ isError: true }))).isError).toBe(true);
+		expect(() => openInquiry(store, "host-session", "   ")).toThrow();
+		expect(snapshot(store, "host-session").inquiries).toHaveLength(0);
+	});
+	it("forgets a session's touches in the graph it switched away from", async () => {
+		const home = mkdtempSync(join(tmpdir(), "loom-board-switch-")); cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+		await saveConfig({ token: "fixture" }, home);
+		const file = join(home, ".loom.yml"); writeFileSync(file, "graph: acme/a\n");
+		const runtime = createRuntime(home); cleanup.push(() => runtime.close());
+		const old = (await runtime.routing.select({ session: "moved", cwd: home })).store;
+		// Capture off: no source to seal, only the board's touches.
+		old.db.prepare("INSERT INTO touches(session,file) VALUES ('moved','a.ts')").run();
+		const base = await runtime.routing.base();
+		base.db.prepare("INSERT INTO graph_switches VALUES (?,?)").run("moved", JSON.stringify({ id: "s", session: "moved", from: "acme/a", graph: "acme/b", cwd: home, file, sources: [], phase: "prepared" }));
+		await runtime.routing.recover();
+		expect(old.db.prepare("SELECT count(*) n FROM touches WHERE session='moved'").get()).toMatchObject({ n: 0 });
+		const call = await mcp(old, fetch);
+		expect((await call("inquiry_open", { question: "q" })).isError).toBe(true);
+	});
+	it("does not open a ledger whose prerelease columns could not be added", () => {
+		const { home, store } = fixture();
+		store.db.exec("ALTER TABLE inquiries DROP COLUMN open_attempted");
+		expect(home).toBeTruthy();
+		const path = (store.db.prepare("PRAGMA database_list").get() as { file: string }).file;
+		const holder = new DatabaseSync(path); cleanup.push(() => holder.close());
+		holder.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
+		expect(() => new Store(home, store.config)).toThrow();
+		holder.exec("ROLLBACK");
+	}, 10_000);
 	it("without a receipt, counts live sessions by lifecycle rather than board history", async () => {
 		const { store, fetcher } = fixture();
 		const call = await mcp(store, fetcher);

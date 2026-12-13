@@ -13,7 +13,7 @@ export class CredentialUnavailableError extends Error {
 	constructor() { super("Loom authentication is unavailable; the request was not sent."); }
 }
 
-function deadUploader(pid: unknown): boolean {
+export function deadUploader(pid: unknown): boolean {
 	// Legacy leases have no PID and retain their original expiry. A live/reused
 	// PID or permission error is not evidence that it is safe to take the lease.
 	if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -68,8 +68,10 @@ export async function drain(store: Store, fetcher = fetch, force = false): Promi
 			const response = await api<{ results: Array<{ idempotency_key: string; episode_id?: number }> }>(store, "/ingest/episodes/batch", { episodes: rows.map((row) => JSON.parse(row.body)) }, fetcher);
 			const confirmed = new Map(response.results?.map((item) => [item.idempotency_key, item.episode_id]));
 			if (rows.some((row) => !confirmed.has(row.id))) throw new Error("Incomplete batch acknowledgement");
-			store.ack(rows);
+			// Before ack: the queued rows are the only copy of these acknowledgements.
+			// A failure here retries the batch (idempotent); one after ack would lose them.
 			rememberGrounding(store, rows, confirmed);
+			store.ack(rows);
 			const metrics = store.get("metrics", { batches: 0, events: 0, bytes: 0 });
 			store.set("metrics", { batches: metrics.batches + 1, events: metrics.events + rows.length, bytes: metrics.bytes + bytes });
 		}

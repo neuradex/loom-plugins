@@ -90,6 +90,9 @@ export class Routing {
 				// Clearing the old path also fences pre-upgrade uploaders which do not
 				// know the sealed column; the journal retains the original path.
 				old.transaction(() => {
+					// The working board's touches mark the session live in the old graph even
+					// with capture off (no source to seal); the session continues elsewhere.
+					old.db.prepare("DELETE FROM touches WHERE session=?").run(change.session);
 					for (const source of change.sources) {
 						old.db.prepare("UPDATE sources SET sealed=1,ended=1,error=NULL,path='' WHERE id=?").run(source.id);
 						old.db.prepare("UPDATE segments SET closed=1 WHERE source=?").run(source.id);
