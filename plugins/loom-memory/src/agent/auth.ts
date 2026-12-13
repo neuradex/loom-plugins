@@ -1,4 +1,6 @@
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmodSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { compactDecrypt, decodeJwt, exportJWK, generateKeyPair, importJWK, type JWK } from "jose";
@@ -15,8 +17,9 @@ export class AuthBusyError extends Error {
 	constructor() { super("Loom authentication is busy; retry shortly."); }
 }
 
-/** Something other than a lock directory is at auth.lock, or it cannot be inspected: an
- * on-disk fault that waiting does not clear, unlike a lock another process holds. */
+/** Something other than a lock directory is at auth.lock (a file, or a symlink, dangling or
+ * not), a stale lock cannot be moved aside, or auth.lock or its guard cannot be inspected:
+ * an on-disk fault that waiting does not clear, unlike a lock another process holds. */
 export class AuthLockFaultError extends Error {
 	override name = "AuthLockFaultError";
 	constructor(path: string) { super(`Loom's authentication lock (${path}) is not a lock directory this plugin can use; remove it.`); }
@@ -26,42 +29,85 @@ function alive(pid: number): boolean {
 	try { process.kill(pid, 0); return true; }
 	catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
 }
+const code = (error: unknown) => (error as NodeJS.ErrnoException).code;
+
+/** Taking over a stale lock (check its holder, then rename it aside) and releasing one's
+ * own (check the owner token, then remove it) are each several filesystem steps. Both run
+ * under an SQLite write lock on auth.guard, so no other waiter can evict or replace the
+ * lock between the check and the act: two waiters that judged the same holder dead cannot
+ * both rename, the second moving the first's fresh lock aside. The guard is an OS lock
+ * that the kernel drops when its holder exits, so it needs no eviction of its own; it is
+ * held only for those few steps and never written (its journal stays in memory, so a
+ * data directory that cannot take a new file still reaches the real fault). Returns
+ * GUARD_BUSY when another process still holds it after `waitMs`. */
+async function guarded<T>(home: string, fn: () => Promise<T>, waitMs: number): Promise<T | typeof GUARD_BUSY> {
+	const file = join(home, "auth.guard");
+	let db: DatabaseSync;
+	try { db = new DatabaseSync(file); db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY"); chmodSync(file, 0o600); }
+	catch { throw new AuthLockFaultError(file); }
+	try {
+		const until = Date.now() + waitMs;
+		for (;;) {
+			try { db.exec("BEGIN IMMEDIATE"); break; }
+			catch (error) {
+				if (((error as { errcode?: number }).errcode ?? 0) % 256 !== 5) throw new AuthLockFaultError(file);
+				if (Date.now() >= until) return GUARD_BUSY;
+				await new Promise(resolve => setTimeout(resolve, 5));
+			}
+		}
+		try { return await fn(); } finally { db.exec("ROLLBACK"); }
+	} finally { db.close(); }
+}
+const GUARD_BUSY = Symbol("busy");
+
 /** Stale holders: older than 30 s (a crashed holder cannot leave authentication locked
- * for good), or one that published its PID and has exited. Another lock at the path
- * (anything not a directory) is a fault, not contention. Eviction renames the directory
- * out of the way first, so two waiters cannot both evict it and then one remove the
- * other's fresh lock. Returns true when the caller should try to take the lock again. */
-async function evictIfStale(path: string): Promise<boolean> {
-	let info;
-	try { info = await stat(path); }
-	catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return true; throw new AuthLockFaultError(path); }
-	if (!info.isDirectory()) throw new AuthLockFaultError(path);
-	const pid = Number(await readFile(join(path, "pid"), "utf8").catch(() => ""));
-	const dead = Number.isInteger(pid) && pid > 0 && !alive(pid);
-	if (!dead && Date.now() - info.mtimeMs <= 30_000) return false;
-	const again = await stat(path).catch(() => undefined);
-	if (!again || again.ino !== info.ino) return true;
-	const tomb = `${path}.${randomBytes(8).toString("hex")}.evicted`;
-	try { await rename(path, tomb); } catch { return true; }
-	await rm(tomb, { recursive: true, force: true });
-	return true;
+ * for good), or one that published its PID and has exited. Anything at the path that is
+ * not a real directory (a file, a symlink, dangling or not) is a fault, not contention,
+ * and so is a stale lock that cannot be renamed aside. Returns true when the caller
+ * should try to take the lock again. */
+async function evictIfStale(home: string, path: string): Promise<boolean> {
+	const result = await guarded(home, async () => {
+		let info;
+		try { info = await lstat(path); }
+		catch (error) { if (code(error) === "ENOENT") return true; throw new AuthLockFaultError(path); }
+		if (!info.isDirectory()) throw new AuthLockFaultError(path);
+		const pid = Number(await readFile(join(path, "pid"), "utf8").catch(() => ""));
+		const dead = Number.isInteger(pid) && pid > 0 && !alive(pid);
+		if (!dead && Date.now() - info.mtimeMs <= 30_000) return false;
+		// Releases and takeovers by this version wait on the guard; an older version's
+		// does not, so the entry judged stale must still be the one at this path.
+		const again = await lstat(path).catch(() => undefined);
+		if (!again || again.ino !== info.ino) return true;
+		const tomb = `${path}.${randomBytes(8).toString("hex")}.evicted`;
+		try { await rename(path, tomb); }
+		catch (error) { if (code(error) === "ENOENT") return true; throw new AuthLockFaultError(path); }
+		await rm(tomb, { recursive: true, force: true }).catch(() => {});
+		return true;
+	}, 0);
+	// Another process is taking over or releasing right now: wait as for a held lock.
+	return result === GUARD_BUSY ? false : result;
 }
 
 /** Polling stops this far before the wait ends, so a late timer does not carry it past. */
 const LOCK_SLACK_MS = 20;
+/** How long a holder waits for the guard to release its lock. Others hold the guard only
+ * for a few filesystem steps; one left behind is reclaimed as stale. */
+const RELEASE_WAIT_MS = 2_000;
 
 /** Short exclusive lock shared by hook/MCP processes, including refresh rotation. A
  * signed-out hook passes a shorter `waitMs` to keep to its deadline; the wait never
- * runs past it. */
+ * runs past it, and a wake that comes after it (a late timer, a blocked event loop) does
+ * not take the lock. */
 export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 10_000): Promise<T> {
 	const deadline = Date.now() + waitMs;
 	await mkdir(home, { recursive: true, mode: 0o700 });
 	const path = join(home, "auth.lock");
-	while (true) {
+	for (let first = true; ; first = false) {
+		if (!first && Date.now() >= deadline) throw new AuthBusyError();
 		try { await mkdir(path, { mode: 0o700 }); break; }
 		catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			if (await evictIfStale(path)) continue;
+			if (code(error) !== "EEXIST") throw error;
+			if (await evictIfStale(home, path)) continue;
 			const left = deadline - Date.now() - LOCK_SLACK_MS;
 			if (left <= 0) throw new AuthBusyError();
 			await new Promise(resolve => setTimeout(resolve, Math.min(50, left)));
@@ -69,13 +115,18 @@ export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 1
 	}
 	// The PID lets a waiter take over at once from a holder that exited; the owner token
 	// keeps a holder evicted as stale from removing its replacement's lock.
+	const mine = await lstat(path).then(info => info.ino, () => undefined);
 	const owner = randomBytes(16).toString("hex");
 	const published = await writeFile(join(path, "pid"), String(process.pid))
 		.then(() => writeFile(join(path, "owner"), owner)).then(() => true, () => false);
 	try { return await fn(); }
 	finally {
-		const current = await readFile(join(path, "owner"), "utf8").catch(() => undefined);
-		if (!published || current === owner) await rm(path, { recursive: true, force: true });
+		await guarded(home, async () => {
+			const ours = published
+				? await readFile(join(path, "owner"), "utf8").then(current => current === owner, () => false)
+				: await lstat(path).then(info => info.ino === mine, () => false);
+			if (ours) await rm(path, { recursive: true, force: true });
+		}, RELEASE_WAIT_MS);
 	}
 }
 

@@ -23,6 +23,10 @@ function ambiguity(project: Project, graphs: Array<string | null>): { project: P
 	return { project, graphs: bindings.map(graph => graph ?? "personal"), bindings };
 }
 
+function bind(base: Store, binding: Binding): void {
+	base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(binding.session, binding.cwd, binding.file, binding.graph);
+}
+
 export interface Scope { receipt?: string | undefined; cwd?: string | undefined; session?: string | undefined }
 interface Binding extends Project { session: string }
 interface Switch { id: string; session: string; from: string | null; graph: string | null; file: string; cwd: string; sources: Source[]; phase: "prepared" | "applied" }
@@ -78,15 +82,8 @@ export class Routing {
 		}
 		if (scope.session) {
 			const project = base.transaction(() => {
-				const existing = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(scope.session!) as unknown as Binding | undefined;
-				if (existing) return existing;
-				// Sessions collected before project routing keep their original graph.
-				const legacy = base.db.prepare("SELECT 1 FROM sources WHERE session=? UNION SELECT 1 FROM receipts WHERE session=? LIMIT 1").get(scope.session!, scope.session!);
-				const selected = scope.cwd ? resolveProject(scope.cwd) : undefined;
-				const binding: Binding = { session: scope.session!, cwd: scope.cwd ?? "", file: selected?.file ?? null,
-					graph: legacy || !selected?.file ? base.config.graph ?? null : selected.graph };
-				base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)")
-					.run(binding.session, binding.cwd, binding.file, binding.graph);
+				const { binding, existing } = this.binding(base, scope.session!, scope.cwd);
+				if (!existing) bind(base, binding);
 				return binding;
 			});
 			return { store: this.open({ ...base.config, graph: project.graph ?? undefined }), project };
@@ -105,6 +102,16 @@ export class Routing {
 			throw new RoutingError("Pass the current Loom receipt or an absolute project cwd so the tool uses the correct .loom.yml graph.", "scope_required");
 		}
 		return { store: base };
+	}
+	/** The session's recorded binding, or the one it would get (not written). Sessions
+	 * collected before project routing keep their original graph. */
+	private binding(base: Store, session: string, cwd: string | undefined): { binding: Binding; existing: boolean } {
+		const existing = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session) as unknown as Binding | undefined;
+		if (existing) return { binding: existing, existing: true };
+		const legacy = base.db.prepare("SELECT 1 FROM sources WHERE session=? UNION SELECT 1 FROM receipts WHERE session=? LIMIT 1").get(session, session);
+		const selected = cwd ? resolveProject(cwd) : undefined;
+		return { existing: false, binding: { session, cwd: cwd ?? "", file: selected?.file ?? null,
+			graph: legacy || !selected?.file ? base.config.graph ?? null : selected.graph } };
 	}
 	/** Caller holds capture.lock. The journal makes partial cross-database progress
 	 * restartable: target cursors are installed once, before their sources activate. */
@@ -149,25 +156,37 @@ export class Routing {
 		}
 	}
 	/** `proceed` throws once the caller's answer has gone out (a tool deadline). It is
-	 * checked once the capture lock is held and again just before the switch is journaled,
-	 * so a switch that waited on the lock past that answer changes nothing. */
+	 * checked once the capture lock is held, before catching up, and last inside the write
+	 * transaction (after SQLite's writer wait) that records the binding or journals the
+	 * switch. Until then nothing of this call is written, so a call that runs past its
+	 * answer leaves no binding and changes no graph. */
 	async switchGraph(scope: Scope, graph: string | null, proceed: () => void = () => {}): Promise<unknown> {
 		return captureLock(this.home, async () => {
 			proceed();
 			await this.recover();
 			const base = await this.base();
-			const selected = await this.select(scope);
 			let session = scope.session;
-			if (scope.receipt) session = selected.store.db.prepare("SELECT session FROM receipts WHERE id=? AND state='open'").get(scope.receipt)?.session as string | undefined;
+			if (scope.receipt) {
+				const selected = await this.select({ receipt: scope.receipt });
+				session = selected.store.db.prepare("SELECT session FROM receipts WHERE id=? AND state='open'").get(scope.receipt)?.session as string | undefined;
+			} else if (!session) await this.select(scope); // a cwd or scope that cannot be routed says so
 			if (!session) throw new Error("Switching a running session requires its current receipt or session_id. Use cwd with session_id when recall was unavailable.");
-			let binding = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session) as unknown as Binding | undefined;
-			if (!binding) binding = (await this.select({ session, cwd: scope.cwd })).project as Binding;
+			// Read only: a new session's binding is written with the outcome, below.
+			const { binding, existing } = this.binding(base, session, scope.cwd);
 			if (!binding.cwd && scope.cwd) Object.assign(binding, resolveProject(scope.cwd));
 			if (!binding.cwd) throw new Error("Pass the absolute project cwd to establish .loom.yml before switching.");
 			const current = this.open({ ...base.config, graph: binding.graph ?? undefined });
 			const file = binding.file ?? join(binding.cwd, ".loom.yml");
 			proceed();
-			if ((binding.graph ?? null) === graph) { writeProjectGraph(file, graph); base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file, session); return { switched: false, graph: graph ?? "personal", file }; }
+			if ((binding.graph ?? null) === graph) {
+				base.transaction(() => {
+					proceed();
+					writeProjectGraph(file, graph);
+					if (!existing) bind(base, binding);
+					base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file, session);
+				});
+				return { switched: false, graph: graph ?? "personal", file };
+			}
 			// Completed subagent sources stay with their original graph and drain there.
 			const sources = current.sources().filter(source => !source.sealed && source.session === session);
 			for (const source of sources) {
@@ -181,9 +200,10 @@ export class Routing {
 					if (i === 99) throw new Error("Transcript is still catching up. Retry the graph switch shortly.");
 				}
 			}
-			proceed();
 			const change: Switch = { id: randomUUID(), session, from: binding.graph, graph, file, cwd: binding.cwd, sources, phase: "prepared" };
+			// Recovery writes the session's binding from the journal.
 			base.transaction(() => {
+				proceed();
 				for (const destination of [change.from, graph]) base.db.prepare("INSERT OR IGNORE INTO project_graphs VALUES (?)").run(destination ?? "");
 				base.db.prepare("INSERT INTO graph_switches VALUES (?,?)").run(session, JSON.stringify(change));
 			});

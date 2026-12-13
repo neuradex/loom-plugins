@@ -1186,8 +1186,8 @@ var require_stringifyString = __commonJS({
             case "u":
               {
                 str += json2.slice(start, i);
-                const code = json2.substr(i + 2, 4);
-                switch (code) {
+                const code2 = json2.substr(i + 2, 4);
+                switch (code2) {
                   case "0000":
                     str += "\\0";
                     break;
@@ -1213,8 +1213,8 @@ var require_stringifyString = __commonJS({
                     str += "\\P";
                     break;
                   default:
-                    if (code.substr(0, 2) === "00")
-                      str += "\\x" + code.substr(2);
+                    if (code2.substr(0, 2) === "00")
+                      str += "\\x" + code2.substr(2);
                     else
                       str += json2.substr(i, 6);
                 }
@@ -3713,22 +3713,22 @@ var require_errors = __commonJS({
   "node_modules/yaml/dist/errors.js"(exports) {
     "use strict";
     var YAMLError = class extends Error {
-      constructor(name, pos, code, message2) {
+      constructor(name, pos, code2, message2) {
         super();
         this.name = name;
-        this.code = code;
+        this.code = code2;
         this.message = message2;
         this.pos = pos;
       }
     };
     var YAMLParseError = class extends YAMLError {
-      constructor(pos, code, message2) {
-        super("YAMLParseError", pos, code, message2);
+      constructor(pos, code2, message2) {
+        super("YAMLParseError", pos, code2, message2);
       }
     };
     var YAMLWarning = class extends YAMLError {
-      constructor(pos, code, message2) {
-        super("YAMLWarning", pos, code, message2);
+      constructor(pos, code2, message2) {
+        super("YAMLWarning", pos, code2, message2);
       }
     };
     var prettifyError2 = (src, lc) => (error51) => {
@@ -4637,7 +4637,7 @@ var require_resolve_flow_scalar = __commonJS({
       const { offset, type, source, end } = scalar;
       let _type;
       let value2;
-      const _onError = (rel, code, msg) => onError(offset + rel, code, msg);
+      const _onError = (rel, code2, msg) => onError(offset + rel, code2, msg);
       switch (type) {
         case "scalar":
           _type = Scalar.Scalar.PLAIN;
@@ -4835,9 +4835,9 @@ var require_resolve_flow_scalar = __commonJS({
     function parseCharCode(source, offset, length, onError) {
       const cc = source.substr(offset, length);
       const ok = cc.length === length && /^[0-9a-fA-F]+$/.test(cc);
-      const code = ok ? parseInt(cc, 16) : NaN;
+      const code2 = ok ? parseInt(cc, 16) : NaN;
       try {
-        return String.fromCodePoint(code);
+        return String.fromCodePoint(code2);
       } catch {
         const raw = source.substr(offset - 2, length + 2);
         onError(offset - 2, "BAD_DQ_ESCAPE", `Invalid escape sequence ${raw}`);
@@ -5159,12 +5159,12 @@ var require_composer = __commonJS({
         this.prelude = [];
         this.errors = [];
         this.warnings = [];
-        this.onError = (source, code, message2, warning) => {
+        this.onError = (source, code2, message2, warning) => {
           const pos = getErrorPos(source);
           if (warning)
-            this.warnings.push(new errors.YAMLWarning(pos, code, message2));
+            this.warnings.push(new errors.YAMLWarning(pos, code2, message2));
           else
-            this.errors.push(new errors.YAMLParseError(pos, code, message2));
+            this.errors.push(new errors.YAMLParseError(pos, code2, message2));
         };
         this.directives = new directives.Directives({ version: options.version || "1.2" });
         this.options = options;
@@ -5326,12 +5326,12 @@ var require_cst_scalar = __commonJS({
     var stringifyString = require_stringifyString();
     function resolveAsScalar(token, strict = true, onError) {
       if (token) {
-        const _onError = (pos, code, message2) => {
+        const _onError = (pos, code2, message2) => {
           const offset = typeof pos === "number" ? pos : Array.isArray(pos) ? pos[0] : pos.offset;
           if (onError)
-            onError(offset, code, message2);
+            onError(offset, code2, message2);
           else
-            throw new errors.YAMLParseError([offset, offset + 1], code, message2);
+            throw new errors.YAMLParseError([offset, offset + 1], code2, message2);
         };
         switch (token.type) {
           case "scalar":
@@ -7398,9 +7398,9 @@ var require_code = __commonJS({
     };
     exports.Name = Name;
     var _Code = class extends _CodeOrName {
-      constructor(code) {
+      constructor(code2) {
         super();
-        this._items = typeof code === "string" ? [code] : code;
+        this._items = typeof code2 === "string" ? [code2] : code2;
       }
       toString() {
         return this.str;
@@ -7427,13 +7427,13 @@ var require_code = __commonJS({
     exports._Code = _Code;
     exports.nil = new _Code("");
     function _(strs, ...args) {
-      const code = [strs[0]];
+      const code2 = [strs[0]];
       let i = 0;
       while (i < args.length) {
-        addCodeArg(code, args[i]);
-        code.push(strs[++i]);
+        addCodeArg(code2, args[i]);
+        code2.push(strs[++i]);
       }
-      return new _Code(code);
+      return new _Code(code2);
     }
     exports._ = _;
     var plus = new _Code("+");
@@ -7449,13 +7449,13 @@ var require_code = __commonJS({
       return new _Code(expr);
     }
     exports.str = str;
-    function addCodeArg(code, arg) {
+    function addCodeArg(code2, arg) {
       if (arg instanceof _Code)
-        code.push(...arg._items);
+        code2.push(...arg._items);
       else if (arg instanceof Name)
-        code.push(arg);
+        code2.push(arg);
       else
-        code.push(interpolate(arg));
+        code2.push(interpolate(arg));
     }
     exports.addCodeArg = addCodeArg;
     function optimize(expr) {
@@ -7639,7 +7639,7 @@ var require_scope = __commonJS({
         }, usedValues, getCode);
       }
       _reduceValues(values, valueCode, usedValues = {}, getCode) {
-        let code = code_1.nil;
+        let code2 = code_1.nil;
         for (const prefix in values) {
           const vs = values[prefix];
           if (!vs)
@@ -7652,16 +7652,16 @@ var require_scope = __commonJS({
             let c = valueCode(name);
             if (c) {
               const def = this.opts.es5 ? exports.varKinds.var : exports.varKinds.const;
-              code = (0, code_1._)`${code}${def} ${name} = ${c};${this.opts._n}`;
+              code2 = (0, code_1._)`${code2}${def} ${name} = ${c};${this.opts._n}`;
             } else if (c = getCode === null || getCode === void 0 ? void 0 : getCode(name)) {
-              code = (0, code_1._)`${code}${c}${this.opts._n}`;
+              code2 = (0, code_1._)`${code2}${c}${this.opts._n}`;
             } else {
               throw new ValueError(name);
             }
             nameSet.set(name, UsedValueState.Completed);
           });
         }
-        return code;
+        return code2;
       }
     };
     exports.ValueScope = ValueScope;
@@ -7821,9 +7821,9 @@ var require_codegen = __commonJS({
       }
     };
     var AnyCode = class extends Node {
-      constructor(code) {
+      constructor(code2) {
         super();
-        this.code = code;
+        this.code = code2;
       }
       render({ _n }) {
         return `${this.code};` + _n;
@@ -7845,7 +7845,7 @@ var require_codegen = __commonJS({
         this.nodes = nodes;
       }
       render(opts) {
-        return this.nodes.reduce((code, n) => code + n.render(opts), "");
+        return this.nodes.reduce((code2, n) => code2 + n.render(opts), "");
       }
       optimizeNodes() {
         const { nodes } = this;
@@ -7893,10 +7893,10 @@ var require_codegen = __commonJS({
         this.condition = condition;
       }
       render(opts) {
-        let code = `if(${this.condition})` + super.render(opts);
+        let code2 = `if(${this.condition})` + super.render(opts);
         if (this.else)
-          code += "else " + this.else.render(opts);
-        return code;
+          code2 += "else " + this.else.render(opts);
+        return code2;
       }
       optimizeNodes() {
         super.optimizeNodes();
@@ -8017,12 +8017,12 @@ var require_codegen = __commonJS({
     Return.kind = "return";
     var Try = class extends BlockNode {
       render(opts) {
-        let code = "try" + super.render(opts);
+        let code2 = "try" + super.render(opts);
         if (this.catch)
-          code += this.catch.render(opts);
+          code2 += this.catch.render(opts);
         if (this.finally)
-          code += this.finally.render(opts);
-        return code;
+          code2 += this.finally.render(opts);
+        return code2;
       }
       optimizeNodes() {
         var _a3, _b;
@@ -8139,18 +8139,18 @@ var require_codegen = __commonJS({
       }
       // returns code for object literal for the passed argument list of key-value pairs
       object(...keyValues) {
-        const code = ["{"];
+        const code2 = ["{"];
         for (const [key, value2] of keyValues) {
-          if (code.length > 1)
-            code.push(",");
-          code.push(key);
+          if (code2.length > 1)
+            code2.push(",");
+          code2.push(key);
           if (key !== value2 || this.opts.es5) {
-            code.push(":");
-            (0, code_1.addCodeArg)(code, value2);
+            code2.push(":");
+            (0, code_1.addCodeArg)(code2, value2);
           }
         }
-        code.push("}");
-        return new code_1._Code(code);
+        code2.push("}");
+        return new code_1._Code(code2);
       }
       // `if` clause (or statement if `thenBody` and, optionally, `elseBody` are passed)
       if(condition, thenBody, elseBody) {
@@ -10469,22 +10469,22 @@ var require_utils = __commonJS({
     }
     function stringArrayToHexStripped(input) {
       let acc = "";
-      let code = 0;
+      let code2 = 0;
       let i = 0;
       for (i = 0; i < input.length; i++) {
-        code = input[i].charCodeAt(0);
-        if (code === 48) {
+        code2 = input[i].charCodeAt(0);
+        if (code2 === 48) {
           continue;
         }
-        if (!(code >= 48 && code <= 57 || code >= 65 && code <= 70 || code >= 97 && code <= 102)) {
+        if (!(code2 >= 48 && code2 <= 57 || code2 >= 65 && code2 <= 70 || code2 >= 97 && code2 <= 102)) {
           return "";
         }
         acc += input[i];
         break;
       }
       for (i += 1; i < input.length; i++) {
-        code = input[i].charCodeAt(0);
-        if (!(code >= 48 && code <= 57 || code >= 65 && code <= 70 || code >= 97 && code <= 102)) {
+        code2 = input[i].charCodeAt(0);
+        if (!(code2 >= 48 && code2 <= 57 || code2 >= 65 && code2 <= 70 || code2 >= 97 && code2 <= 102)) {
           return "";
         }
         acc += input[i];
@@ -10726,15 +10726,15 @@ var require_utils = __commonJS({
         if (isPathCharacter(ch)) {
           output += ch;
         } else {
-          const code = input.charCodeAt(i);
-          if (code < 128) {
-            output += isEscapeSafe(code) ? ch : BYTE_HEX[code];
-          } else if (code < 55296 || code > 57343) {
-            output += percentEncodeNonAscii(code);
-          } else if (code <= 56319 && i + 1 < input.length) {
+          const code2 = input.charCodeAt(i);
+          if (code2 < 128) {
+            output += isEscapeSafe(code2) ? ch : BYTE_HEX[code2];
+          } else if (code2 < 55296 || code2 > 57343) {
+            output += percentEncodeNonAscii(code2);
+          } else if (code2 <= 56319 && i + 1 < input.length) {
             const low = input.charCodeAt(i + 1);
             if (low >= 56320 && low <= 57343) {
-              output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
+              output += percentEncodeNonAscii(65536 + (code2 - 55296 << 10) + (low - 56320));
               i++;
             } else {
               output += percentEncodeNonAscii(65533);
@@ -10765,15 +10765,15 @@ var require_utils = __commonJS({
         if (isPathCharacter(ch) && (ch !== ":" || !firstSegment)) {
           output += ch;
         } else {
-          const code = input.charCodeAt(i);
-          if (code < 128) {
-            output += BYTE_HEX[code];
-          } else if (code < 55296 || code > 57343) {
-            output += percentEncodeNonAscii(code);
-          } else if (code <= 56319 && i + 1 < input.length) {
+          const code2 = input.charCodeAt(i);
+          if (code2 < 128) {
+            output += BYTE_HEX[code2];
+          } else if (code2 < 55296 || code2 > 57343) {
+            output += percentEncodeNonAscii(code2);
+          } else if (code2 <= 56319 && i + 1 < input.length) {
             const low = input.charCodeAt(i + 1);
             if (low >= 56320 && low <= 57343) {
-              output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
+              output += percentEncodeNonAscii(65536 + (code2 - 55296 << 10) + (low - 56320));
               i++;
             } else {
               output += percentEncodeNonAscii(65533);
@@ -10800,15 +10800,15 @@ var require_utils = __commonJS({
         if (isAllowed(ch)) {
           output += ch;
         } else {
-          const code = input.charCodeAt(i);
-          if (code < 128) {
-            output += BYTE_HEX[code];
-          } else if (code < 55296 || code > 57343) {
-            output += percentEncodeNonAscii(code);
-          } else if (code <= 56319 && i + 1 < input.length) {
+          const code2 = input.charCodeAt(i);
+          if (code2 < 128) {
+            output += BYTE_HEX[code2];
+          } else if (code2 < 55296 || code2 > 57343) {
+            output += percentEncodeNonAscii(code2);
+          } else if (code2 <= 56319 && i + 1 < input.length) {
             const low = input.charCodeAt(i + 1);
             if (low >= 56320 && low <= 57343) {
-              output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
+              output += percentEncodeNonAscii(65536 + (code2 - 55296 << 10) + (low - 56320));
               i++;
             } else {
               output += percentEncodeNonAscii(65533);
@@ -10853,15 +10853,15 @@ var require_utils = __commonJS({
         if (isQueryFragmentCharacter(ch)) {
           output += ch;
         } else {
-          const code = input.charCodeAt(i);
-          if (code < 128) {
-            output += isEscapeSafe(code) ? ch : BYTE_HEX[code];
-          } else if (code < 55296 || code > 57343) {
-            output += percentEncodeNonAscii(code);
-          } else if (code <= 56319 && i + 1 < input.length) {
+          const code2 = input.charCodeAt(i);
+          if (code2 < 128) {
+            output += isEscapeSafe(code2) ? ch : BYTE_HEX[code2];
+          } else if (code2 < 55296 || code2 > 57343) {
+            output += percentEncodeNonAscii(code2);
+          } else if (code2 <= 56319 && i + 1 < input.length) {
             const low = input.charCodeAt(i + 1);
             if (low >= 56320 && low <= 57343) {
-              output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
+              output += percentEncodeNonAscii(65536 + (code2 - 55296 << 10) + (low - 56320));
               i++;
             } else {
               output += percentEncodeNonAscii(65533);
@@ -13794,8 +13794,8 @@ var require_format = __commonJS({
             }
           }
           function getFormat(fmtDef) {
-            const code = fmtDef instanceof RegExp ? (0, codegen_1.regexpCode)(fmtDef) : opts.code.formats ? (0, codegen_1._)`${opts.code.formats}${(0, codegen_1.getProperty)(schema2)}` : void 0;
-            const fmt = gen.scopeValue("formats", { key: schema2, ref: fmtDef, code });
+            const code2 = fmtDef instanceof RegExp ? (0, codegen_1.regexpCode)(fmtDef) : opts.code.formats ? (0, codegen_1._)`${opts.code.formats}${(0, codegen_1.getProperty)(schema2)}` : void 0;
+            const fmt = gen.scopeValue("formats", { key: schema2, ref: fmtDef, code: code2 });
             if (typeof fmtDef == "object" && !(fmtDef instanceof RegExp)) {
               return [fmtDef.type || "string", fmtDef.validate, (0, codegen_1._)`${fmt}.validate`];
             }
@@ -14558,15 +14558,15 @@ var require_windows = __commonJS({
       }
       return false;
     }
-    function checkStat(stat4, path, options) {
-      if (!stat4.isSymbolicLink() && !stat4.isFile()) {
+    function checkStat(stat3, path, options) {
+      if (!stat3.isSymbolicLink() && !stat3.isFile()) {
         return false;
       }
       return checkPathExt(path, options);
     }
     function isexe(path, options, cb) {
-      fs.stat(path, function(er, stat4) {
-        cb(er, er ? false : checkStat(stat4, path, options));
+      fs.stat(path, function(er, stat3) {
+        cb(er, er ? false : checkStat(stat3, path, options));
       });
     }
     function sync(path, options) {
@@ -14582,20 +14582,20 @@ var require_mode = __commonJS({
     isexe.sync = sync;
     var fs = __require("fs");
     function isexe(path, options, cb) {
-      fs.stat(path, function(er, stat4) {
-        cb(er, er ? false : checkStat(stat4, options));
+      fs.stat(path, function(er, stat3) {
+        cb(er, er ? false : checkStat(stat3, options));
       });
     }
     function sync(path, options) {
       return checkStat(fs.statSync(path), options);
     }
-    function checkStat(stat4, options) {
-      return stat4.isFile() && checkMode(stat4, options);
+    function checkStat(stat3, options) {
+      return stat3.isFile() && checkMode(stat3, options);
     }
-    function checkMode(stat4, options) {
-      var mod = stat4.mode;
-      var uid = stat4.uid;
-      var gid = stat4.gid;
+    function checkMode(stat3, options) {
+      var mod = stat3.mode;
+      var uid = stat3.uid;
+      var gid = stat3.gid;
       var myUid = options.uid !== void 0 ? options.uid : process.getuid && process.getuid();
       var myGid = options.gid !== void 0 ? options.gid : process.getgid && process.getgid();
       var u = parseInt("100", 8);
@@ -15033,7 +15033,9 @@ var require_cross_spawn = __commonJS({
 });
 
 // plugins/loom-memory/src/agent/auth.ts
-import { mkdir as mkdir2, readFile as readFile2, rename as rename2, rm as rm2, stat, writeFile as writeFile2 } from "node:fs/promises";
+import { lstat, mkdir as mkdir2, readFile as readFile2, rename as rename2, rm as rm2, writeFile as writeFile2 } from "node:fs/promises";
+import { chmodSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { join as join2 } from "node:path";
 import { randomBytes } from "node:crypto";
 
@@ -15073,11 +15075,11 @@ function uint32be(value2) {
 function encode(string4) {
   const bytes = new Uint8Array(string4.length);
   for (let i = 0; i < string4.length; i++) {
-    const code = string4.charCodeAt(i);
-    if (code > 127) {
+    const code2 = string4.charCodeAt(i);
+    if (code2 > 127) {
       throw new TypeError("non-ASCII string encountered in encode()");
     }
-    bytes[i] = code;
+    bytes[i] = code2;
   }
   return bytes;
 }
@@ -31264,8 +31266,8 @@ var REDACTOR_RECHECK_MS = 1e3;
 var redactors = /* @__PURE__ */ new Map();
 var fileStamp = (path) => {
   try {
-    const stat4 = statSync(path);
-    return `${stat4.ino}:${stat4.mtimeMs}:${stat4.size}`;
+    const stat3 = statSync(path);
+    return `${stat3.ino}:${stat3.mtimeMs}:${stat3.size}`;
   } catch {
     return "-";
   }
@@ -31330,53 +31332,96 @@ function alive(pid) {
     return error51.code !== "ESRCH";
   }
 }
-async function evictIfStale(path) {
-  let info;
+var code = (error51) => error51.code;
+async function guarded(home, fn, waitMs) {
+  const file2 = join2(home, "auth.guard");
+  let db;
   try {
-    info = await stat(path);
-  } catch (error51) {
-    if (error51.code === "ENOENT") return true;
-    throw new AuthLockFaultError(path);
-  }
-  if (!info.isDirectory()) throw new AuthLockFaultError(path);
-  const pid = Number(await readFile2(join2(path, "pid"), "utf8").catch(() => ""));
-  const dead = Number.isInteger(pid) && pid > 0 && !alive(pid);
-  if (!dead && Date.now() - info.mtimeMs <= 3e4) return false;
-  const again = await stat(path).catch(() => void 0);
-  if (!again || again.ino !== info.ino) return true;
-  const tomb = `${path}.${randomBytes(8).toString("hex")}.evicted`;
-  try {
-    await rename2(path, tomb);
+    db = new DatabaseSync(file2);
+    db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY");
+    chmodSync(file2, 384);
   } catch {
-    return true;
+    throw new AuthLockFaultError(file2);
   }
-  await rm2(tomb, { recursive: true, force: true });
-  return true;
+  try {
+    const until = Date.now() + waitMs;
+    for (; ; ) {
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        break;
+      } catch (error51) {
+        if ((error51.errcode ?? 0) % 256 !== 5) throw new AuthLockFaultError(file2);
+        if (Date.now() >= until) return GUARD_BUSY;
+        await new Promise((resolve3) => setTimeout(resolve3, 5));
+      }
+    }
+    try {
+      return await fn();
+    } finally {
+      db.exec("ROLLBACK");
+    }
+  } finally {
+    db.close();
+  }
+}
+var GUARD_BUSY = /* @__PURE__ */ Symbol("busy");
+async function evictIfStale(home, path) {
+  const result = await guarded(home, async () => {
+    let info;
+    try {
+      info = await lstat(path);
+    } catch (error51) {
+      if (code(error51) === "ENOENT") return true;
+      throw new AuthLockFaultError(path);
+    }
+    if (!info.isDirectory()) throw new AuthLockFaultError(path);
+    const pid = Number(await readFile2(join2(path, "pid"), "utf8").catch(() => ""));
+    const dead = Number.isInteger(pid) && pid > 0 && !alive(pid);
+    if (!dead && Date.now() - info.mtimeMs <= 3e4) return false;
+    const again = await lstat(path).catch(() => void 0);
+    if (!again || again.ino !== info.ino) return true;
+    const tomb = `${path}.${randomBytes(8).toString("hex")}.evicted`;
+    try {
+      await rename2(path, tomb);
+    } catch (error51) {
+      if (code(error51) === "ENOENT") return true;
+      throw new AuthLockFaultError(path);
+    }
+    await rm2(tomb, { recursive: true, force: true }).catch(() => {
+    });
+    return true;
+  }, 0);
+  return result === GUARD_BUSY ? false : result;
 }
 var LOCK_SLACK_MS = 20;
+var RELEASE_WAIT_MS = 2e3;
 async function authLock(home, fn, waitMs = 1e4) {
   const deadline = Date.now() + waitMs;
   await mkdir2(home, { recursive: true, mode: 448 });
   const path = join2(home, "auth.lock");
-  while (true) {
+  for (let first = true; ; first = false) {
+    if (!first && Date.now() >= deadline) throw new AuthBusyError();
     try {
       await mkdir2(path, { mode: 448 });
       break;
     } catch (error51) {
-      if (error51.code !== "EEXIST") throw error51;
-      if (await evictIfStale(path)) continue;
+      if (code(error51) !== "EEXIST") throw error51;
+      if (await evictIfStale(home, path)) continue;
       const left = deadline - Date.now() - LOCK_SLACK_MS;
       if (left <= 0) throw new AuthBusyError();
       await new Promise((resolve3) => setTimeout(resolve3, Math.min(50, left)));
     }
   }
+  const mine = await lstat(path).then((info) => info.ino, () => void 0);
   const owner = randomBytes(16).toString("hex");
   const published = await writeFile2(join2(path, "pid"), String(process.pid)).then(() => writeFile2(join2(path, "owner"), owner)).then(() => true, () => false);
   try {
     return await fn();
   } finally {
-    const current = await readFile2(join2(path, "owner"), "utf8").catch(() => void 0);
-    if (!published || current === owner) await rm2(path, { recursive: true, force: true });
+    await guarded(home, async () => {
+      const ours = published ? await readFile2(join2(path, "owner"), "utf8").then((current) => current === owner, () => false) : await lstat(path).then((info) => info.ino === mine, () => false);
+      if (ours) await rm2(path, { recursive: true, force: true });
+    }, RELEASE_WAIT_MS);
   }
 }
 async function connectionRequest(home = dataHome(), lockWaitMs) {
@@ -31532,7 +31577,7 @@ async function accessToken(home, current, fetcher = fetch, rejectedToken) {
 }
 
 // plugins/loom-memory/src/agent/capture-lock.ts
-import { mkdir as mkdir3, readFile as readFile3, rename as rename3, rm as rm3, stat as stat2, writeFile as writeFile3 } from "node:fs/promises";
+import { mkdir as mkdir3, readFile as readFile3, rename as rename3, rm as rm3, stat, writeFile as writeFile3 } from "node:fs/promises";
 import { join as join3 } from "node:path";
 import { randomUUID as randomUUID2 } from "node:crypto";
 var DEFAULT_WAIT_MS = 12e3;
@@ -31549,7 +31594,7 @@ function alive2(pid) {
 async function evictIfStale2(path) {
   let info;
   try {
-    info = await stat2(path);
+    info = await stat(path);
   } catch {
     return true;
   }
@@ -31557,7 +31602,7 @@ async function evictIfStale2(path) {
   const pid = Number(await readFile3(join3(path, "pid"), "utf8").catch(() => ""));
   const published = Number.isInteger(pid) && pid > 0;
   if (published ? alive2(pid) && age <= STALE_HOLD_MS : age <= UNPUBLISHED_GRACE_MS) return false;
-  const again = await stat2(path).catch(() => void 0);
+  const again = await stat(path).catch(() => void 0);
   if (!again || again.ino !== info.ino) return true;
   const tomb = `${path}.${randomUUID2()}.evicted`;
   try {
@@ -33107,23 +33152,23 @@ var ServerResultSchema = union([
   CreateTaskResultSchema
 ]);
 var McpError = class _McpError extends Error {
-  constructor(code, message2, data) {
-    super(`MCP error ${code}: ${message2}`);
-    this.code = code;
+  constructor(code2, message2, data) {
+    super(`MCP error ${code2}: ${message2}`);
+    this.code = code2;
     this.data = data;
     this.name = "McpError";
   }
   /**
    * Factory method to create the appropriate error type based on the error code and data
    */
-  static fromError(code, message2, data) {
-    if (code === ErrorCode.UrlElicitationRequired && data) {
+  static fromError(code2, message2, data) {
+    if (code2 === ErrorCode.UrlElicitationRequired && data) {
       const errorData = data;
       if (errorData.elicitations) {
         return new UrlElicitationRequiredError(errorData.elicitations, message2);
       }
     }
-    return new _McpError(code, message2, data);
+    return new _McpError(code2, message2, data);
   }
 };
 var UrlElicitationRequiredError = class extends McpError {
@@ -33250,8 +33295,8 @@ import { existsSync as existsSync2 } from "node:fs";
 import { openSync as openSync2, closeSync as closeSync2, fstatSync, readSync as readSync2 } from "node:fs";
 
 // plugins/loom-memory/src/agent/store.ts
-import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, chmodSync, statSync as statSync4, openSync, closeSync, readSync } from "node:fs";
+import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+import { mkdirSync, chmodSync as chmodSync2, statSync as statSync4, openSync, closeSync, readSync } from "node:fs";
 import { join as join6 } from "node:path";
 import { randomUUID as randomUUID4 } from "node:crypto";
 
@@ -33359,14 +33404,14 @@ function resplit(text, lengths) {
 }
 function fileStat(path) {
   try {
-    const stat4 = statSync4(path, { bigint: true });
-    if (stat4.ino === 0n) return void 0;
+    const stat3 = statSync4(path, { bigint: true });
+    if (stat3.ino === 0n) return void 0;
     const safe = BigInt(Number.MAX_SAFE_INTEGER);
     return {
-      identity: `${stat4.dev}:${stat4.ino}`,
-      recorded: `${Number(stat4.dev)}:${Number(stat4.ino)}`,
-      unambiguous: stat4.dev <= safe && stat4.ino <= safe,
-      size: Number(stat4.size)
+      identity: `${stat3.dev}:${stat3.ino}`,
+      recorded: `${Number(stat3.dev)}:${Number(stat3.ino)}`,
+      unambiguous: stat3.dev <= safe && stat3.ino <= safe,
+      size: Number(stat3.size)
     };
   } catch {
     return void 0;
@@ -33397,8 +33442,8 @@ var Store = class {
     this.config = config2;
     const dir = join6(home, "accounts", accountKey(config2));
     mkdirSync(dir, { recursive: true, mode: 448 });
-    this.db = new DatabaseSync(join6(dir, "capture.sqlite"));
-    chmodSync(join6(dir, "capture.sqlite"), 384);
+    this.db = new DatabaseSync2(join6(dir, "capture.sqlite"));
+    chmodSync2(join6(dir, "capture.sqlite"), 384);
     this.db.exec(`
 			PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
 			CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, session TEXT NOT NULL,
@@ -33865,17 +33910,17 @@ function collect(store, sourceId) {
       if (!source.path || source.sealed) return;
       const fd = openSync2(source.path, "r");
       try {
-        const stat4 = fstatSync(fd);
-        if (!stat4.isFile()) throw new Error("Transcript path is not a regular file.");
-        const identity = `${stat4.dev}:${stat4.ino}`;
-        let offset = identity !== source.identity || stat4.size < source.offset ? 0 : source.offset;
+        const stat3 = fstatSync(fd);
+        if (!stat3.isFile()) throw new Error("Transcript path is not a regular file.");
+        const identity = `${stat3.dev}:${stat3.ino}`;
+        let offset = identity !== source.identity || stat3.size < source.offset ? 0 : source.offset;
         const tail = (position) => tailHash(fd, position);
         if (offset && source.tail_hash && tail(offset) !== source.tail_hash) offset = 0;
-        if (stat4.size === offset) {
+        if (stat3.size === offset) {
           store.db.prepare("UPDATE sources SET error=NULL WHERE id=?").run(source.id);
           return;
         }
-        let bytes = Math.min(READ_BYTES, stat4.size - offset);
+        let bytes = Math.min(READ_BYTES, stat3.size - offset);
         let buffer;
         let end;
         do {
@@ -33883,8 +33928,8 @@ function collect(store, sourceId) {
           const read = readSync2(fd, buffer, 0, bytes, offset);
           buffer = buffer.subarray(0, read);
           end = buffer.lastIndexOf(10);
-          if (end >= 0 || bytes >= stat4.size - offset || bytes >= MAX_RECORD_BYTES) break;
-          bytes = Math.min(bytes * 2, MAX_RECORD_BYTES, stat4.size - offset);
+          if (end >= 0 || bytes >= stat3.size - offset || bytes >= MAX_RECORD_BYTES) break;
+          bytes = Math.min(bytes * 2, MAX_RECORD_BYTES, stat3.size - offset);
         } while (true);
         if (end < 0) {
           store.db.prepare("UPDATE sources SET error=? WHERE id=?").run(
@@ -33904,7 +33949,7 @@ function collect(store, sourceId) {
           start = newline + 1;
         }
         offset += start;
-        store.db.prepare("UPDATE sources SET offset=?,identity=?,tail_hash=?,error=? WHERE id=?").run(offset, identity, tail(offset), offset < stat4.size ? "Catching up with transcript." : null, source.id);
+        store.db.prepare("UPDATE sources SET offset=?,identity=?,tail_hash=?,error=? WHERE id=?").run(offset, identity, tail(offset), offset < stat3.size ? "Catching up with transcript." : null, source.id);
       } finally {
         closeSync2(fd);
       }
@@ -34076,9 +34121,9 @@ var NAMED = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
 function decodeLabel(value2) {
   return value2.replace(/&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-fA-F]+);/g, (whole, ref2) => {
     if (!ref2.startsWith("#")) return NAMED[ref2];
-    const code = ref2[1] === "x" ? Number.parseInt(ref2.slice(2), 16) : Number.parseInt(ref2.slice(1), 10);
-    const valid = code <= 1114111 && !(code >= 55296 && code <= 57343);
-    return valid ? String.fromCodePoint(code) : whole;
+    const code2 = ref2[1] === "x" ? Number.parseInt(ref2.slice(2), 16) : Number.parseInt(ref2.slice(1), 10);
+    const valid = code2 <= 1114111 && !(code2 >= 55296 && code2 <= 57343);
+    return valid ? String.fromCodePoint(code2) : whole;
   });
 }
 function episodeLabel(attrs) {
@@ -34356,15 +34401,15 @@ function sessionOrientation(store, project, settings, now = Date.now()) {
 
 // plugins/loom-memory/src/agent/runtime.ts
 import { createHash as createHash3 } from "node:crypto";
-import { mkdir as mkdir4, readdir, rm as rm5, stat as stat3, writeFile as writeFile4 } from "node:fs/promises";
+import { mkdir as mkdir4, readdir, rm as rm5, stat as stat2, writeFile as writeFile4 } from "node:fs/promises";
 import { join as join10 } from "node:path";
 
 // plugins/loom-memory/src/memory.ts
 var MemoryApiError = class extends Error {
-  constructor(status2, code, detail) {
-    super(`memory ${status2} ${code}`);
+  constructor(status2, code2, detail) {
+    super(`memory ${status2} ${code2}`);
     this.status = status2;
-    this.code = code;
+    this.code = code2;
     this.detail = detail;
     this.name = "MemoryApiError";
   }
@@ -34407,8 +34452,8 @@ function createMemoryClient(baseUrl, options = {}) {
     }
     const parsed = text ? safeJson(text) : null;
     if (!res.ok) {
-      const code = parsed && typeof parsed === "object" && typeof parsed.error === "string" ? parsed.error : `http_${res.status}`;
-      throw new MemoryApiError(res.status, code, parsed);
+      const code2 = parsed && typeof parsed === "object" && typeof parsed.error === "string" ? parsed.error : `http_${res.status}`;
+      throw new MemoryApiError(res.status, code2, parsed);
     }
     return parsed;
   }
@@ -34660,6 +34705,9 @@ function ambiguity(project, graphs2) {
   });
   return { project, graphs: bindings.map((graph) => graph ?? "personal"), bindings };
 }
+function bind(base, binding) {
+  base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(binding.session, binding.cwd, binding.file, binding.graph);
+}
 var Routing = class {
   constructor(home) {
     this.home = home;
@@ -34716,17 +34764,8 @@ var Routing = class {
     }
     if (scope.session) {
       const project = base.transaction(() => {
-        const existing = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(scope.session);
-        if (existing) return existing;
-        const legacy = base.db.prepare("SELECT 1 FROM sources WHERE session=? UNION SELECT 1 FROM receipts WHERE session=? LIMIT 1").get(scope.session, scope.session);
-        const selected = scope.cwd ? resolveProject(scope.cwd) : void 0;
-        const binding = {
-          session: scope.session,
-          cwd: scope.cwd ?? "",
-          file: selected?.file ?? null,
-          graph: legacy || !selected?.file ? base.config.graph ?? null : selected.graph
-        };
-        base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(binding.session, binding.cwd, binding.file, binding.graph);
+        const { binding, existing } = this.binding(base, scope.session, scope.cwd);
+        if (!existing) bind(base, binding);
         return binding;
       });
       return { store: this.open({ ...base.config, graph: project.graph ?? void 0 }), project };
@@ -34747,6 +34786,20 @@ var Routing = class {
       throw new RoutingError("Pass the current Loom receipt or an absolute project cwd so the tool uses the correct .loom.yml graph.", "scope_required");
     }
     return { store: base };
+  }
+  /** The session's recorded binding, or the one it would get (not written). Sessions
+   * collected before project routing keep their original graph. */
+  binding(base, session, cwd) {
+    const existing = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session);
+    if (existing) return { binding: existing, existing: true };
+    const legacy = base.db.prepare("SELECT 1 FROM sources WHERE session=? UNION SELECT 1 FROM receipts WHERE session=? LIMIT 1").get(session, session);
+    const selected = cwd ? resolveProject(cwd) : void 0;
+    return { existing: false, binding: {
+      session,
+      cwd: cwd ?? "",
+      file: selected?.file ?? null,
+      graph: legacy || !selected?.file ? base.config.graph ?? null : selected.graph
+    } };
   }
   /** Caller holds capture.lock. The journal makes partial cross-database progress
    * restartable: target cursors are installed once, before their sources activate. */
@@ -34790,28 +34843,35 @@ var Routing = class {
     }
   }
   /** `proceed` throws once the caller's answer has gone out (a tool deadline). It is
-   * checked once the capture lock is held and again just before the switch is journaled,
-   * so a switch that waited on the lock past that answer changes nothing. */
+   * checked once the capture lock is held, before catching up, and last inside the write
+   * transaction (after SQLite's writer wait) that records the binding or journals the
+   * switch. Until then nothing of this call is written, so a call that runs past its
+   * answer leaves no binding and changes no graph. */
   async switchGraph(scope, graph, proceed = () => {
   }) {
     return captureLock(this.home, async () => {
       proceed();
       await this.recover();
       const base = await this.base();
-      const selected = await this.select(scope);
       let session = scope.session;
-      if (scope.receipt) session = selected.store.db.prepare("SELECT session FROM receipts WHERE id=? AND state='open'").get(scope.receipt)?.session;
+      if (scope.receipt) {
+        const selected = await this.select({ receipt: scope.receipt });
+        session = selected.store.db.prepare("SELECT session FROM receipts WHERE id=? AND state='open'").get(scope.receipt)?.session;
+      } else if (!session) await this.select(scope);
       if (!session) throw new Error("Switching a running session requires its current receipt or session_id. Use cwd with session_id when recall was unavailable.");
-      let binding = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session);
-      if (!binding) binding = (await this.select({ session, cwd: scope.cwd })).project;
+      const { binding, existing } = this.binding(base, session, scope.cwd);
       if (!binding.cwd && scope.cwd) Object.assign(binding, resolveProject(scope.cwd));
       if (!binding.cwd) throw new Error("Pass the absolute project cwd to establish .loom.yml before switching.");
       const current = this.open({ ...base.config, graph: binding.graph ?? void 0 });
       const file2 = binding.file ?? join8(binding.cwd, ".loom.yml");
       proceed();
       if ((binding.graph ?? null) === graph) {
-        writeProjectGraph(file2, graph);
-        base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file2, session);
+        base.transaction(() => {
+          proceed();
+          writeProjectGraph(file2, graph);
+          if (!existing) bind(base, binding);
+          base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file2, session);
+        });
         return { switched: false, graph: graph ?? "personal", file: file2 };
       }
       const sources = current.sources().filter((source) => !source.sealed && source.session === session);
@@ -34825,9 +34885,9 @@ var Routing = class {
           if (i === 99) throw new Error("Transcript is still catching up. Retry the graph switch shortly.");
         }
       }
-      proceed();
       const change = { id: randomUUID7(), session, from: binding.graph, graph, file: file2, cwd: binding.cwd, sources, phase: "prepared" };
       base.transaction(() => {
+        proceed();
         for (const destination of [change.from, graph]) base.db.prepare("INSERT OR IGNORE INTO project_graphs VALUES (?)").run(destination ?? "");
         base.db.prepare("INSERT INTO graph_switches VALUES (?,?)").run(session, JSON.stringify(change));
       });
@@ -43462,10 +43522,10 @@ async function finishLoginFromUrl(home, callbackUrl) {
   }
   const url2 = new URL(pasted);
   if (url2.searchParams.get("error")) throw new LoginError("The sign-in was cancelled or refused. Open the login link again.");
-  const code = url2.searchParams.get("code"), state = url2.searchParams.get("state");
-  if (!code || !state) throw new LoginError("callback_url has no code and state. Paste the full address, including everything after the ?.");
+  const code2 = url2.searchParams.get("code"), state = url2.searchParams.get("state");
+  if (!code2 || !state) throw new LoginError("callback_url has no code and state. Paste the full address, including everything after the ?.");
   const response = await fetch(
-    `${loopback(live.port, CALLBACK_PATH)}?${new URLSearchParams({ code, state })}`,
+    `${loopback(live.port, CALLBACK_PATH)}?${new URLSearchParams({ code: code2, state })}`,
     { redirect: "error", signal: AbortSignal.timeout(3e4) }
   );
   const outcome2 = decodeURIComponent(response.headers.get("x-loom-login") ?? "");
@@ -43572,12 +43632,12 @@ async function runLoginListener(home = dataHome(), options = {}) {
     })) authorize.searchParams.set(name, value2);
     return authorize.toString();
   }
-  async function exchange(code, state) {
+  async function exchange(code2, state) {
     const digest3 = state ? digestOf(state) : "";
     const flow = flows.get(digest3);
     flows.delete(digest3);
     if (!flow || Date.now() - flow.createdAt > callbackTtl) throw new LoginError("This sign-in does not belong to a current Loom login on this machine, or it expired. Open the login link again.");
-    if (!code) throw new LoginError("The sign-in did not return an authorization code.");
+    if (!code2) throw new LoginError("The sign-in did not return an authorization code.");
     const connected = await currentEnrollment(home);
     if (signedIn || connected?.oauth && !connected.oauth.needsReconnect) return false;
     if (enrollmentUrl(await currentEnrollment(home)) !== issuer || flow.client.issuer !== issuer) {
@@ -43588,7 +43648,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
       headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
       body: new URLSearchParams({
         grant_type: "authorization_code",
-        code,
+        code: code2,
         code_verifier: flow.verifier,
         client_id: flow.client.clientId,
         redirect_uri: flow.client.redirectUri
@@ -44006,7 +44066,7 @@ async function claimNotice(home, session, link) {
   const now = Date.now();
   for (const entry of await readdir(dir).catch(() => [])) {
     const path = join10(dir, entry);
-    const age = await stat3(path).then((info) => now - info.mtimeMs, () => 0);
+    const age = await stat2(path).then((info) => now - info.mtimeMs, () => 0);
     if (age > NOTICE_MAX_AGE_MS) await rm5(path, { force: true }).catch(() => {
     });
   }

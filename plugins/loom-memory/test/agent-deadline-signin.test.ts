@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -138,6 +140,85 @@ describe("the auth lock", () => {
 		writeFileSync(join(home, "auth.lock", "pid"), String(process.pid));
 		await expect(authLock(home, async () => "taken", 300)).rejects.toBeInstanceOf(AuthBusyError);
 	});
+	it("refuses a dangling symlink at auth.lock as a fault at once, instead of spinning past its wait", async () => {
+		const home = scratch();
+		symlinkSync(join(home, "missing"), join(home, "auth.lock"));
+		const began = Date.now();
+		await expect(authLock(home, async () => "taken", 30)).rejects.toBeInstanceOf(AuthLockFaultError);
+		expect(Date.now() - began).toBeLessThan(500);
+		expect(lstatSync(join(home, "auth.lock")).isSymbolicLink()).toBe(true);
+	});
+	it("refuses a symlink to a directory as a fault, not a held lock", async () => {
+		const home = scratch();
+		mkdirSync(join(home, "elsewhere"));
+		writeFileSync(join(home, "elsewhere", "pid"), String(2 ** 22 + 7));
+		symlinkSync(join(home, "elsewhere"), join(home, "auth.lock"));
+		await expect(authLock(home, async () => "taken", 2_000)).rejects.toBeInstanceOf(AuthLockFaultError);
+		expect(existsSync(join(home, "elsewhere", "pid"))).toBe(true);
+	});
+	it.skipIf(process.getuid?.() === 0)("calls a stale lock that cannot be renamed aside a fault, instead of spinning past its wait", async () => {
+		const home = scratch();
+		mkdirSync(join(home, "auth.lock"));
+		writeFileSync(join(home, "auth.lock", "pid"), String(2 ** 22 + 7));
+		// The guard exists while the directory is writable; then the rename is forbidden.
+		writeFileSync(join(home, "auth.guard"), "");
+		chmodSync(home, 0o500);
+		cleanup.push(() => chmodSync(home, 0o700));
+		const began = Date.now();
+		const refused = authLock(home, async () => "taken", 30);
+		await expect(refused).rejects.toBeInstanceOf(AuthLockFaultError);
+		await expect(refused).rejects.toThrow(`(${join(home, "auth.lock")})`);
+		expect(Date.now() - began).toBeLessThan(500);
+	});
+	it("does not take the lock on a wake that comes after its wait, even once the holder let go", async () => {
+		const home = scratch();
+		const lock = join(home, "auth.lock");
+		mkdirSync(lock); writeFileSync(join(lock, "pid"), String(process.pid));
+		// The event loop is held from 10 ms to 120 ms; the holder lets go at the end of it.
+		setTimeout(() => { const until = Date.now() + 110; while (Date.now() < until) { /* busy */ } rmSync(lock, { recursive: true, force: true }); }, 10);
+		let ran = false;
+		await expect(authLock(home, async () => { ran = true; }, 50)).rejects.toBeInstanceOf(AuthBusyError);
+		expect(ran).toBe(false);
+	});
+	it("takes over from an exited holder only while it holds the guard", async () => {
+		const home = scratch();
+		await authLock(home, async () => undefined);
+		mkdirSync(join(home, "auth.lock"));
+		writeFileSync(join(home, "auth.lock", "pid"), String(2 ** 22 + 7));
+		// Another process is mid-takeover or mid-release.
+		const other = new DatabaseSync(join(home, "auth.guard"));
+		other.exec("BEGIN IMMEDIATE");
+		try {
+			await expect(authLock(home, async () => "taken", 200)).rejects.toBeInstanceOf(AuthBusyError);
+			expect(readFileSync(join(home, "auth.lock", "pid"), "utf8")).toBe(String(2 ** 22 + 7));
+		} finally { other.exec("ROLLBACK"); other.close(); }
+		expect(await authLock(home, async () => "taken", 200)).toBe("taken");
+	});
+	it("releases its own lock only under the guard", async () => {
+		const home = scratch();
+		const other = new DatabaseSync(join(home, "auth.guard"));
+		cleanup.push(() => other.close());
+		const done = authLock(home, async () => { other.exec("BEGIN IMMEDIATE"); });
+		await new Promise(resolve => setTimeout(resolve, 100));
+		// The callback has finished; its release waits for the guard.
+		expect(existsSync(join(home, "auth.lock"))).toBe(true);
+		other.exec("ROLLBACK");
+		await done;
+		expect(existsSync(join(home, "auth.lock"))).toBe(false);
+	});
+	it("lets one waiter at a time in when many take over from the same exited holder", async () => {
+		const home = scratch();
+		mkdirSync(join(home, "auth.lock"));
+		writeFileSync(join(home, "auth.lock", "pid"), String(2 ** 22 + 7));
+		let inside = 0, most = 0, done = 0;
+		await Promise.all(Array.from({ length: 12 }, () => authLock(home, async () => {
+			most = Math.max(most, ++inside);
+			await new Promise(resolve => setTimeout(resolve, 2));
+			inside--; done++;
+		}, 5_000)));
+		expect(most).toBe(1);
+		expect(done).toBe(12);
+	});
 	it("refuses a regular file at auth.lock as a fault and leaves it", async () => {
 		const home = scratch();
 		writeFileSync(join(home, "auth.lock"), "not a lock");
@@ -218,6 +299,45 @@ describe("graph tools against the tool deadline", () => {
 		const base = await runtime.routing.base();
 		expect(base.db.prepare("SELECT graph FROM project_sessions WHERE session='s'").get()).toBeUndefined();
 		expect(base.db.prepare("SELECT session FROM graph_switches").all()).toEqual([]);
+	});
+	/** A session with no binding yet, whose call passes the first `admitted` deadline checks. */
+	async function unbound() {
+		const home = scratch(); await saveConfig({ token: "fixture", url: "http://127.0.0.1:9" }, home);
+		writeFileSync(join(home, ".loom.yml"), "# settings\n");
+		const runtime = createRuntime(home); cleanup.push(() => runtime.close());
+		const base = await runtime.routing.base();
+		const untouched = () => {
+			expect(base.db.prepare("SELECT graph FROM project_sessions WHERE session='s'").get()).toBeUndefined();
+			expect(base.db.prepare("SELECT session FROM graph_switches").all()).toEqual([]);
+			expect(resolveProject(home).graph).not.toBe("neuradex");
+		};
+		return { home, runtime, untouched };
+	}
+	const after = (admitted: number) => { let calls = 0; return () => { if (++calls > admitted) throw new Error("deadline passed"); }; };
+	it.each([[1, "while setting up"], [2, "before journaling"]])("a switch admitted in time leaves no binding when the deadline passes after %i check(s), %s", async admitted => {
+		const { home, runtime, untouched } = await unbound();
+		await expect(runtime.routing.switchGraph({ session: "s", cwd: home }, "neuradex", after(admitted))).rejects.toThrow("deadline passed");
+		untouched();
+	});
+	it("a switch to the graph a new session already has leaves no binding when the deadline passes", async () => {
+		const { home, runtime, untouched } = await unbound();
+		await expect(runtime.routing.switchGraph({ session: "s", cwd: home }, null, after(2))).rejects.toThrow("deadline passed");
+		untouched();
+		expect(readFileSync(join(home, ".loom.yml"), "utf8")).toBe("# settings\n");
+	});
+	it("a switch that waits on another SQLite writer past the deadline does not journal", async () => {
+		const { home, runtime, untouched } = await unbound();
+		const accounts = join(home, "accounts");
+		const db = join(accounts, readdirSync(accounts)[0]!, "capture.sqlite");
+		// Another process holds the routing ledger's write lock for 400 ms.
+		const holder = spawn(process.execPath, ["--no-warnings", "-e",
+			"const d=new (require('node:sqlite').DatabaseSync)(process.argv[1]);d.exec('PRAGMA busy_timeout=3000;BEGIN IMMEDIATE');console.log('held');setTimeout(()=>d.exec('ROLLBACK'),400)", db]);
+		cleanup.push(() => holder.kill());
+		await new Promise(resolve => holder.stdout.once("data", resolve));
+		const deadline = Date.now() + 150;
+		await expect(runtime.routing.switchGraph({ session: "s", cwd: home }, "neuradex", () => { if (Date.now() >= deadline) throw new Error("deadline passed"); }))
+			.rejects.toThrow("deadline passed");
+		untouched();
 	});
 	it("switch_graph still switches when the capture lock is let go before the deadline", async () => {
 		const home = scratch(); await saveConfig({ token: "fixture", url: "http://127.0.0.1:9" }, home);
