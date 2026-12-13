@@ -9,10 +9,10 @@ const API_URL = "https://api.neuradex.ai";
 interface Pending { nonce: string; public_key: JWK; private_key: JWK; expiresAt: number }
 
 /** Short exclusive lock shared by hook/MCP processes, including refresh rotation. */
-export async function authLock<T>(home: string, fn: () => Promise<T>): Promise<T> {
+export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 10_000): Promise<T> {
 	await mkdir(home, { recursive: true, mode: 0o700 });
 	const path = join(home, "auth.lock");
-	const deadline = Date.now() + 10_000;
+	const deadline = Date.now() + waitMs;
 	while (true) {
 		try { await mkdir(path, { mode: 0o700 }); break; }
 		catch (error) {
@@ -27,7 +27,7 @@ export async function authLock<T>(home: string, fn: () => Promise<T>): Promise<T
 	try { return await fn(); } finally { await rm(path, { recursive: true, force: true }); }
 }
 
-export async function connectionRequest(home = dataHome()): Promise<{ nonce: string; public_key: JWK }> {
+export async function connectionRequest(home = dataHome(), lockWaitMs?: number): Promise<{ nonce: string; public_key: JWK }> {
 	return authLock(home, async () => {
 		let pending: Pending | undefined;
 		try { pending = JSON.parse(await readFile(join(home, "connection.json"), "utf8")); } catch { /* first connection */ }
@@ -38,7 +38,7 @@ export async function connectionRequest(home = dataHome()): Promise<{ nonce: str
 			await atomicJson(join(home, "connection.json"), pending);
 		}
 		return { nonce: pending.nonce, public_key: pending.public_key };
-	});
+	}, lockWaitMs);
 }
 
 export const tokensSchema = z.object({ access_token: z.string().min(1), refresh_token: z.string().min(1),
@@ -140,7 +140,8 @@ export async function completeConnection(encrypted: string, home = dataHome(), f
 }
 
 /** Never race two rotating refreshes or replay a queue under a newly signed-in user. */
-export async function accessToken(home: string, current: Config, fetcher = fetch, rejectedToken?: string): Promise<string> {
+export async function accessToken(home: string, current: Config, fetcher = fetch, rejectedToken?: string,
+	limits: { lockWaitMs?: number; timeoutMs?: number } = {}): Promise<string> {
 	if (!current.oauth) return current.token;
 	return authLock(home, async () => {
 		const latest = await readConfig(home);
@@ -152,7 +153,7 @@ export async function accessToken(home: string, current: Config, fetcher = fetch
 		const response = await fetcher(`${latest.url}/oauth/token`, {
 			method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
 			body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: latest.oauth.refreshToken }),
-			redirect: "error", signal: AbortSignal.timeout(8000),
+			redirect: "error", signal: AbortSignal.timeout(limits.timeoutMs ?? 8000),
 		});
 		if (!response.ok) {
 			if (response.status === 400 || response.status === 401) {
@@ -166,7 +167,36 @@ export async function accessToken(home: string, current: Config, fetcher = fetch
 		const updated = { ...latest, token: tokens.access_token,
 			oauth: { refreshToken: tokens.refresh_token, expiresAt: Date.now() + tokens.expires_in * 1000 } };
 		await saveConfig(updated, home); Object.assign(current, { ...updated, graph: current.graph }); return updated.token;
-	});
+	}, limits.lockWaitMs);
+}
+
+/** Claude Code stops a headersHelper after 10 seconds. The helper ends well before:
+ * a killed helper could lose a refresh token Loom has just rotated. */
+export const MCP_HEADERS_BUDGET_MS = 7_000;
+const HELPER_LOCK_WAIT_MS = 1_000, HELPER_REFRESH_TIMEOUT_MS = 3_000, HELPER_PROBE_TIMEOUT_MS = 1_500;
+
+/** Whether Loom's MCP endpoint accepts the token: one cheap request.
+ * Only a 401 counts as a rejection; anything else (an outage, a timeout) is unknown. */
+async function tokenVerdict(endpoint: string, token: string, fetcher: typeof fetch, timeoutMs: number): Promise<"ok" | "rejected" | "unknown"> {
+	if (timeoutMs < 200) return "unknown";
+	try {
+		const response = await fetcher(endpoint, { method: "POST", redirect: "error", signal: AbortSignal.timeout(timeoutMs),
+			headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "loom-memory-headers", version: "1" } } }) });
+		await response.body?.cancel();
+		return response.status === 401 ? "rejected" : response.ok ? "ok" : "unknown";
+	} catch { return "unknown"; }
+}
+
+/** A token Loom rejects even right after a refresh: the sign-in is marked to need
+ * reconnecting, so the login link is offered again and a new sign-in may replace it. */
+async function markRejected(home: string, token: string): Promise<void> {
+	await authLock(home, async () => {
+		const latest = await readConfig(home);
+		if (latest.oauth && latest.token === token && !latest.oauth.needsReconnect) {
+			await saveConfig({ ...latest, oauth: { ...latest.oauth, needsReconnect: true } }, home);
+		}
+	}, HELPER_LOCK_WAIT_MS);
 }
 
 /**
@@ -174,15 +204,34 @@ export async function accessToken(home: string, current: Config, fetcher = fetch
  * headersHelper), so that server uses the plugin's sign-in instead of asking for a
  * second one. Only the plugin's OAuth credential, whose token is issued for Loom's MCP
  * endpoint, and only when the host names exactly that endpoint of the enrolled Loom.
- * Anything else, any error included, gives no header: the host then falls back to
- * its own MCP login.
+ * The token is checked against that endpoint first: one Loom rejects is refreshed
+ * once, and if the fresh one is rejected too the sign-in is marked to need
+ * reconnecting. Anything else, any error or a lock held by another process included,
+ * gives no header within MCP_HEADERS_BUDGET_MS: the host then falls back to its own
+ * MCP login.
  */
 export async function mcpHeaders(home: string, serverUrl: string | undefined, fetcher = fetch): Promise<Record<string, string>> {
+	const started = Date.now();
+	const left = () => MCP_HEADERS_BUDGET_MS - (Date.now() - started);
 	try {
 		const config = await readConfig(home);
 		if (!config.oauth || config.oauth.needsReconnect || !serverUrl) return {};
-		const trim = (url: string) => url.replace(/\/+$/, "");
-		if (trim(serverUrl) !== `${trim(config.url)}/mcp`) return {};
-		return { Authorization: `Bearer ${await accessToken(home, config, fetcher)}` };
+		// Exactly the registered endpoint, at most with one trailing slash.
+		const endpoint = `${config.url.replace(/\/+$/, "")}/mcp`;
+		if (serverUrl !== endpoint && serverUrl !== `${endpoint}/`) return {};
+		const limits = { lockWaitMs: HELPER_LOCK_WAIT_MS, timeoutMs: HELPER_REFRESH_TIMEOUT_MS };
+		const before = config.token;
+		let token = await accessToken(home, config, fetcher, undefined, limits);
+		if (await tokenVerdict(endpoint, token, fetcher, Math.min(HELPER_PROBE_TIMEOUT_MS, left())) !== "rejected") return { Authorization: `Bearer ${token}` };
+		if (token === before) {
+			// Rejected before its expiry (revoked, or Loom's keys rotated): one forced
+			// refresh, when there is time for it and a check of its result.
+			if (left() < HELPER_LOCK_WAIT_MS + HELPER_REFRESH_TIMEOUT_MS + HELPER_PROBE_TIMEOUT_MS) return {};
+			token = await accessToken(home, config, fetcher, token, limits);
+			const verdict = await tokenVerdict(endpoint, token, fetcher, Math.min(HELPER_PROBE_TIMEOUT_MS, left()));
+			if (verdict !== "rejected") return { Authorization: `Bearer ${token}` };
+		}
+		await markRejected(home, token);
+		return {};
 	} catch { return {}; }
 }

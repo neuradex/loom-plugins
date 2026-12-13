@@ -104,13 +104,23 @@ scanning a new process, a fresh home), so the hook keeps waiting while the proce
 still alive. Before, it gave up after 2 seconds if `login.json` was not written yet, and the
 session then started with no link line at all, only the host's "MCP server needs authentication"
 notice. If the link still is not ready at session start, or it changed since, the first prompt
-shows it, once per session and link (`login-notice.json` keeps a digest per session, never the
-link).
+shows it, once per session and link (`login-notice/` keeps one atomically written digest file
+per session, never the link). The sign-in part of a hook keeps to a deadline 10 seconds after
+the hook process started, within the hooks' 12. The listener wait and the auth-lock wait are cut
+to fit, and if the lock is busy the request is left to `memory_status`.
 
 That host notice is about the remote `loom` server, which Claude Code connects to by itself.
 Its `.mcp.json` entry now has a `headersHelper` (`cli.js mcp-headers`) that gives Claude Code the
 plugin's own credential, a token Loom issued for its MCP endpoint. It gives it only for exactly
-the enrolled Loom's `/mcp` URL (`CLAUDE_CODE_MCP_SERVER_URL`), and never on any error. Once the
+the enrolled Loom's `/mcp` URL (`CLAUDE_CODE_MCP_SERVER_URL`, one trailing slash at most), and
+never on any error. It first checks the token with one request to that endpoint.
+- A token Loom rejects before its expiry is refreshed once.
+- If the fresh token is rejected too, or the refresh is refused, the sign-in is marked to need
+  reconnecting. The helper then gives no header, so Claude Code falls back to its own OAuth, the
+  login link is offered again, and a new browser sign-in may replace the credential.
+- The helper ends within 7 seconds, well inside Claude Code's 10-second limit: a 1-second
+  auth-lock wait, a 3-second refresh timeout and 1.5-second checks. A busy lock or a slow Loom
+  gives `{}`, never a helper killed after Loom rotated the refresh token. Once the
 plugin is signed in, `loom` connects with no second login: from the next session, or right away
 after Reconnect in `/mcp`. Before sign-in the notice remains, and the login line says the plugin
 sign-in clears it. Codex, which has no `headersHelper`, keeps its own login for `loom`.

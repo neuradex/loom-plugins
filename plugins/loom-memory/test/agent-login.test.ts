@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -10,7 +10,7 @@ import { SignJWT } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { credentialRedactor, readConfig, retireLoginKeys, saveConfig } from "../src/agent/config.js";
-import { enroll, mcpHeaders } from "../src/agent/auth.js";
+import { enroll, MCP_HEADERS_BUDGET_MS, mcpHeaders } from "../src/agent/auth.js";
 import { Redactor } from "../src/agent/redact.js";
 import { ALREADY_CONNECTED, CLIENT_FILE, directLoginLink, finishLoginFromUrl, LOGIN_FILE, loginGuidance, loginLink, runLoginListener, shellQuote } from "../src/agent/login.js";
 import { connectionHook, createRuntime, mergeHookOutput } from "../src/agent/runtime.js";
@@ -23,11 +23,13 @@ const sign = (sub = USER_ID) => new SignJWT({ scope: "memory:read memory:write" 
 /** A stand-in for Loom's authorization server with the same rules as nd-cloud's
  * gateway: exact redirect_uri match, S256 PKCE, single-use codes. The identity
  * provider's login page is skipped: /oauth/authorize redirects straight back. */
-interface Fake { url: string; registrations: Array<{ redirect_uris: string[] }>; tokenRequests: URLSearchParams[]; accountId: string; tokenGate?: Promise<void>; close(): Promise<void> }
+interface Fake { url: string; registrations: Array<{ redirect_uris: string[] }>; tokenRequests: URLSearchParams[]; accountId: string; tokenGate?: Promise<void>;
+	/** Access tokens /mcp answers with 401; `rejectAll` refuses every token. */
+	rejected: Set<string>; rejectAll?: boolean; refreshTokens: Set<string>; close(): Promise<void> }
 async function fakeLoom(): Promise<Fake> {
 	const clients = new Map<string, string[]>();
 	const codes = new Map<string, { challenge: string; clientId: string; redirectUri: string }>();
-	const fake = { registrations: [] as Array<{ redirect_uris: string[] }>, tokenRequests: [] as URLSearchParams[], accountId: USER_ID } as Fake;
+	const fake = { registrations: [] as Array<{ redirect_uris: string[] }>, tokenRequests: [] as URLSearchParams[], accountId: USER_ID, rejected: new Set<string>(), refreshTokens: new Set<string>() } as Fake;
 	const server: Server = createServer(async (req, res) => {
 		const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk as Buffer);
 		const body = Buffer.concat(chunks).toString();
@@ -52,12 +54,20 @@ async function fakeLoom(): Promise<Fake> {
 		if (url.pathname === "/oauth/token") {
 			const form = new URLSearchParams(body); fake.tokenRequests.push(form);
 			await fake.tokenGate;
+			if (form.get("grant_type") === "refresh_token") {
+				// Rotating: a refresh token works once.
+				if (!fake.refreshTokens.delete(form.get("refresh_token")!)) return json(400, { error: "invalid_grant" });
+				const refresh = `refresh-${randomUUID()}`; fake.refreshTokens.add(refresh);
+				return json(200, { access_token: await sign(fake.accountId), token_type: "Bearer", expires_in: 3600, refresh_token: refresh, scope: "memory:read memory:write" });
+			}
 			const grant = codes.get(form.get("code")!); codes.delete(form.get("code")!);
 			if (!grant || createHash("sha256").update(form.get("code_verifier")!).digest("base64url") !== grant.challenge
 				|| form.get("client_id") !== grant.clientId || form.get("redirect_uri") !== grant.redirectUri) return json(400, { error: "invalid_grant" });
 			return json(200, { access_token: await sign(fake.accountId), token_type: "Bearer", expires_in: 3600, refresh_token: `refresh-${randomUUID()}`, scope: "memory:read memory:write" });
 		}
 		if (url.pathname === "/mcp") {
+			const bearer = String(req.headers.authorization ?? "").replace(/^Bearer /, "");
+			if (fake.rejectAll || fake.rejected.has(bearer)) { res.writeHead(401); return res.end(); }
 			return json(200, { result: { content: [{ type: "text", text: JSON.stringify({ graphs: [{ kind: "personal", id: fake.accountId }] }) }] } });
 		}
 		json(404, {});
@@ -884,7 +894,9 @@ describe("the plugin's own browser login", () => {
 		expect((await connectionHook({ hook_event_name: "SessionStart", session_id: "s1" }, home, { launch })).systemMessage).toBeDefined();
 		// The record keeps no part of the link's secret.
 		const key = new URL(String(first.systemMessage).match(/sign in: (\S+)/)![1]!).pathname.split("/")[2]!;
-		expect(await readFile(join(home, "login-notice.json"), "utf8")).not.toContain(key);
+		const records = await readdir(join(home, "login-notice"));
+		expect(records.length).toBeGreaterThan(0);
+		for (const name of records) expect(name + await readFile(join(home, "login-notice", name), "utf8")).not.toContain(key);
 	});
 
 	it("lets the host's remote loom server use the plugin's sign-in, only for the enrolled Loom's MCP endpoint", async () => {
@@ -899,5 +911,99 @@ describe("the plugin's own browser login", () => {
 		expect(await mcpHeaders(home, `${fake.url}/mcp`)).toEqual({});
 		await saveConfig({ token: "legacy-static", url: fake.url }, home);
 		expect(await mcpHeaders(home, `${fake.url}/mcp`)).toEqual({});
+	});
+
+	describe("the remote loom server's headersHelper", () => {
+		const signedIn = async (home: string, fake: Fake, expiresIn = 3_600_000) => {
+			const token = await sign(); const refreshToken = `refresh-${randomUUID()}`; fake.refreshTokens.add(refreshToken);
+			// A distinct token: sign() within the same second gives the same JWT.
+			const own = `${token}.${randomUUID().slice(0, 8)}`;
+			await saveConfig({ token: own, userId: USER_ID, url: fake.url, oauth: { refreshToken, expiresAt: Date.now() + expiresIn } }, home);
+			return { token: own, refreshToken };
+		};
+
+		it("refreshes a token Loom rejects before its expiry, and hands out the fresh one", async () => {
+			const { home, fake } = await setup();
+			const { token, refreshToken } = await signedIn(home, fake);
+			fake.rejected.add(token);
+			const headers = await mcpHeaders(home, `${fake.url}/mcp`);
+			const saved = await readConfig(home);
+			expect(saved.token).not.toBe(token);
+			expect(saved.oauth?.refreshToken).not.toBe(refreshToken);
+			expect(headers).toEqual({ Authorization: `Bearer ${saved.token}` });
+		});
+
+		it("gives no header and asks for a new sign-in when even a fresh token is rejected, and a browser sign-in may then replace it", async () => {
+			const { home, fake } = await setup();
+			await signedIn(home, fake);
+			fake.rejectAll = true;
+			expect(await mcpHeaders(home, `${fake.url}/mcp`)).toEqual({});
+			expect((await readConfig(home)).oauth?.needsReconnect).toBe(true);
+			// The next call does not try again.
+			const requests = fake.tokenRequests.length;
+			expect(await mcpHeaders(home, `${fake.url}/mcp`)).toEqual({});
+			expect(fake.tokenRequests).toHaveLength(requests);
+			fake.rejectAll = false;
+			await enroll(home, { access_token: await sign(), refresh_token: "after-relogin", expires_in: 3600, scope: "memory:read memory:write" }, USER_ID, fetch, fake.url);
+			expect((await readConfig(home)).oauth).toMatchObject({ refreshToken: "after-relogin" });
+			expect((await readConfig(home)).oauth?.needsReconnect).toBeUndefined();
+		});
+
+		it("gives no header when the refresh itself is refused", async () => {
+			const { home, fake } = await setup();
+			const { token } = await signedIn(home, fake);
+			fake.rejected.add(token); fake.refreshTokens.clear();
+			expect(await mcpHeaders(home, `${fake.url}/mcp`)).toEqual({});
+			expect((await readConfig(home)).oauth?.needsReconnect).toBe(true);
+		});
+
+		it("answers well within the host's 10 seconds when the auth lock is held or Loom is slow, and loses no refresh token", async () => {
+			const { home, fake } = await setup();
+			const { refreshToken } = await signedIn(home, fake, 30_000); // due for a refresh
+			await mkdir(join(home, "auth.lock"));
+			let began = Date.now();
+			expect(await mcpHeaders(home, `${fake.url}/mcp`)).toEqual({});
+			expect(Date.now() - began).toBeLessThan(2_500);
+			await rm(join(home, "auth.lock"), { recursive: true });
+			let release!: () => void; fake.tokenGate = new Promise<void>(resolve => { release = resolve; });
+			began = Date.now();
+			expect(await mcpHeaders(home, `${fake.url}/mcp`)).toEqual({});
+			expect(Date.now() - began).toBeLessThan(MCP_HEADERS_BUDGET_MS);
+			release();
+			// Nothing was rotated under it: the stored refresh token is still the one Loom knows.
+			expect((await readConfig(home)).oauth?.refreshToken).toBe(refreshToken);
+			expect((await readConfig(home)).oauth?.needsReconnect).toBeUndefined();
+		}, 15_000);
+
+		it("names only the exact registered endpoint", async () => {
+			const { home, fake } = await setup();
+			const { token } = await signedIn(home, fake);
+			expect(await mcpHeaders(home, `${fake.url}/mcp/`)).toEqual({ Authorization: `Bearer ${token}` });
+			for (const other of [`${fake.url}/mcp//`, `${fake.url}/mcp/x`, `${fake.url}//mcp`, `${fake.url}/MCP`]) expect(await mcpHeaders(home, other)).toEqual({});
+		});
+	});
+
+	it("keeps a not-signed-in hook within its deadline while another process holds the auth lock", async () => {
+		const { home, launch } = await setup();
+		await mkdir(join(home, "auth.lock"));
+		const began = Date.now();
+		const output = await connectionHook({ hook_event_name: "SessionStart", session_id: "s" }, home, { launch, loginWaitMs: 8_000, deadline: Date.now() + 4_000 });
+		expect(Date.now() - began).toBeLessThan(4_500);
+		const context = (output.hookSpecificOutput as any).additionalContext as string;
+		expect(context).toContain("the request memory_status returns");
+		expect(context).not.toContain("Request:");
+		await rm(join(home, "auth.lock"), { recursive: true });
+		// The listener it started gets the lock now; let it publish before cleanup.
+		for (let i = 0; i < 100 && !existsSync(join(home, LOGIN_FILE)); i++) await new Promise(resolve => setTimeout(resolve, 50));
+	});
+
+	it("records concurrent sessions' notices without losing any", async () => {
+		const { home, launch } = await setup();
+		await loginLink(home, { launch });
+		const sessions = Array.from({ length: 12 }, (_, i) => `s${i}`);
+		const first = await Promise.all(sessions.map(session => connectionHook({ hook_event_name: "UserPromptSubmit", session_id: session }, home, { launch })));
+		expect(first.every(output => output.systemMessage)).toBe(true);
+		const again = await Promise.all(sessions.map(session => connectionHook({ hook_event_name: "UserPromptSubmit", session_id: session }, home, { launch })));
+		expect(again.filter(output => output.systemMessage)).toHaveLength(0);
 	});
 });
