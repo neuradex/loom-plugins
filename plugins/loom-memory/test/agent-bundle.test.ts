@@ -262,3 +262,49 @@ it("prints the local login link from `cli.js login` without waiting for Loom", a
 	expect(stdout).toContain("could not be prepared");
 	expect(Date.now() - began).toBeLessThan(12_000);
 }, 20_000);
+
+it("keeps the rotated refresh token when the host kills a hook in the middle of a refresh", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "loom-rotate-bundle-")); cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+	const home = join(dir, "home"); mkdirSync(home);
+	const userId = "44444444-4444-4444-8444-444444444444";
+	const secret = new TextEncoder().encode("local-issuer-fixture");
+	const sign = () => new SignJWT({ scope: "memory:read memory:write" }).setProtectedHeader({ alg: "HS256" })
+		.setSubject(userId).setAudience("mcp").setIssuedAt().setExpirationTime("1h").sign(secret);
+	const fresh = await sign();
+	let hookPid = 0; const refreshes: string[] = [];
+	const http = createServer(async (req, res) => {
+		const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
+		res.setHeader("content-type", "application/json");
+		if (req.url === "/oauth/token") {
+			refreshes.push(new URLSearchParams(Buffer.concat(chunks).toString()).get("refresh_token")!);
+			// Loom rotates as it answers; the host stops the hook before the body is in.
+			res.writeHead(200); res.flushHeaders();
+			try { process.kill(hookPid, "SIGKILL"); } catch { /* already gone */ }
+			setTimeout(() => res.end(JSON.stringify({ access_token: fresh, refresh_token: "rotated-1", expires_in: 3600, scope: "memory:read memory:write" })), 1_000);
+			return;
+		}
+		res.end(JSON.stringify({ candidate_lines: [], candidates: [] }));
+	});
+	await new Promise<void>(done => http.listen(0, "127.0.0.1", done));
+	cleanup.push(() => new Promise<void>(done => { http.closeAllConnections(); http.close(() => done()); }));
+	const url = `http://127.0.0.1:${(http.address() as { port: number }).port}`;
+	const bundle = join(dir, "plugin");
+	await promisify(execFile)(process.execPath, [resolve("scripts/build-memory-plugin.mjs"), bundle]);
+	writeFileSync(join(bundle, "package.json"), '{"type":"module"}');
+	writeFileSync(join(home, "config.json"), JSON.stringify({ token: await sign(), url, userId, oauth: { refreshToken: "refresh-0", expiresAt: 1 } }));
+	const env = { PATH: process.env.PATH!, LOOM_MEMORY_HOME: home };
+	const child = spawn(process.execPath, [join(bundle, "dist/cli.js"), "hook"], { env, stdio: ["pipe", "ignore", "ignore"] });
+	hookPid = child.pid!;
+	child.stdin.end(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "rotate", prompt: "hello", cwd: dir }));
+	expect(await new Promise(done => child.on("exit", (_code, signal) => done(signal)))).toBe("SIGKILL");
+	let saved: any;
+	for (let i = 0; i < 100; i++) {
+		saved = JSON.parse(readFileSync(join(home, "config.json"), "utf8"));
+		if (saved.oauth.refreshToken !== "refresh-0" && !existsSync(join(home, "auth.lock"))) break;
+		await new Promise(done => setTimeout(done, 50));
+	}
+	expect(refreshes).toEqual(["refresh-0"]);
+	expect(saved.oauth.refreshToken).toBe("rotated-1");
+	expect(saved.token).toBe(fresh); expect(saved.oauth.needsReconnect).toBeUndefined();
+	expect(existsSync(join(home, "auth.lock"))).toBe(false);
+}, 20_000);

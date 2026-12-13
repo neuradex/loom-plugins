@@ -98,14 +98,16 @@ http://127.0.0.1:<port>/login/<secret>`, and the same link is in `memory_status`
 and recall start by themselves in the running session.
 
 Claude Code shows a SessionStart hook's `systemMessage` under its banner (`SessionStart:startup
-says: …`) and a UserPromptSubmit one above the reply. The hook waits up to 8 seconds for the
-login listener it starts. A first start can be slow (a cold Node start of the bundle, macOS
-scanning a new process, a fresh home), so the hook keeps waiting while the process it spawned is
+says: …`) and a UserPromptSubmit one above the reply. The hook waits for the login listener
+it starts until its sign-in deadline (below) less 3 seconds, about 6 seconds when nothing else
+ran first; `memory_status` waits up to 8, and `login` up to 10. A first start can be slow (a
+cold Node start of the bundle, macOS scanning a new process, a fresh home), so the hook keeps waiting while the process it spawned is
 still alive. Before, it gave up after 2 seconds if `login.json` was not written yet, and the
 session then started with no link line at all, only the host's "MCP server needs authentication"
 notice. If the link still is not ready at session start, or it changed since, the first prompt
-shows it, once per session and link (`login-notice/` keeps one atomically written digest file
-per session, never the link). The sign-in part of a hook keeps to a deadline 9 seconds after
+shows it, once per session and link (`login-notice/` keeps one empty marker per session and
+link, named by a digest, never the link; it is created exclusively, so of several concurrent
+hooks of one session only one shows the line). The sign-in part of a hook keeps to a deadline 9 seconds after
 the hook process started, within the hooks' 12. The listener wait and the auth-lock wait are cut
 to fit, and if the lock is busy the request is left to `memory_status`.
 
@@ -113,9 +115,19 @@ That host notice is about the remote `loom` server, which Claude Code connects t
 with its own MCP login. It may keep saying the server needs authentication after the plugin is
 signed in: the plugin login alone is enough for capture and recall, and the remote server only
 adds its own tools (search, fetch, remember) once authenticated in `/mcp`. The login line says
-so. A token refresh waits at most 8 seconds for Loom to answer; once Loom has answered, the
-rotated refresh token is read and saved with no timeout in between, so a slow answer never
-leaves the installation with a refresh token Loom has already replaced.
+so.
+
+Loom rotates the refresh token as it answers a refresh, so the process that sends it must live
+until the new one is saved. Hooks (stopped by the host after 12 seconds) and MCP servers
+(stopped at session end) therefore never refresh themselves: a due refresh runs in a detached
+`cli.js refresh-token` process, which the host does not stop, and the caller only waits for
+the saved result (a hook until 4 seconds after it started, other callers up to 10 seconds) and
+otherwise treats the credential as temporarily unavailable; queued experiences stay queued.
+That process waits at most 8 seconds for Loom to answer and then reads the answer for up to 60.
+The auth lock it holds records its owner: it is released only by the acquisition that took it,
+and broken only when its owner process is gone (a lock with no owner recorded, as an earlier
+version made, after 30 seconds), never while the owner is alive. A refusal marks the sign-in to
+need reconnecting only if the stored credentials are still the ones Loom refused.
 
 The plugin runs the OAuth itself, as a public client of Loom's existing authorization server
 (Dynamic Client Registration, authorization code with S256 PKCE, `resource` set to the MCP

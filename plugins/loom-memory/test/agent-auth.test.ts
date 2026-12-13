@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { CompactEncrypt, importJWK } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { accessToken, completeConnection, connectionRequest } from "../src/agent/auth.js";
+import { accessToken, authLock, completeConnection, connectionRequest, refreshPolicy, refreshStored } from "../src/agent/auth.js";
 import { accountKey, readConfig, saveConfig } from "../src/agent/config.js";
 import { createRuntime, connectionHook } from "../src/agent/runtime.js";
 import { Store } from "../src/agent/store.js";
@@ -162,5 +163,76 @@ describe("refresh and outbox ownership", () => {
 		await deliverUsage(store, (async url => { calls++; expect(String(url)).toContain("/oauth/token"); return new Response(null, { status: 400 }); }) as typeof fetch);
 		expect(calls).toBe(1);
 		expect(store.db.prepare("SELECT state FROM receipts WHERE id='pending'").get()!.state).toBe("ready");
+	});
+});
+
+describe("auth lock ownership", () => {
+	const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
+	it("never evicts a lock whose owner process is alive, however old", async () => {
+		const f = await fixture(); const lock = join(f.home, "auth.lock");
+		await mkdir(lock); await writeFile(join(lock, "pid"), String(process.pid)); await writeFile(join(lock, "owner"), "someone-else");
+		await utimes(lock, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+		let ran = false;
+		await expect(authLock(f.home, async () => { ran = true; }, 300)).rejects.toThrow("busy");
+		expect(ran).toBe(false); expect(await readFile(join(lock, "owner"), "utf8")).toBe("someone-else");
+	});
+	it("evicts a lock at once when its owner process is gone, and an unpublished one only after the grace", async () => {
+		const f = await fixture(); const lock = join(f.home, "auth.lock");
+		await mkdir(lock); await writeFile(join(lock, "pid"), String(deadPid())); await writeFile(join(lock, "owner"), "gone");
+		expect(await authLock(f.home, async () => "ran", 300)).toBe("ran");
+		await mkdir(lock); // an earlier version's lock, or one whose owner is still publishing
+		await expect(authLock(f.home, async () => "ran", 300)).rejects.toThrow("busy");
+		await utimes(lock, new Date(Date.now() - 31_000), new Date(Date.now() - 31_000));
+		expect(await authLock(f.home, async () => "ran", 300)).toBe("ran");
+	});
+	it("releases only its own acquisition (compare-and-delete on the owner id)", async () => {
+		const f = await fixture(); const lock = join(f.home, "auth.lock");
+		await authLock(f.home, async () => { await writeFile(join(lock, "owner"), "the-next-holder"); });
+		expect(await readFile(join(lock, "owner"), "utf8")).toBe("the-next-holder");
+	});
+});
+
+describe("refresh rotation", () => {
+	const restore = () => { const saved = { ...refreshPolicy }; cleanup.push(() => { Object.assign(refreshPolicy, saved); delete refreshPolicy.deadline; if (saved.deadline !== undefined) refreshPolicy.deadline = saved.deadline; }); };
+	it("never marks needsReconnect over credentials that changed after the refused request started", async () => {
+		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
+		const refused = (async () => {
+			// A newer credential is saved while this refresh is in flight.
+			const current = await readConfig(f.home);
+			await writeFile(join(f.home, "config.json"), JSON.stringify({ ...current, oauth: { refreshToken: "newer", expiresAt: Date.now() + 3_600_000 } }));
+			return new Response(null, { status: 400 });
+		}) as typeof fetch;
+		await refreshStored(f.home, undefined, refused);
+		const saved = await readConfig(f.home);
+		expect(saved.oauth).toEqual({ refreshToken: "newer", expiresAt: expect.any(Number) });
+	});
+	it("still marks needsReconnect when Loom refuses the stored refresh token itself", async () => {
+		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
+		await refreshStored(f.home, undefined, (async () => new Response(null, { status: 401 })) as typeof fetch);
+		expect((await readConfig(f.home)).oauth?.needsReconnect).toBe(true);
+	});
+	it("lets a caller stop waiting while the refresh it started still saves the rotated token", async () => {
+		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
+		restore(); refreshPolicy.waitMs = 100;
+		let finished!: Promise<void>;
+		const start = refreshPolicy.start;
+		refreshPolicy.start = (home, rejected, fetcher) => (finished = start(home, rejected, fetcher));
+		const slow = (async () => { await new Promise(r => setTimeout(r, 500));
+			return Response.json({ access_token: f.token, refresh_token: "rotated-late", expires_in: 3600, scope: "memory:read memory:write" }); }) as typeof fetch;
+		await expect(accessToken(f.home, { ...config }, slow)).rejects.toThrow("still running");
+		await finished;
+		expect((await readConfig(f.home)).oauth?.refreshToken).toBe("rotated-late");
+		// The next caller finds the saved result without another rotation.
+		expect(await accessToken(f.home, { ...config }, (async () => { throw new Error("no second refresh"); }) as typeof fetch)).toBe(f.token);
+	});
+	it("waits for a refresh another process runs rather than rotating in its own", async () => {
+		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
+		restore(); const started: Array<string | undefined> = [];
+		refreshPolicy.start = async (home, rejected) => { started.push(rejected);
+			await refreshStored(home, rejected, (async () => Response.json({ access_token: f.token, refresh_token: "elsewhere", expires_in: 3600, scope: "memory:read memory:write" })) as typeof fetch); };
+		const never = (async () => { throw new Error("the caller itself never refreshes"); }) as typeof fetch;
+		expect(await accessToken(f.home, { ...config }, never)).toBe(f.token);
+		expect(started).toEqual([undefined]);
+		expect((await readConfig(f.home)).oauth?.refreshToken).toBe("elsewhere");
 	});
 });

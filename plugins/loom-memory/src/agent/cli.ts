@@ -1,4 +1,4 @@
-import { authLock } from "./auth.js";
+import { authLock, detachedRefresher, refreshPolicy, refreshStored } from "./auth.js";
 import { captureLock } from "./capture-lock.js";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -14,9 +14,13 @@ import { createSupervisedServer } from "./supervisor.js";
 
 process.umask(0o077);
 const CLI_PATH = fileURLToPath(import.meta.url);
-/** Hooks and the MCP worker hand out a login link served by a detached listener. */
-/** A hook may wait up to 8 seconds for a listener's cold start, within the hooks' 12. */
+/** Hooks and the MCP worker hand out a login link served by a detached listener. A
+ * hook waits for a listener's cold start only until its sign-in deadline below (about
+ * 6 seconds when nothing else ran first); memory_status waits up to 8, `login` up to 10. */
 const LOGIN = { launch: detachedListener(CLI_PATH), cliPath: CLI_PATH, loginWaitMs: 8_000 };
+// Any of these processes can be stopped by the host at any moment; a refresh token
+// rotation must not be, so it always runs in its own detached process.
+refreshPolicy.start = detachedRefresher(CLI_PATH);
 /** Hooks have 12 seconds: their sign-in part aims to be done 9 seconds after this
  * process started, whatever capture and recall took before it, leaving room for a
  * listener probe (1.5 s at most) that overruns. */
@@ -38,6 +42,12 @@ async function main(): Promise<void> {
 		// under this lock too.
 		await authLock(dataHome(), () => saveConfig(config));
 		console.log("Loom Memory configured. Full experience capture is enabled unless capture=false was supplied."); return;
+	}
+	if (command === "refresh-token") {
+		// Detached; started when a credential is due. Prints nothing (no token, ever).
+		const at = process.argv.indexOf("--rejected");
+		await refreshStored(dataHome(), at > 0 ? process.argv[at + 1] : undefined, fetch, 20_000);
+		return;
 	}
 	if (command === "login-listener") {
 		// Detached; started by a hook, memory_status or `login`. Prints nothing.
@@ -124,6 +134,9 @@ async function main(): Promise<void> {
 		return;
 	}
 	const input = command === "hook" ? await stdin() as Record<string, unknown> : undefined;
+	// A hook waits for a due refresh only until 4 seconds after it started, leaving
+	// recall's own 6 within the host's 12. The detached refresh saves its result anyway.
+	if (input) refreshPolicy.deadline = Date.now() - process.uptime() * 1_000 + 4_000;
 	let config;
 	try { config = await readConfig(); }
 	catch (error) {

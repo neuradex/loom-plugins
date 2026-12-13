@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { captureLock } from "./capture-lock.js";
 import { registerGraphTools } from "./graphs.js";
 import { z } from "zod";
-import { atomicJson, dataHome, NotConnectedError } from "./config.js";
+import { dataHome, NotConnectedError } from "./config.js";
 import { AlreadyConnectedError, completeConnection, connectionRequest } from "./auth.js";
 import { Store } from "./store.js";
 import { Routing, type Scope } from "./routing.js";
@@ -147,33 +147,33 @@ export async function connectionHook(input: Record<string, unknown>, home = data
 	// start) or has changed since, the next prompt shows it, once per session and link.
 	const session = typeof input.session_id === "string" ? input.session_id : "";
 	let systemMessage: string | undefined;
-	if (link && (event === "SessionStart" || !await noticeShown(home, session, link))) {
-		systemMessage = loginLine(link);
-		await recordNotice(home, session, link).catch(() => { /* shown again next prompt at worst */ });
-	}
+	if (link && (await claimNotice(home, session, link) || event === "SessionStart")) systemMessage = loginLine(link);
 	return { ...(systemMessage ? { systemMessage } : {}), hookSpecificOutput: { hookEventName: event, additionalContext } };
 }
 
-/** Which link each session was last shown, by digest (the link carries a secret): one
- * file per session, each written atomically, so concurrent hooks never lose another
- * session's record. */
+/** Which links each session was shown: one empty marker per session and link, named by
+ * a digest (the link carries a secret) and created exclusively, so of concurrent hooks
+ * of one session exactly one shows a given link. */
 const NOTICE_DIR = "login-notice";
 const NOTICE_MAX_AGE_MS = 7 * 86_400_000;
-const noticeDigest = (link: LoginLink) => createHash("sha256").update(link.url).digest("base64url");
-const noticePath = (home: string, session: string) => join(home, NOTICE_DIR, `${createHash("sha256").update(session).digest("hex").slice(0, 32)}.json`);
-async function noticeShown(home: string, session: string, link: LoginLink): Promise<boolean> {
-	try { return JSON.parse(await readFile(noticePath(home, session), "utf8")) === noticeDigest(link); } catch { return false; }
-}
-async function recordNotice(home: string, session: string, link: LoginLink): Promise<void> {
-	await mkdir(join(home, NOTICE_DIR), { recursive: true, mode: 0o700 });
-	await atomicJson(noticePath(home, session), noticeDigest(link));
+async function claimNotice(home: string, session: string, link: LoginLink): Promise<boolean> {
+	const dir = join(home, NOTICE_DIR);
+	const name = createHash("sha256").update(JSON.stringify([session, link.url])).digest("hex").slice(0, 40);
+	try {
+		await mkdir(dir, { recursive: true, mode: 0o700 });
+		await writeFile(join(dir, name), "", { flag: "wx", mode: 0o600 });
+	} catch (error) {
+		// Already shown; on any other failure, shown again next prompt at worst.
+		return (error as NodeJS.ErrnoException).code !== "EEXIST";
+	}
 	// Records of sessions long over are dropped.
 	const now = Date.now();
-	for (const name of await readdir(join(home, NOTICE_DIR))) {
-		const path = join(home, NOTICE_DIR, name);
+	for (const entry of await readdir(dir).catch(() => [] as string[])) {
+		const path = join(dir, entry);
 		const age = await stat(path).then(info => now - info.mtimeMs, () => 0);
-		if (age > NOTICE_MAX_AGE_MS) await rm(path, { force: true });
+		if (age > NOTICE_MAX_AGE_MS) await rm(path, { force: true }).catch(() => {});
 	}
+	return true;
 }
 
 /** Adds the sign-in hook output to a connected-but-expired session's own output. */

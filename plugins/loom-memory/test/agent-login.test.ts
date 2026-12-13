@@ -925,6 +925,13 @@ describe("the plugin's own browser login", () => {
 		expect(again.filter(output => output.systemMessage)).toHaveLength(0);
 	});
 
+	it("shows a link once to concurrent prompts of one session", async () => {
+		const { home, launch } = await setup();
+		await loginLink(home, { launch });
+		const outputs = await Promise.all(Array.from({ length: 8 }, () => connectionHook({ hook_event_name: "UserPromptSubmit", session_id: "same" }, home, { launch })));
+		expect(outputs.filter(output => output.systemMessage)).toHaveLength(1);
+	});
+
 	it("saves a rotated refresh token even when Loom's answer body arrives after the refresh timeout", async () => {
 		const { home, fake } = await setup();
 		const refreshToken = `refresh-${randomUUID()}`; fake.refreshTokens.add(refreshToken);
