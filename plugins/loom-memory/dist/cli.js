@@ -33914,6 +33914,17 @@ async function drain(store, fetcher = fetch, force = false) {
   }
 }
 
+// plugins/loom-memory/src/agent/speaker.ts
+var LINE_BREAK = /\r\n|[\n\r\u000b\u000c\u0085\u2028\u2029]/g;
+var CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200b\u200e\u200f\u2060\ufeff\u202a-\u202e\u2066-\u2069]/g;
+function speakerName(value) {
+  return value.replace(LINE_BREAK, " ").replace(CONTROL, "");
+}
+function labelledSpeaker(label, role) {
+  const plain = (text) => text.replace(/\[/g, "(").replace(/\]/g, ")");
+  return `${plain(label)} [${plain(role)}]`;
+}
+
 // plugins/loom-memory/src/agent/recall-lines.ts
 var RECALL_BLOCK_CHARS = 8e3;
 var RECALL_SNIPPET_CHARS = 300;
@@ -33922,8 +33933,40 @@ var SPOKEN_TYPES = /* @__PURE__ */ new Set(["text", "input_text", "output_text"]
 function unescapeXml(s) {
   return s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
 }
+function attrMatch(attrs, name) {
+  return new RegExp(`\\b${name}="([^"]*)"`).exec(attrs);
+}
 function attr(attrs, name) {
-  return new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1];
+  return attrMatch(attrs, name)?.[1];
+}
+var NAMED = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
+function decodeLabel(value) {
+  return value.replace(/&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-fA-F]+);/g, (whole, ref2) => {
+    if (!ref2.startsWith("#")) return NAMED[ref2];
+    const code = ref2[1] === "x" ? Number.parseInt(ref2.slice(2), 16) : Number.parseInt(ref2.slice(1), 10);
+    const valid = code <= 1114111 && !(code >= 55296 && code <= 57343);
+    return valid ? String.fromCodePoint(code) : whole;
+  });
+}
+function episodeLabel(attrs) {
+  const attribute = /\s+([A-Za-z_:][-\w:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
+  const names = [];
+  const values = [];
+  let at = 0;
+  let start = 0;
+  for (; ; ) {
+    attribute.lastIndex = at;
+    const m = attribute.exec(attrs);
+    if (!m) break;
+    names.push(m[1]);
+    values.push(m[2] ?? m[3]);
+    start = m.index;
+    at = attribute.lastIndex;
+  }
+  if (!/^\s*$/.test(attrs.slice(at))) return void 0;
+  const once = (name) => names.filter((n) => n === name).length === 1;
+  if (!once("id") || !once("role") || !once("label") || names.at(-1) !== "label") return void 0;
+  return { label: values.at(-1), start, role: values[names.indexOf("role")] };
 }
 function squash(s) {
   return s.replace(/\s+/g, " ").trim();
@@ -33979,7 +34022,16 @@ function compactCandidateLine(line, snippetChars = RECALL_SNIPPET_CHARS) {
     }
   }
   if (!text) return null;
-  return { ref: ref2, line: `${[ref2, kind, attr(attrs, "role"), date5].filter(Boolean).join(" ")} \xB7 ${snippet(text, snippetChars)}` };
+  const role = attr(attrs, "role");
+  const tag2 = episodeLabel(attrs);
+  const before = (name) => {
+    const m2 = attrMatch(attrs, name);
+    return !m2 || m2.index + m2[0].length <= tag2.start;
+  };
+  const trusted = tag2 && tag2.role === role && before("id") && before("role") && before("date") && (attr(attrs, "date") !== void 0 || before("last"));
+  const label = trusted ? speakerName(decodeLabel(tag2.label)).trim() : "";
+  const speaker = label ? labelledSpeaker(label, speakerName(role)).replace(/·/g, "\u30FB") : role;
+  return { ref: ref2, line: `${[ref2, kind, speaker, date5].filter(Boolean).join(" ")} \xB7 ${snippet(text, snippetChars)}` };
 }
 function buildRecallBlock(result, options = {}) {
   const allowed2 = new Set(result.candidates.map((candidate) => candidate.ref));
@@ -42603,10 +42655,20 @@ function registerBugReportTools(server, getStore, fetcher = fetch) {
 // plugins/loom-memory/src/agent/transcript.ts
 var WITHHELD_TEXT = "(text not visible to you)";
 var WITHHELD_SPEAKER = "(another member)";
-function speakerOf(ep) {
-  if (ep.withheld) return WITHHELD_SPEAKER;
+function ownLabel(label) {
+  if (!label || typeof label !== "string" && typeof label !== "number") return null;
+  return speakerName(String(label)).trim() || null;
+}
+function agentLabel(name) {
+  return typeof name === "string" ? speakerName(name).trim() || null : null;
+}
+function speakerOf(ep, options) {
+  if (ep.withheld) return { speaker: WITHHELD_SPEAKER, key: null };
   const role = ep.actor_type ?? "unknown";
-  return ep.actor_label ? `${ep.actor_label} [${role}]` : role;
+  const label = ownLabel(ep.actor_label) ?? (role === "assistant" ? agentLabel(options.agentName) : null);
+  if (!label) return { speaker: role, key: null };
+  const shownRole = typeof role === "string" ? speakerName(role) : String(role);
+  return { speaker: labelledSpeaker(label, shownRole).replace(/:/g, "\uFF1A"), key: JSON.stringify([label, shownRole]) };
 }
 function splitTs(ts) {
   const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(ts);
@@ -42615,26 +42677,26 @@ function splitTs(ts) {
 function oneLine(text) {
   return text.replace(/\s+/g, " ").trim();
 }
-function mergeTurns(episodes) {
+function mergeTurns(episodes, options = {}) {
   const lines = [];
   for (const ep of episodes) {
     const { date: date5, time: time3 } = splitTs(ep.ts);
-    const speaker = speakerOf(ep);
+    const { speaker, key } = speakerOf(ep, options);
     const mergeable = !ep.withheld;
     const text = ep.withheld ? WITHHELD_TEXT : oneLine(ep.content);
     const prev = lines.at(-1);
-    if (prev && prev.mergeable && mergeable && prev.speaker === speaker && prev.date === date5) {
+    if (prev && prev.mergeable && mergeable && prev.speaker === speaker && prev.key === key && prev.date === date5) {
       lines[lines.length - 1] = { ...prev, extra: prev.extra + 1, texts: [...prev.texts, text] };
       continue;
     }
-    lines.push({ date: date5, time: time3, ref: ep.ref, extra: 0, speaker, texts: [text], mergeable });
+    lines.push({ date: date5, time: time3, ref: ep.ref, extra: 0, speaker, key, texts: [text], mergeable });
   }
   return lines;
 }
-function renderTranscript(episodes) {
+function renderTranscript(episodes, options = {}) {
   const out = [];
   let date5 = null;
-  for (const line of mergeTurns(episodes)) {
+  for (const line of mergeTurns(episodes, options)) {
     if (line.date !== date5) {
       date5 = line.date;
       out.push(`## ${date5} (UTC)`);
@@ -42668,7 +42730,7 @@ function pageView(page2) {
       note: "This session has no utterances readable in this graph. Check the session_id (memory_read shows it on an episode) and the session's graph, or start from an ep: ref."
     } : {},
     utterances_in_page: page2.episodes.length,
-    transcript: renderTranscript(page2.episodes),
+    transcript: renderTranscript(page2.episodes, { agentName: page2.agent_name }),
     next_cursor: page2.next_cursor
   };
 }

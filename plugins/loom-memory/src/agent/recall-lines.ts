@@ -1,3 +1,5 @@
+import { labelledSpeaker, speakerName } from "./speaker.js";
+
 /** Compact recall cards — what the prompt hook injects per candidate.
  *
  * The server's candidate lines are full renders: a topic carries its tag list and
@@ -18,8 +20,47 @@ const SPOKEN_TYPES = new Set(["text", "input_text", "output_text"]);
 function unescapeXml(s: string): string {
 	return s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&#39;/g, "'").replace(/&amp;/g, "&");
 }
+function attrMatch(attrs: string, name: string): RegExpExecArray | null {
+	return new RegExp(`\\b${name}="([^"]*)"`).exec(attrs);
+}
 function attr(attrs: string, name: string): string | undefined {
-	return new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1];
+	return attrMatch(attrs, name)?.[1];
+}
+const NAMED: Record<string, string> = { lt: "<", gt: ">", quot: "\"", apos: "'", amp: "&" };
+/** A label value as text, in one pass so `&amp;lt;` stays `&lt;`. Numeric references
+ * are decoded when they name a valid code point; anything else is left as written.
+ * Line breaks and control characters are taken out later by speakerName. */
+function decodeLabel(value: string): string {
+	return value.replace(/&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-fA-F]+);/g, (whole, ref: string) => {
+		if (!ref.startsWith("#")) return NAMED[ref]!;
+		const code = ref[1] === "x" ? Number.parseInt(ref.slice(2), 16) : Number.parseInt(ref.slice(1), 10);
+		const valid = code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff);
+		return valid ? String.fromCodePoint(code) : whole;
+	});
+}
+/** The speaker label of an `<episode>` tag. The server sends it as the tag's last
+ * attribute, after id and role, so the lookups above (first match wins) never read
+ * id or role from inside it. It is read only when the attribute list parses as
+ * attributes, each of id, role and label appears exactly once, and label is last;
+ * otherwise the card has no label and reads exactly as it always did. Returns the
+ * label, where its attribute starts, and the role the tag parses to. */
+function episodeLabel(attrs: string): { label: string; start: number; role: string } | undefined {
+	const attribute = /\s+([A-Za-z_:][-\w:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
+	const names: string[] = [];
+	const values: string[] = [];
+	let at = 0; let start = 0;
+	for (;;) {
+		attribute.lastIndex = at;
+		const m = attribute.exec(attrs);
+		if (!m) break;
+		names.push(m[1]!);
+		values.push(m[2] ?? m[3]!);
+		start = m.index; at = attribute.lastIndex;
+	}
+	if (!/^\s*$/.test(attrs.slice(at))) return undefined;
+	const once = (name: string) => names.filter((n) => n === name).length === 1;
+	if (!once("id") || !once("role") || !once("label") || names.at(-1) !== "label") return undefined;
+	return { label: values.at(-1)!, start, role: values[names.indexOf("role")]! };
 }
 function squash(s: string): string { return s.replace(/\s+/g, " ").trim(); }
 function snippet(s: string, max: number): string {
@@ -74,7 +115,19 @@ export function compactCandidateLine(line: string, snippetChars = RECALL_SNIPPET
 		try { text = spokenText(JSON.parse(raw)); } catch { text = raw; }
 	}
 	if (!text) return null;
-	return { ref, line: `${[ref, kind, attr(attrs, "role"), date].filter(Boolean).join(" ")} · ${snippet(text, snippetChars)}` };
+	// Who said it, when the server names the speaker: `金潤洙 [participant]`, the same
+	// form read_session prints. Without a label the card is exactly as before.
+	// The label counts only when the card's own lookups (id, role, date, all main's)
+	// found their values before it, never inside it, and found the role it parses to.
+	const role = attr(attrs, "role");
+	const tag = episodeLabel(attrs);
+	const before = (name: string) => { const m = attrMatch(attrs, name); return !m || m.index + m[0].length <= tag!.start; };
+	const trusted = tag && tag.role === role && before("id") && before("role") && before("date") && (attr(attrs, "date") !== undefined || before("last"));
+	const label = trusted ? speakerName(decodeLabel(tag.label)).trim() : "";
+	// ` · ` ends a card's header, so every · in a labelled speaker prints as a
+	// look-alike.
+	const speaker = label ? labelledSpeaker(label, speakerName(role!)).replace(/·/g, "・") : role;
+	return { ref, line: `${[ref, kind, speaker, date].filter(Boolean).join(" ")} · ${snippet(text, snippetChars)}` };
 }
 
 /** Cards for a /retrieve result, in server rank order, within the block budget.
