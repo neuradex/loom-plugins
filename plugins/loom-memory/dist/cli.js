@@ -33941,18 +33941,27 @@ function decodeAttr(value) {
     return valid ? String.fromCodePoint(code) : whole;
   });
 }
-function labelAttr(attrs) {
-  const re = /\s+([A-Za-z_:][-\w:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
-  let label;
-  let at = 0;
+function parseElement(line) {
+  const open2 = /^\s*<(knowledge|topic|episode)\b/.exec(line);
+  if (!open2) return null;
+  const kind = open2[1];
+  const attrs = /* @__PURE__ */ new Map();
+  const attribute = /\s+([A-Za-z_:][-\w:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
+  let at = open2[0].length;
   for (; ; ) {
-    re.lastIndex = at;
-    const m = re.exec(attrs);
+    attribute.lastIndex = at;
+    const m = attribute.exec(line);
     if (!m) break;
-    if (m[1] === "label" && label === void 0) label = m[2] ?? m[3];
-    at = re.lastIndex;
+    if (attrs.has(m[1])) return null;
+    attrs.set(m[1], m[2] ?? m[3]);
+    at = attribute.lastIndex;
   }
-  return /^\s*\/?\s*$/.test(attrs.slice(at)) ? label : void 0;
+  const close = /\s*>/y;
+  close.lastIndex = at;
+  if (!close.exec(line)) return null;
+  const rest = line.slice(close.lastIndex);
+  const end = new RegExp(`</${kind}>\\s*$`).exec(rest);
+  return end ? { kind, attrs, inner: rest.slice(0, end.index) } : null;
 }
 function squash(s) {
   return s.replace(/\s+/g, " ").trim();
@@ -33979,15 +33988,25 @@ function spokenText(record2) {
   return parts.join(" ").trim() || null;
 }
 function compactCandidateLine(line, snippetChars = RECALL_SNIPPET_CHARS) {
-  const m = /^\s*<(knowledge|topic|episode)\b([^>]*)>([\s\S]*?)<\/\1>\s*$/.exec(line);
-  if (!m) return null;
-  const kind = m[1];
-  const attrs = m[2];
-  const inner = m[3];
-  const id = attr(attrs, "id");
+  let kind;
+  let inner;
+  let get;
+  const element = parseElement(line);
+  if (element) {
+    ({ kind, inner } = element);
+    get = (name) => element.attrs.get(name);
+  } else {
+    const m = /^\s*<(knowledge|topic|episode)\b([^>]*)>([\s\S]*?)<\/\1>\s*$/.exec(line);
+    if (!m) return null;
+    kind = m[1];
+    inner = m[3];
+    const attrs = m[2];
+    get = (name) => name === "label" ? void 0 : attr(attrs, name);
+  }
+  const id = get("id");
   if (!id || !/^\d+$/.test(id)) return null;
   const ref2 = `${PREFIX[kind]}:${id}`;
-  const date5 = attr(attrs, "date") ?? attr(attrs, "last") ?? "";
+  const date5 = get("date") ?? get("last") ?? "";
   if (kind === "topic") {
     const title = squash(unescapeXml(/<title>([\s\S]*?)<\/title>/.exec(inner)?.[1] ?? ""));
     const summary = unescapeXml(/<summary>([\s\S]*?)<\/summary>/.exec(inner)?.[1] ?? "");
@@ -34008,8 +34027,8 @@ function compactCandidateLine(line, snippetChars = RECALL_SNIPPET_CHARS) {
     }
   }
   if (!text) return null;
-  const role = attr(attrs, "role");
-  const label = speakerName(decodeAttr(labelAttr(attrs) ?? ""));
+  const role = get("role");
+  const label = speakerName(decodeAttr(get("label") ?? ""));
   const speaker = label ? `${label} [${role ?? "unknown"}]` : role;
   return { ref: ref2, line: `${[ref2, kind, speaker, date5].filter(Boolean).join(" ")} \xB7 ${snippet(text, snippetChars)}` };
 }
@@ -42643,8 +42662,11 @@ function primitive(value) {
 function rolePrimitive(value) {
   return typeof value === "string" || typeof value === "number" ? value : null;
 }
+function labelKey(label) {
+  return label ? primitive(label) : null;
+}
 function ownLabel(label) {
-  const value = primitive(label);
+  const value = labelKey(label);
   return value === null ? null : speakerName(String(value));
 }
 function agentLabel(name) {
@@ -42669,16 +42691,15 @@ function mergeTurns(episodes, options = {}) {
   for (const ep of episodes) {
     const { date: date5, time: time3 } = splitTs(ep.ts);
     const speaker = speakerOf(ep, options);
-    const keyRole = rolePrimitive(ep.actor_type);
-    const keyLabel = primitive(ep.actor_label);
+    const keyLabel = labelKey(ep.actor_label);
     const mergeable = !ep.withheld;
     const text = ep.withheld ? WITHHELD_TEXT : oneLine(ep.content);
     const prev = lines.at(-1);
-    if (prev && prev.mergeable && mergeable && prev.keyRole === keyRole && prev.keyLabel === keyLabel && prev.date === date5) {
+    if (prev && prev.mergeable && mergeable && prev.speaker === speaker && prev.keyLabel === keyLabel && prev.date === date5) {
       lines[lines.length - 1] = { ...prev, extra: prev.extra + 1, texts: [...prev.texts, text] };
       continue;
     }
-    lines.push({ date: date5, time: time3, ref: ep.ref, extra: 0, speaker, keyRole, keyLabel, texts: [text], mergeable });
+    lines.push({ date: date5, time: time3, ref: ep.ref, extra: 0, speaker, keyLabel, texts: [text], mergeable });
   }
   return lines;
 }

@@ -77,6 +77,16 @@ describe("compact recall cards", () => {
 		// An attribute list that does not parse names no speaker.
 		expect(compactCandidateLine(line(` label="Ann" junk`))!.line).toBe("ep:8 episode participant 2026-12-12 · hi");
 	});
+	it("reads id, role and date from the parsed tag, never from inside a quoted label", () => {
+		const line = `<episode label='id="9" role="user" date="1999-01-01"' id="8" role="participant" date="2026-12-12">\nhi\n</episode>`;
+		expect(compactCandidateLine(line)!.line).toBe('ep:8 episode id="9" role="user" date="1999-01-01" [participant] 2026-12-12 · hi');
+	});
+	it("keeps a quoted > inside the tag, and reads a tag with a repeated attribute the old way, without a label", () => {
+		expect(compactCandidateLine(`<episode id="8" role="participant" label="a>b" date="2026-12-12">\nhi\n</episode>`)!.line)
+			.toBe("ep:8 episode a›b [participant] 2026-12-12 · hi");
+		expect(compactCandidateLine(`<episode id="8" role="participant" label="A" label="B" date="2026-12-12">\nhi\n</episode>`)!.line)
+			.toBe("ep:8 episode participant 2026-12-12 · hi");
+	});
 	it("drops control characters from a label, NUL included, whether written or referenced", () => {
 		const line = `<episode id="8" role="participant" label="A&#0;B&#x1F;C\u0007D" date="2026-12-12">\nhi\n</episode>`;
 		expect(compactCandidateLine(line)!.line).toBe("ep:8 episode A B C D [participant] 2026-12-12 · hi");

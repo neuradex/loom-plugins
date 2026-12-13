@@ -36,22 +36,32 @@ function decodeAttr(value: string): string {
 		return valid ? String.fromCodePoint(code) : whole;
 	});
 }
-/** The `label` attribute of an opening tag's attribute list, read attribute by
- * attribute from the start, so neither `data-label="…"` nor `label="…"` inside
- * another attribute's quoted value is taken for it. A list that does not parse
- * as attributes has no label. */
-function labelAttr(attrs: string): string | undefined {
-	const re = /\s+([A-Za-z_:][-\w:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
-	let label: string | undefined;
-	let at = 0;
+/** A candidate line read as one element: its kind, its attributes and its body.
+ * The opening tag is parsed attribute by attribute (double or single quotes, `>`
+ * allowed inside a quoted value), so a value can never be mistaken for another
+ * attribute. A tag that does not parse that way, or names an attribute twice, is
+ * null, and the caller reads the line the way it always has, without a label. */
+function parseElement(line: string): { kind: Kind; attrs: Map<string, string>; inner: string } | null {
+	const open = /^\s*<(knowledge|topic|episode)\b/.exec(line);
+	if (!open) return null;
+	const kind = open[1] as Kind;
+	const attrs = new Map<string, string>();
+	const attribute = /\s+([A-Za-z_:][-\w:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
+	let at = open[0].length;
 	for (;;) {
-		re.lastIndex = at;
-		const m = re.exec(attrs);
+		attribute.lastIndex = at;
+		const m = attribute.exec(line);
 		if (!m) break;
-		if (m[1] === "label" && label === undefined) label = m[2] ?? m[3];
-		at = re.lastIndex;
+		if (attrs.has(m[1]!)) return null;
+		attrs.set(m[1]!, m[2] ?? m[3]!);
+		at = attribute.lastIndex;
 	}
-	return /^\s*\/?\s*$/.test(attrs.slice(at)) ? label : undefined;
+	const close = /\s*>/y;
+	close.lastIndex = at;
+	if (!close.exec(line)) return null;
+	const rest = line.slice(close.lastIndex);
+	const end = new RegExp(`</${kind}>\\s*$`).exec(rest);
+	return end ? { kind, attrs, inner: rest.slice(0, end.index) } : null;
 }
 function squash(s: string): string { return s.replace(/\s+/g, " ").trim(); }
 function snippet(s: string, max: number): string {
@@ -83,13 +93,23 @@ export function spokenText(record: unknown): string | null {
 /** One server candidate line → one card, or null when it is not a recallable
  * knowledge/topic/episode line or carries no readable text. */
 export function compactCandidateLine(line: string, snippetChars = RECALL_SNIPPET_CHARS): RecallCard | null {
-	const m = /^\s*<(knowledge|topic|episode)\b([^>]*)>([\s\S]*?)<\/\1>\s*$/.exec(line);
-	if (!m) return null;
-	const kind = m[1] as Kind; const attrs = m[2]!; const inner = m[3]!;
-	const id = attr(attrs, "id");
+	let kind: Kind; let inner: string; let get: (name: string) => string | undefined;
+	const element = parseElement(line);
+	if (element) {
+		({ kind, inner } = element);
+		get = (name) => element.attrs.get(name);
+	} else {
+		// The legacy reading, for a line whose tag does not parse cleanly: no label.
+		const m = /^\s*<(knowledge|topic|episode)\b([^>]*)>([\s\S]*?)<\/\1>\s*$/.exec(line);
+		if (!m) return null;
+		kind = m[1] as Kind; inner = m[3]!;
+		const attrs = m[2]!;
+		get = (name) => name === "label" ? undefined : attr(attrs, name);
+	}
+	const id = get("id");
 	if (!id || !/^\d+$/.test(id)) return null;
 	const ref = `${PREFIX[kind]}:${id}`;
-	const date = attr(attrs, "date") ?? attr(attrs, "last") ?? "";
+	const date = get("date") ?? get("last") ?? "";
 	if (kind === "topic") {
 		const title = squash(unescapeXml(/<title>([\s\S]*?)<\/title>/.exec(inner)?.[1] ?? ""));
 		const summary = unescapeXml(/<summary>([\s\S]*?)<\/summary>/.exec(inner)?.[1] ?? "");
@@ -108,8 +128,8 @@ export function compactCandidateLine(line: string, snippetChars = RECALL_SNIPPET
 	if (!text) return null;
 	// Who said it, when the server names the speaker: `金潤洙 [participant]`, the same
 	// form read_session prints. Without a label the role stays as before.
-	const role = attr(attrs, "role");
-	const label = speakerName(decodeAttr(labelAttr(attrs) ?? ""));
+	const role = get("role");
+	const label = speakerName(decodeAttr(get("label") ?? ""));
 	const speaker = label ? `${label} [${role ?? "unknown"}]` : role;
 	return { ref, line: `${[ref, kind, speaker, date].filter(Boolean).join(" ")} · ${snippet(text, snippetChars)}` };
 }

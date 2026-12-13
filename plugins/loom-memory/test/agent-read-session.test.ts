@@ -135,6 +135,18 @@ describe("transcript speakers from unexpected values", () => {
 			"[10:00:02 ep:3] unknown: odd role",
 		]);
 	});
+	it("treats falsy labels as no label, as main did", () => {
+		expect(renderTranscript([
+			ep(1, "2026-12-12T10:00:00Z", 0 as unknown as string, "zero"),
+			ep(2, "2026-12-12T10:00:01Z", false as unknown as string, "false"),
+		])).toBe("## 2026-12-12 (UTC)\n[10:00:00 ep:1 +1] participant: zero false");
+	});
+	it("merges unlabelled lines that print the same speaker, as main did", () => {
+		expect(renderTranscript([
+			ep(1, "2026-12-12T10:00:00Z", null, "one", { actor_type: null }),
+			ep(2, "2026-12-12T10:00:01Z", null, "two", { actor_type: "unknown" }),
+		])).toBe("## 2026-12-12 (UTC)\n[10:00:00 ep:1 +1] unknown: one two");
+	});
 	it("prints an empty role as it always did", () => {
 		expect(renderTranscript([ep(1, "2026-12-12T10:00:00Z", null, "x", { actor_type: "" })])).toBe("## 2026-12-12 (UTC)\n[10:00:00 ep:1] : x");
 	});

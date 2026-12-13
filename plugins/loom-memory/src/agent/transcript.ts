@@ -36,9 +36,9 @@ interface Line {
 	ref: string;
 	extra: number;
 	speaker: string;
-	/** The raw values the speaker was printed from: lines merge only when both match
-	 * exactly (===), so two labels that print alike ("Ann  Lee", "Ann Lee") stay apart. */
-	keyRole: Primitive;
+	/** The episode's own label as sent. Lines merge when they print the same speaker
+	 * and carry exactly this same label (===), so two labels that print alike
+	 * ("Ann  Lee", "Ann Lee") stay apart; unlabelled lines merge as they always did. */
 	keyLabel: Primitive;
 	texts: string[];
 	mergeable: boolean;
@@ -66,10 +66,14 @@ function rolePrimitive(value: unknown): Primitive {
 	return typeof value === "string" || typeof value === "number" ? value : null;
 }
 
-/** An episode's own label: text, or a number printed as text as the renderer always
- * did. Any other value is treated as no label. */
+/** An episode's own label as sent: falsy values (null, "", 0) are no label, as they
+ * always printed; a string or a number is a label; anything else is treated as none. */
+function labelKey(label: unknown): Primitive {
+	return label ? primitive(label) : null;
+}
+
 function ownLabel(label: unknown): string | null {
-	const value = primitive(label);
+	const value = labelKey(label);
 	return value === null ? null : speakerName(String(value));
 }
 
@@ -102,16 +106,15 @@ export function mergeTurns(episodes: readonly MemorySessionEpisode[], options: T
 	for (const ep of episodes) {
 		const { date, time } = splitTs(ep.ts);
 		const speaker = speakerOf(ep, options);
-		const keyRole = rolePrimitive(ep.actor_type);
-		const keyLabel = primitive(ep.actor_label);
+		const keyLabel = labelKey(ep.actor_label);
 		const mergeable = !ep.withheld;
 		const text = ep.withheld ? WITHHELD_TEXT : oneLine(ep.content);
 		const prev = lines.at(-1);
-		if (prev && prev.mergeable && mergeable && prev.keyRole === keyRole && prev.keyLabel === keyLabel && prev.date === date) {
+		if (prev && prev.mergeable && mergeable && prev.speaker === speaker && prev.keyLabel === keyLabel && prev.date === date) {
 			lines[lines.length - 1] = { ...prev, extra: prev.extra + 1, texts: [...prev.texts, text] };
 			continue;
 		}
-		lines.push({ date, time, ref: ep.ref, extra: 0, speaker, keyRole, keyLabel, texts: [text], mergeable });
+		lines.push({ date, time, ref: ep.ref, extra: 0, speaker, keyLabel, texts: [text], mergeable });
 	}
 	return lines;
 }
