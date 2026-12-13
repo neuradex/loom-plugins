@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../src/agent/store.js";
-import { saveConfig, validateConfig } from "../src/agent/config.js";
+import { accountKey, digest, saveConfig, validateConfig } from "../src/agent/config.js";
 import { collect } from "../src/agent/collector.js";
 import { drain } from "../src/agent/delivery.js";
 import { captureHook, handleHook } from "../src/agent/hooks.js";
@@ -24,6 +25,32 @@ function fixture() {
 	const path = join(dir, "session.jsonl"); writeFileSync(path, "");
 	return { dir, store, path };
 }
+function scratchStore() {
+	const dir = scratch();
+	const path = join(dir, "session.jsonl"); writeFileSync(path, "");
+	return { dir, path };
+}
+/** The capture store schema as loom-memory 0.4.5 (main) creates it. */
+const MAIN_0_4_5_SCHEMA = `
+CREATE TABLE sources (id TEXT PRIMARY KEY, session TEXT NOT NULL,
+ path TEXT NOT NULL, offset INTEGER NOT NULL DEFAULT 0, identity TEXT NOT NULL DEFAULT '', tail_hash TEXT NOT NULL DEFAULT '',
+ segment TEXT NOT NULL, last_seen INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
+ checkpoint INTEGER NOT NULL DEFAULT 0, error TEXT, sealed INTEGER NOT NULL DEFAULT 0, client_context TEXT);
+CREATE TABLE segments (id TEXT PRIMARY KEY, source TEXT NOT NULL,
+ closed INTEGER NOT NULL DEFAULT 0, finalized INTEGER NOT NULL DEFAULT 0,
+ created_at INTEGER NOT NULL DEFAULT (unixepoch()*1000));
+CREATE TABLE outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT,
+ id TEXT UNIQUE NOT NULL, segment TEXT NOT NULL, body TEXT NOT NULL, bytes INTEGER NOT NULL,
+ queued_at INTEGER NOT NULL DEFAULT (unixepoch()*1000));
+CREATE TABLE receipts (id TEXT PRIMARY KEY, session TEXT NOT NULL,
+ context TEXT NOT NULL, offered TEXT NOT NULL, picked TEXT, state TEXT NOT NULL DEFAULT 'open');
+CREATE TABLE project_sessions (session TEXT PRIMARY KEY, cwd TEXT NOT NULL, file TEXT, graph TEXT);
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE bug_report_drafts (id TEXT PRIMARY KEY, payload TEXT NOT NULL,
+ state TEXT NOT NULL, result TEXT, expires INTEGER NOT NULL);
+CREATE TABLE project_graphs (graph TEXT PRIMARY KEY);
+CREATE TABLE graph_switches (session TEXT PRIMARY KEY, value TEXT NOT NULL);
+`;
 function successful(requests: Array<{ path: string; body: any }>): typeof fetch {
 	return (async (url, init) => {
 		const path = new URL(String(url)).pathname; const body = JSON.parse(init!.body as string);
@@ -144,20 +171,30 @@ describe("session identity capture", () => {
 		const identities = Object.fromEntries(store.sources().map((source) => [source.session, decodeIdentity(source.session_identity)]));
 		expect(identities).toEqual({ s: BOT_IDENTITY, "s:agent:x": { harness: BOT_IDENTITY.harness } });
 	});
-	it("opens a store written before the identity columns and declares on its existing sources", async () => {
-		const { store, path, dir } = fixture();
-		const source = store.source("s", path);
-		store.db.exec("ALTER TABLE sources DROP COLUMN session_identity; ALTER TABLE segments DROP COLUMN session_identity");
-		const reopened = new Store(dir, validateConfig({ token: "test-token", url: "http://127.0.0.1:9999" }));
-		cleanup.push(() => reopened.close());
-		expect(reopened.sources()[0]!.session_identity).toBeNull();
+	it("opens a store written by main (0.4.5), with a pending episode, and declares on its existing source", async () => {
+		const { dir, path } = scratchStore();
+		const config = validateConfig({ token: "test-token", url: "http://127.0.0.1:9999" });
+		const account = join(dir, "accounts", accountKey(config)); mkdirSync(account, { recursive: true });
+		const old = new DatabaseSync(join(account, "capture.sqlite"));
+		old.exec(MAIN_0_4_5_SCHEMA);
+		const id = digest(JSON.stringify(["s", path]));
+		old.prepare("INSERT INTO sources(id,session,path,segment,last_seen) VALUES (?,?,?,?,?)").run(id, "s", path, "agent:old", Date.now());
+		old.prepare("INSERT INTO segments(id,source) VALUES (?,?)").run("agent:old", id);
+		const pending = { idempotency_key: "agent:pending:0", actor_type: "user", type: "capture_record", content: "{}", metadata: { source_id: id }, session_id: "agent:old" };
+		old.prepare("INSERT INTO outbox(id,segment,body,bytes) VALUES (?,?,?,?)").run(pending.idempotency_key, "agent:old", JSON.stringify(pending), 10);
+		old.prepare("INSERT INTO settings(key,value) VALUES ('queueBytes','10')").run();
+		old.close();
+		const store = new Store(dir, config); cleanup.push(() => store.close());
+		expect(store.sources()[0]!.session_identity).toBeNull();
 		loomEnv(BOT);
 		writeFileSync(path, '{"type":"user","content":"a"}\n');
-		captureHook(reopened, { session_id: "s", cwd: dir, transcript_path: path, hook_event_name: "Stop" });
-		reopened.markEnded("s");
-		const requests: Array<{ path: string; body: any }> = []; await drain(reopened, successful(requests), true);
-		expect(requests[0]!.body.episodes[0].metadata.session_identity).toEqual(BOT_IDENTITY);
-		expect(requests[1]!.body).toMatchObject({ session_id: source.segment, session_identity: BOT_IDENTITY });
+		captureHook(store, { session_id: "s", cwd: dir, transcript_path: path, hook_event_name: "Stop" });
+		store.markEnded("s");
+		const requests: Array<{ path: string; body: any }> = []; await drain(store, successful(requests), true);
+		const episodes = requests[0]!.body.episodes;
+		expect(episodes[0]).toEqual(pending);
+		expect(episodes[1].metadata.session_identity).toEqual(BOT_IDENTITY);
+		expect(requests[1]!.body).toMatchObject({ session_id: "agent:old", session_identity: BOT_IDENTITY });
 	});
 });
 
@@ -243,15 +280,35 @@ describe("session identity delivery", () => {
 		const a = (await runtime.routing.select({ session: "switch", cwd: home })).store;
 		const output = await handleHook(a, { session_id: "switch", cwd: home, transcript_path: transcript, hook_event_name: "UserPromptSubmit", prompt: "q" }, recall);
 		const receipt = ((output.hookSpecificOutput as any).additionalContext as string).match(/Receipt: ([\w-]+)/)![1]!;
-		const child = join(home, "agent.jsonl"); writeFileSync(child, '{"type":"user","content":"sub"}\n');
-		captureHook(a, { session_id: "switch", cwd: home, transcript_path: transcript, hook_event_name: "SubagentStop", agent_id: "x", agent_transcript_path: child });
-		const childSource = a.sources().find((source) => source.session === "switch:agent:x")!;
-		expect(a.db.prepare("SELECT closed FROM segments WHERE source=?").get(childSource.id)?.closed).toBe(0);
 		await runtime.routing.switchGraph({ receipt }, "acme/b");
-		// The subagent's source ends with the old graph, where its episodes are.
-		expect(a.db.prepare("SELECT closed FROM segments WHERE source=?").all(childSource.id).map((row) => row.closed)).toEqual([1]);
 		const b = (await runtime.routing.select({ session: "switch" })).store;
-		expect(b.sources().some((source) => source.session === "switch:agent:x")).toBe(false);
 		expect(decodeIdentity(b.sources().find((source) => source.session === "switch")?.session_identity)).toEqual(BOT_IDENTITY);
+	});
+	it("moves the session's subagent sources with it: caught up and ended in the old graph, cursor kept in the new one", async () => {
+		const home = scratch(); await saveConfig({ token: "fixture" }, home);
+		writeFileSync(join(home, ".loom.yml"), "graph: acme/a\n");
+		const transcript = join(home, "session.jsonl"); writeFileSync(transcript, '{"type":"user","content":"a"}\n');
+		const child = join(home, "agent.jsonl");
+		writeFileSync(child, Array.from({ length: 501 }, (_, i) => `{"type":"user","content":"sub ${i}"}`).join("\n") + "\n");
+		const recall = (async () => Response.json({ candidate_lines: [], candidates: [] })) as typeof fetch;
+		const runtime = createRuntime(home, recall); cleanup.push(() => runtime.close());
+		loomEnv({});
+		const a = (await runtime.routing.select({ session: "switch", cwd: home })).store;
+		const output = await handleHook(a, { session_id: "switch", cwd: home, transcript_path: transcript, hook_event_name: "UserPromptSubmit", prompt: "q" }, recall);
+		const receipt = ((output.hookSpecificOutput as any).additionalContext as string).match(/Receipt: ([\w-]+)/)![1]!;
+		const stop = { session_id: "switch", cwd: home, transcript_path: transcript, hook_event_name: "SubagentStop", agent_id: "x", agent_transcript_path: child };
+		captureHook(a, stop);
+		await runtime.routing.switchGraph({ receipt }, "acme/b");
+		const b = (await runtime.routing.select({ session: "switch" })).store;
+		const childIn = (store: Store) => store.sources().find((source) => source.session === "switch:agent:x");
+		// Old graph: every record in one segment, closed and ended there, also after a drain.
+		await drain(a, successful([]), true);
+		const segments = a.db.prepare("SELECT id, closed FROM segments WHERE source=?").all(childIn(a)!.id);
+		expect(segments.map((row) => row.closed)).toEqual([1]);
+		expect(childIn(a)!.ended).toBe(1);
+		// New graph: the cursor moved, so a repeated SubagentStop queues nothing old.
+		expect(childIn(b)?.offset).toBe(statSync(child).size);
+		captureHook(b, stop);
+		expect(b.batch().filter((row) => JSON.parse(row.body).metadata.source_session_id === "switch:agent:x")).toEqual([]);
 	});
 });

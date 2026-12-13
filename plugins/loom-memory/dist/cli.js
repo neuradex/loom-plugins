@@ -34535,7 +34535,8 @@ var Routing = class {
         base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file2, session);
         return { switched: false, graph: graph ?? "personal", file: file2 };
       }
-      const sources = current.sources().filter((source) => !source.sealed && source.session === session);
+      const child = (source) => source.session.startsWith(`${session}:agent:`) && !!source.path && existsSync3(source.path);
+      const sources = current.sources().filter((source) => !source.sealed && (source.session === session || child(source)));
       for (const source of sources) {
         for (let i = 0; i < 100; i++) {
           collect(current, source.id);
@@ -34546,8 +34547,6 @@ var Routing = class {
           if (i === 99) throw new Error("Transcript is still catching up. Retry the graph switch shortly.");
         }
       }
-      current.db.prepare(`UPDATE segments SET closed=1 WHERE source IN
-			 (SELECT id FROM sources WHERE substr(session,1,length(?))=?)`).run(`${session}:agent:`, `${session}:agent:`);
       const change = { id: randomUUID7(), session, from: binding.graph, graph, file: file2, cwd: binding.cwd, sources, phase: "prepared" };
       base.transaction(() => {
         for (const destination of [change.from, graph]) base.db.prepare("INSERT OR IGNORE INTO project_graphs VALUES (?)").run(destination ?? "");
