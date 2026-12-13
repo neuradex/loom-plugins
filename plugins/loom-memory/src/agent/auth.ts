@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { compactDecrypt, decodeJwt, exportJWK, generateKeyPair, importJWK, type JWK } from "jose";
@@ -15,24 +15,68 @@ export class AuthBusyError extends Error {
 	constructor() { super("Loom authentication is busy; retry shortly."); }
 }
 
+/** Something other than a lock directory is at auth.lock, or it cannot be inspected: an
+ * on-disk fault that waiting does not clear, unlike a lock another process holds. */
+export class AuthLockFaultError extends Error {
+	override name = "AuthLockFaultError";
+	constructor(path: string) { super(`Loom's authentication lock (${path}) is not a lock directory this plugin can use; remove it.`); }
+}
+
+function alive(pid: number): boolean {
+	try { process.kill(pid, 0); return true; }
+	catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
+/** Stale holders: older than 30 s (a crashed holder cannot leave authentication locked
+ * for good), or one that published its PID and has exited. Another lock at the path
+ * (anything not a directory) is a fault, not contention. Eviction renames the directory
+ * out of the way first, so two waiters cannot both evict it and then one remove the
+ * other's fresh lock. Returns true when the caller should try to take the lock again. */
+async function evictIfStale(path: string): Promise<boolean> {
+	let info;
+	try { info = await stat(path); }
+	catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return true; throw new AuthLockFaultError(path); }
+	if (!info.isDirectory()) throw new AuthLockFaultError(path);
+	const pid = Number(await readFile(join(path, "pid"), "utf8").catch(() => ""));
+	const dead = Number.isInteger(pid) && pid > 0 && !alive(pid);
+	if (!dead && Date.now() - info.mtimeMs <= 30_000) return false;
+	const again = await stat(path).catch(() => undefined);
+	if (!again || again.ino !== info.ino) return true;
+	const tomb = `${path}.${randomBytes(8).toString("hex")}.evicted`;
+	try { await rename(path, tomb); } catch { return true; }
+	await rm(tomb, { recursive: true, force: true });
+	return true;
+}
+
+/** Polling stops this far before the wait ends, so a late timer does not carry it past. */
+const LOCK_SLACK_MS = 20;
+
 /** Short exclusive lock shared by hook/MCP processes, including refresh rotation. A
- * signed-out hook passes a shorter `waitMs` to keep to its deadline. */
+ * signed-out hook passes a shorter `waitMs` to keep to its deadline; the wait never
+ * runs past it. */
 export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 10_000): Promise<T> {
+	const deadline = Date.now() + waitMs;
 	await mkdir(home, { recursive: true, mode: 0o700 });
 	const path = join(home, "auth.lock");
-	const deadline = Date.now() + waitMs;
 	while (true) {
 		try { await mkdir(path, { mode: 0o700 }); break; }
 		catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			// A crashed holder cannot leave authentication permanently locked.
-			const age = await stat(path).then(s => Date.now() - s.mtimeMs).catch(() => 0);
-			if (age > 30_000) { await rm(path, { recursive: true, force: true }); continue; }
-			if (Date.now() >= deadline) throw new AuthBusyError();
-			await new Promise(resolve => setTimeout(resolve, 50));
+			if (await evictIfStale(path)) continue;
+			const left = deadline - Date.now() - LOCK_SLACK_MS;
+			if (left <= 0) throw new AuthBusyError();
+			await new Promise(resolve => setTimeout(resolve, Math.min(50, left)));
 		}
 	}
-	try { return await fn(); } finally { await rm(path, { recursive: true, force: true }); }
+	// The PID lets a waiter take over at once from a holder that exited; the owner token
+	// keeps a holder evicted as stale from removing its replacement's lock.
+	const owner = randomBytes(16).toString("hex");
+	const published = await writeFile(join(path, "pid"), String(process.pid))
+		.then(() => writeFile(join(path, "owner"), owner)).then(() => true, () => false);
+	try { return await fn(); }
+	finally {
+		const current = await readFile(join(path, "owner"), "utf8").catch(() => undefined);
+		if (!published || current === owner) await rm(path, { recursive: true, force: true });
+	}
 }
 
 export async function connectionRequest(home = dataHome(), lockWaitMs?: number): Promise<{ nonce: string; public_key: JWK }> {

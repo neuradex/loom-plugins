@@ -148,8 +148,12 @@ export class Routing {
 			base.db.prepare("DELETE FROM graph_switches WHERE session=?").run(change.session);
 		}
 	}
-	async switchGraph(scope: Scope, graph: string | null): Promise<unknown> {
+	/** `proceed` throws once the caller's answer has gone out (a tool deadline). It is
+	 * checked once the capture lock is held and again just before the switch is journaled,
+	 * so a switch that waited on the lock past that answer changes nothing. */
+	async switchGraph(scope: Scope, graph: string | null, proceed: () => void = () => {}): Promise<unknown> {
 		return captureLock(this.home, async () => {
+			proceed();
 			await this.recover();
 			const base = await this.base();
 			const selected = await this.select(scope);
@@ -162,6 +166,7 @@ export class Routing {
 			if (!binding.cwd) throw new Error("Pass the absolute project cwd to establish .loom.yml before switching.");
 			const current = this.open({ ...base.config, graph: binding.graph ?? undefined });
 			const file = binding.file ?? join(binding.cwd, ".loom.yml");
+			proceed();
 			if ((binding.graph ?? null) === graph) { writeProjectGraph(file, graph); base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file, session); return { switched: false, graph: graph ?? "personal", file }; }
 			// Completed subagent sources stay with their original graph and drain there.
 			const sources = current.sources().filter(source => !source.sealed && source.session === session);
@@ -176,6 +181,7 @@ export class Routing {
 					if (i === 99) throw new Error("Transcript is still catching up. Retry the graph switch shortly.");
 				}
 			}
+			proceed();
 			const change: Switch = { id: randomUUID(), session, from: binding.graph, graph, file, cwd: binding.cwd, sources, phase: "prepared" };
 			base.transaction(() => {
 				for (const destination of [change.from, graph]) base.db.prepare("INSERT OR IGNORE INTO project_graphs VALUES (?)").run(destination ?? "");

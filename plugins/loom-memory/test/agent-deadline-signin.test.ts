@@ -7,7 +7,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { NotConnectedError, saveConfig } from "../src/agent/config.js";
 import { createAgentServer, HEARTBEAT_META } from "../src/agent/server.js";
-import { createRuntime } from "../src/agent/runtime.js";
+import { connectionHook, createRuntime } from "../src/agent/runtime.js";
+import { AuthBusyError, AuthLockFaultError, authLock } from "../src/agent/auth.js";
 import { resolveProject } from "../src/agent/project.js";
 
 const cleanup: Array<() => unknown> = [];
@@ -23,6 +24,17 @@ async function connect(server: McpServer): Promise<Client> {
 	return client;
 }
 const body = (result: any) => JSON.parse(result.content[0].text);
+/** Signed in once, now needing reconnection, with one collected event queued: the rows a
+ * heartbeat must still return. */
+async function reconnecting(home: string) {
+	await saveConfig({ token: "fixture", userId: "db753701-85ee-4a28-8579-15b6d3c67254", url: "http://127.0.0.1:9",
+		oauth: { refreshToken: "r", expiresAt: Date.now() + 3_600_000, needsReconnect: true } }, home);
+	const runtime = createRuntime(home); cleanup.push(() => runtime.close());
+	const store = await runtime.routing.base();
+	const source = store.source("s", join(home, "t.jsonl"));
+	store.transaction(() => store.append(source, { idempotency_key: "k1", actor_type: "user", type: "message", content: "x", metadata: {} }));
+	return runtime;
+}
 
 describe("sign-in guidance against the tool deadline", () => {
 	it("answers with the timeout when guidance that started in time blocks the event loop past the deadline", async () => {
@@ -63,25 +75,94 @@ describe("memory_status when the connect_collector request cannot be prepared", 
 		expect(status.request_error).toContain("busy");
 		expect(status.login).not.toContain("with memory_status's request");
 	}, 20_000);
-	it("keeps the heartbeat's rows, inside its budget, when the auth lock is held", async () => {
+	it("keeps the heartbeat's collected rows, inside the 2 s lock wait, when the auth lock is held", async () => {
 		const home = scratch();
+		const runtime = await reconnecting(home);
 		mkdirSync(join(home, "auth.lock"));
-		const runtime = createRuntime(home); cleanup.push(() => runtime.close());
 		const client = await connect(runtime.server);
 		const began = Date.now();
 		const result = await client.callTool({ name: "memory_status", arguments: {}, _meta: { [HEARTBEAT_META]: true } });
-		expect(Date.now() - began).toBeLessThan(5_000);
+		// The lock wait is 2 s; the rest of the call is local work.
+		expect(Date.now() - began).toBeLessThan(2_300);
 		expect(result.isError).toBeUndefined();
-		expect(body(result)).toMatchObject({ connection: "authentication_required", capture: false, request: null });
+		const status = body(result);
+		expect(status).toMatchObject({ connection: "authentication_required", request: null, queue: { events: 1 } });
+		expect(status.request_error).toContain("busy");
 	}, 20_000);
-	it("keeps the heartbeat's rows when the request fails for good", async () => {
+	it("keeps the heartbeat's collected rows when the request fails for good", async () => {
 		const home = scratch();
+		const runtime = await reconnecting(home);
 		mkdirSync(join(home, "connection.json"));
-		const runtime = createRuntime(home); cleanup.push(() => runtime.close());
 		const client = await connect(runtime.server);
 		const result = await client.callTool({ name: "memory_status", arguments: {}, _meta: { [HEARTBEAT_META]: true } });
 		expect(result.isError).toBeUndefined();
-		expect(body(result)).toMatchObject({ connection: "authentication_required", request: null });
+		expect(body(result)).toMatchObject({ connection: "authentication_required", request: null, queue: { events: 1 } });
+	});
+	it("says a regular file at auth.lock is an on-disk fault, not a busy lock, without waiting", async () => {
+		const home = scratch();
+		writeFileSync(join(home, "auth.lock"), "");
+		const runtime = createRuntime(home); cleanup.push(() => runtime.close());
+		const client = await connect(runtime.server);
+		const began = Date.now();
+		const status = body(await client.callTool({ name: "memory_status", arguments: {}, _meta: { [HEARTBEAT_META]: true } }));
+		expect(Date.now() - began).toBeLessThan(1_000);
+		expect(status.request).toBeNull();
+		expect(status.request_error).not.toContain("busy");
+		expect(status.request_error).toContain("not a lock directory");
+		expect(status.request_error).toContain("Retrying will not help");
+	});
+});
+
+describe("the auth lock", () => {
+	it("stops waiting by the end of its wait, not after", async () => {
+		const home = scratch();
+		mkdirSync(join(home, "auth.lock"));
+		const began = Date.now();
+		await expect(authLock(home, async () => "taken", 2_000)).rejects.toBeInstanceOf(AuthBusyError);
+		const waited = Date.now() - began;
+		expect(waited).toBeLessThanOrEqual(2_000);
+		expect(waited).toBeGreaterThanOrEqual(1_900);
+	});
+	it("takes over at once from a holder that exited", async () => {
+		const home = scratch();
+		mkdirSync(join(home, "auth.lock"));
+		// No process has this PID (Linux caps PIDs at 2^22).
+		writeFileSync(join(home, "auth.lock", "pid"), String(2 ** 22 + 7));
+		const began = Date.now();
+		expect(await authLock(home, async () => "taken", 2_000)).toBe("taken");
+		expect(Date.now() - began).toBeLessThan(500);
+	});
+	it("still waits for a holder that is alive", async () => {
+		const home = scratch();
+		mkdirSync(join(home, "auth.lock"));
+		writeFileSync(join(home, "auth.lock", "pid"), String(process.pid));
+		await expect(authLock(home, async () => "taken", 300)).rejects.toBeInstanceOf(AuthBusyError);
+	});
+	it("refuses a regular file at auth.lock as a fault and leaves it", async () => {
+		const home = scratch();
+		writeFileSync(join(home, "auth.lock"), "not a lock");
+		await expect(authLock(home, async () => "taken", 2_000)).rejects.toBeInstanceOf(AuthLockFaultError);
+		await expect(authLock(home, async () => "taken", 2_000)).rejects.not.toBeInstanceOf(AuthBusyError);
+	});
+});
+
+describe("the session hook when the connect_collector request cannot be prepared", () => {
+	it("names no request when there is no link and none was prepared", async () => {
+		const home = scratch();
+		mkdirSync(join(home, "connection.json"));
+		const hook = await connectionHook({ hook_event_name: "SessionStart" }, home);
+		const context = String((hook.hookSpecificOutput as { additionalContext: string }).additionalContext);
+		expect(context).not.toContain("with memory_status's request");
+		expect(context).not.toContain("the request memory_status returns");
+		expect(context).not.toContain("Request:");
+		expect(context).toContain("only once memory_status returns a request");
+	});
+	it("still passes a request that was prepared", async () => {
+		const home = scratch();
+		const hook = await connectionHook({ hook_event_name: "SessionStart" }, home);
+		const context = String((hook.hookSpecificOutput as { additionalContext: string }).additionalContext);
+		expect(context).toContain("Request:");
+		expect(context).not.toContain("only once memory_status returns a request");
 	});
 });
 
@@ -117,6 +198,39 @@ describe("graph tools against the tool deadline", () => {
 		expect(JSON.stringify(result.content)).toContain("within 0.2 s");
 		await new Promise(resolve => setTimeout(resolve, 700));
 		expect(resolveProject(home).graph).not.toBe("neuradex");
+	});
+	it("switch_graph that reached the capture lock before the deadline does not switch once let in after it", async () => {
+		const home = scratch(); await saveConfig({ token: "fixture", url: "http://127.0.0.1:9" }, home);
+		writeFileSync(join(home, ".loom.yml"), "# settings\n");
+		const fast = (async () => Response.json({ result: { content: [{ type: "text", text: JSON.stringify({ graphs: LISTED }) }] } })) as typeof fetch;
+		const runtime = createRuntime(home, fast, { toolDeadlineMs: 250 }); cleanup.push(() => runtime.close());
+		// A live holder: this process.
+		const lock = join(home, "capture.lock");
+		mkdirSync(lock); writeFileSync(join(lock, "pid"), String(process.pid));
+		const client = await connect(runtime.server);
+		const began = Date.now();
+		const result = await client.callTool({ name: "switch_graph", arguments: { session_id: "s", cwd: home, graph: "neuradex" } });
+		expect(Date.now() - began).toBeLessThan(500);
+		expect(JSON.stringify(result.content)).toContain("within 0.25 s");
+		rmSync(lock, { recursive: true, force: true });
+		await new Promise(resolve => setTimeout(resolve, 400));
+		expect(resolveProject(home).graph).not.toBe("neuradex");
+		const base = await runtime.routing.base();
+		expect(base.db.prepare("SELECT graph FROM project_sessions WHERE session='s'").get()).toBeUndefined();
+		expect(base.db.prepare("SELECT session FROM graph_switches").all()).toEqual([]);
+	});
+	it("switch_graph still switches when the capture lock is let go before the deadline", async () => {
+		const home = scratch(); await saveConfig({ token: "fixture", url: "http://127.0.0.1:9" }, home);
+		writeFileSync(join(home, ".loom.yml"), "# settings\n");
+		const fast = (async () => Response.json({ result: { content: [{ type: "text", text: JSON.stringify({ graphs: LISTED }) }] } })) as typeof fetch;
+		const runtime = createRuntime(home, fast, { toolDeadlineMs: 2_000 }); cleanup.push(() => runtime.close());
+		const lock = join(home, "capture.lock");
+		mkdirSync(lock); writeFileSync(join(lock, "pid"), String(process.pid));
+		setTimeout(() => rmSync(lock, { recursive: true, force: true }), 200);
+		const client = await connect(runtime.server);
+		const result = await client.callTool({ name: "switch_graph", arguments: { session_id: "s", cwd: home, graph: "neuradex" } });
+		expect(result.isError).toBeFalsy();
+		expect(resolveProject(home).graph).toBe("neuradex");
 	});
 	it("answers with the timeout when sign-in guidance runs past the deadline", async () => {
 		const home = scratch();

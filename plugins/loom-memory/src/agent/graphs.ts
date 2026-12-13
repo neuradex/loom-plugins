@@ -116,8 +116,9 @@ export function registerGraphTools(server: McpServer, routing: Routing, fetcher 
 		const available = await graphs(base, fetcher, deadline);
 		const target = resolveGraphTarget(graph, available.graphs);
 		if (target !== null && !slug.safeParse(target).success) throw new Error("The requested graph has a slug .loom.yml cannot hold. No configuration was changed.");
-		// A call the agent was already told timed out does not switch afterwards.
+		// A call the agent was already told timed out does not switch afterwards, even one
+		// that reached the capture lock in time and was let in only after the deadline.
 		checkDeadline(deadline);
-		return routing.switchGraph({ receipt, session: session_id, cwd }, target);
+		return routing.switchGraph({ receipt, session: session_id, cwd }, target, () => checkDeadline(deadline));
 	}, "The switch may still have been made: check memory_status before retrying."));
 }

@@ -931,7 +931,8 @@ describe("the plugin's own browser login", () => {
 		const output = await connectionHook({ hook_event_name: "SessionStart", session_id: "s" }, home, { launch, loginWaitMs: 8_000, deadline: Date.now() + 4_000 });
 		expect(Date.now() - began).toBeLessThan(4_500);
 		const context = (output.hookSpecificOutput as any).additionalContext as string;
-		expect(context).toContain("the request memory_status returns");
+		expect(context).toContain("only once memory_status returns a request");
+		expect(context).not.toContain("with memory_status's request");
 		expect(context).not.toContain("Request:");
 		await rm(join(home, "auth.lock"), { recursive: true });
 		// The listener it started gets the lock now; let it publish before cleanup.
