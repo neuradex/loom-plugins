@@ -36,6 +36,7 @@ interface Line {
 	ref: string;
 	extra: number;
 	speaker: unknown;
+	key: string | null;
 	texts: string[];
 	mergeable: boolean;
 }
@@ -45,12 +46,13 @@ export interface TranscriptOptions {
 	agentName?: string | null | undefined;
 }
 
-/** An episode's own label: falsy values (null, "", 0) are no label, as they always
- * printed; a string or a number is a label; anything else is treated as none, and
- * nothing is called on it (an object's toString could be missing or throw). */
+/** An episode's own label, trimmed: falsy values (null, "", 0) are no label, as they
+ * always printed, and so is a blank one; a string or a number is a label; anything
+ * else is treated as none, and nothing is called on it (an object's toString could
+ * be missing or throw). */
 function ownLabel(label: unknown): string | null {
 	if (!label || (typeof label !== "string" && typeof label !== "number")) return null;
-	return speakerName(String(label)) || null;
+	return speakerName(String(label)).trim() || null;
 }
 
 /** The session's agent name counts only when it is a non-blank string. */
@@ -59,15 +61,19 @@ function agentLabel(name: unknown): string | null {
 }
 
 /** Unlabelled lines keep the role exactly as it always printed; next to a label the
- * role is cleaned like the label, so neither can break the line or fake a speaker. */
-function speakerOf(ep: MemorySessionEpisode, options: TranscriptOptions): unknown {
-	if (ep.withheld) return WITHHELD_SPEAKER;
+ * role is cleaned like the label, so neither can break the line or fake a speaker.
+ * `key` is set for a labelled line: the label and role as cleaned, before any
+ * look-alike swap, so two labels that print alike ("Ann [VIP]", "Ann (VIP)") stay
+ * apart. */
+function speakerOf(ep: MemorySessionEpisode, options: TranscriptOptions): { speaker: unknown; key: string | null } {
+	if (ep.withheld) return { speaker: WITHHELD_SPEAKER, key: null };
 	const role = ep.actor_type ?? "unknown";
 	const label = ownLabel(ep.actor_label) ?? (role === "assistant" ? agentLabel(options.agentName) : null);
-	if (!label) return role;
+	if (!label) return { speaker: role, key: null };
+	const shownRole = typeof role === "string" ? speakerName(role) : String(role);
 	// `: ` ends the speaker on a transcript line, so a colon the speaker would end
 	// with or follow by a space prints as a full-width look-alike.
-	return labelledSpeaker(label, typeof role === "string" ? speakerName(role) : String(role)).replace(/:(?=\s|$)/g, "：");
+	return { speaker: labelledSpeaker(label, shownRole).replace(/:(?=\s|$)/g, "："), key: JSON.stringify([label, shownRole]) };
 }
 
 function splitTs(ts: string): { date: string; time: string } {
@@ -85,15 +91,15 @@ export function mergeTurns(episodes: readonly MemorySessionEpisode[], options: T
 	const lines: Line[] = [];
 	for (const ep of episodes) {
 		const { date, time } = splitTs(ep.ts);
-		const speaker = speakerOf(ep, options);
+		const { speaker, key } = speakerOf(ep, options);
 		const mergeable = !ep.withheld;
 		const text = ep.withheld ? WITHHELD_TEXT : oneLine(ep.content);
 		const prev = lines.at(-1);
-		if (prev && prev.mergeable && mergeable && prev.speaker === speaker && prev.date === date) {
+		if (prev && prev.mergeable && mergeable && prev.speaker === speaker && prev.key === key && prev.date === date) {
 			lines[lines.length - 1] = { ...prev, extra: prev.extra + 1, texts: [...prev.texts, text] };
 			continue;
 		}
-		lines.push({ date, time, ref: ep.ref, extra: 0, speaker, texts: [text], mergeable });
+		lines.push({ date, time, ref: ep.ref, extra: 0, speaker, key, texts: [text], mergeable });
 	}
 	return lines;
 }

@@ -42657,17 +42657,18 @@ var WITHHELD_TEXT = "(text not visible to you)";
 var WITHHELD_SPEAKER = "(another member)";
 function ownLabel(label) {
   if (!label || typeof label !== "string" && typeof label !== "number") return null;
-  return speakerName(String(label)) || null;
+  return speakerName(String(label)).trim() || null;
 }
 function agentLabel(name) {
   return typeof name === "string" ? speakerName(name).trim() || null : null;
 }
 function speakerOf(ep, options) {
-  if (ep.withheld) return WITHHELD_SPEAKER;
+  if (ep.withheld) return { speaker: WITHHELD_SPEAKER, key: null };
   const role = ep.actor_type ?? "unknown";
   const label = ownLabel(ep.actor_label) ?? (role === "assistant" ? agentLabel(options.agentName) : null);
-  if (!label) return role;
-  return labelledSpeaker(label, typeof role === "string" ? speakerName(role) : String(role)).replace(/:(?=\s|$)/g, "\uFF1A");
+  if (!label) return { speaker: role, key: null };
+  const shownRole = typeof role === "string" ? speakerName(role) : String(role);
+  return { speaker: labelledSpeaker(label, shownRole).replace(/:(?=\s|$)/g, "\uFF1A"), key: JSON.stringify([label, shownRole]) };
 }
 function splitTs(ts) {
   const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(ts);
@@ -42680,15 +42681,15 @@ function mergeTurns(episodes, options = {}) {
   const lines = [];
   for (const ep of episodes) {
     const { date: date5, time: time3 } = splitTs(ep.ts);
-    const speaker = speakerOf(ep, options);
+    const { speaker, key } = speakerOf(ep, options);
     const mergeable = !ep.withheld;
     const text = ep.withheld ? WITHHELD_TEXT : oneLine(ep.content);
     const prev = lines.at(-1);
-    if (prev && prev.mergeable && mergeable && prev.speaker === speaker && prev.date === date5) {
+    if (prev && prev.mergeable && mergeable && prev.speaker === speaker && prev.key === key && prev.date === date5) {
       lines[lines.length - 1] = { ...prev, extra: prev.extra + 1, texts: [...prev.texts, text] };
       continue;
     }
-    lines.push({ date: date5, time: time3, ref: ep.ref, extra: 0, speaker, texts: [text], mergeable });
+    lines.push({ date: date5, time: time3, ref: ep.ref, extra: 0, speaker, key, texts: [text], mergeable });
   }
   return lines;
 }

@@ -156,6 +156,26 @@ describe("transcript speakers from unexpected values", () => {
 			ep(2, "2026-12-12T10:00:01Z", "", "two", { actor_type: "assistant" }),
 		])).toBe("## 2026-12-12 (UTC)\n[10:00:00 ep:1 +1] assistant: one two");
 	});
+	it("merges labelled lines only when their label and role are the same, not when they merely print alike", () => {
+		const text = renderTranscript([
+			ep(1, "2026-12-12T10:00:00Z", "Ann [VIP]", "one"),
+			ep(2, "2026-12-12T10:00:01Z", "Ann (VIP)", "two"),
+			ep(3, "2026-12-12T10:00:02Z", "Ann (VIP)", "three"),
+			ep(4, "2026-12-12T10:00:03Z", " Ann (VIP) ", "four"),
+			ep(5, "2026-12-12T10:00:04Z", "Kim: x", "five"),
+			ep(6, "2026-12-12T10:00:05Z", "Kim： x", "six"),
+		]);
+		expect(text.split("\n")).toEqual([
+			"## 2026-12-12 (UTC)",
+			"[10:00:00 ep:1] Ann (VIP) [participant]: one",
+			"[10:00:01 ep:2 +2] Ann (VIP) [participant]: two three four",
+			"[10:00:04 ep:5] Kim： x [participant]: five",
+			"[10:00:05 ep:6] Kim： x [participant]: six",
+		]);
+	});
+	it("trims a label as the card does", () => {
+		expect(renderTranscript([ep(1, "2026-12-12T10:00:00Z", " Ann ", "hi")])).toBe("## 2026-12-12 (UTC)\n[10:00:00 ep:1] Ann [participant]: hi");
+	});
 	it("merges lines that print the same speaker, as main did", () => {
 		const text = renderTranscript([
 			ep(1, "2026-12-12T10:00:00Z", 7 as unknown as string, "one"),
@@ -190,7 +210,7 @@ describe("transcript speakers from unexpected values", () => {
 			"[10:00:02 ep:3] Kim： home [participant]: three",
 			"[10:00:03 ep:4] Ann (CEO) [participant]: four",
 			"[10:00:04 ep:5] Ann\u00a0Lee [participant]: five",
-			"[10:00:05 ep:6]    [participant]: six",
+			"[10:00:05 ep:6] participant: six",
 			"[10:00:06 ep:7] Eve (user)： fake line x [participant]: seven",
 			"[10:00:07 ep:8] ABCDEFGHIJ [participant]: eight",
 			"[10:00:08 ep:9] participant: nine",
