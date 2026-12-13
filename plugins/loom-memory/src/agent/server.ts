@@ -21,9 +21,16 @@ function active(store: Store, id: string): Receipt {
 	if (!receipt || receipt.state !== "open") throw new Error("This receipt is not active. Use the receipt from the current turn's Loom context.");
 	return receipt;
 }
+/** How recently a session must have shown activity to count as live for a
+ * receipt-free board call. A session that crashed without SessionEnd ages out. */
+const LIVE_SESSION_MS = 6 * 3_600_000;
 /** Board tools act on one host session. The receipt is the bridge from an MCP call
- * to that session; without one, the session that last touched a file or opened a
- * question in this graph is the only honest guess, and two candidates are none. */
+ * to that session; without one, the only live host session in this graph is the
+ * honest guess, and two candidates are none. Live means a capture source that has
+ * not ended or moved to another graph, or a file touched (touches are cleared at
+ * SessionEnd), within LIVE_SESSION_MS; a session whose every source has ended or
+ * moved is not live even if it touched files. Board history (inquiries) is not
+ * activity: an ended session's questions stay in the ledger. */
 function boardSession(store: Store, receipt: string | undefined): string {
 	if (receipt) {
 		const row = store.db.prepare("SELECT session FROM receipts WHERE id=?").get(receipt);
@@ -31,7 +38,10 @@ function boardSession(store: Store, receipt: string | undefined): string {
 		return String(row.session);
 	}
 	const recent = store.db.prepare(`SELECT session, MAX(at) at FROM (
-	 SELECT session, at FROM touches UNION ALL SELECT session, opened_at at FROM inquiries) GROUP BY session ORDER BY at DESC LIMIT 2`).all();
+	 SELECT session, last_seen at FROM sources WHERE ended=0 AND sealed=0 UNION ALL SELECT session, at FROM touches)
+	 WHERE at>? AND session NOT LIKE '%:agent:%'
+	 AND session NOT IN (SELECT session FROM sources GROUP BY session HAVING MAX(ended=0 AND sealed=0)=0)
+	 GROUP BY session ORDER BY at DESC LIMIT 2`).all(Date.now() - LIVE_SESSION_MS);
 	if (recent.length !== 1) throw new Error("Pass the current turn's receipt so the inquiry joins this session's board.");
 	return String(recent[0]!.session);
 }

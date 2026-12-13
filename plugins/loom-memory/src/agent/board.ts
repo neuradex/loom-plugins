@@ -30,6 +30,13 @@ export const AUTO_GROUNDED_MAX = 8;
  * before it goes out without a grounding episode. A wrong turn's episode is worse
  * than none, so grounding is never guessed from an older acknowledgement. */
 export const LANDING_GROUNDING_WAIT_MS = 60_000;
+/** The transcript's timestamp for a user message and the UserPromptSubmit hook's
+ * clock can disagree by a moment; a grounding message this much before the turn
+ * started still belongs to it. */
+export const TURN_SKEW_MS = 10_000;
+/** Acknowledged user messages kept per session, so a question from an earlier turn
+ * whose message was acknowledged in the same batch as a later one still finds its own. */
+const GROUNDING_HISTORY = 16;
 const SERVER_ANSWER_MAX = 32_000;
 /** The server's limit on question and why. */
 const SERVER_TEXT_MAX = 2_000;
@@ -39,6 +46,8 @@ export interface Inquiry {
 	session: string; id: string; title: string; why: string | null; state: InquiryState; answer: string | null;
 	grounded: string[]; anchors: string[]; ref: number | null; opened_at: number; closed_at: number | null;
 	opened_seq: number; landed: string; landing_error: string | null; nudged: number;
+	/** When the turn that opened or closed it began, from UserPromptSubmit; null without hooks. */
+	turn_at: number | null;
 }
 export interface Todo { title: string; state: "pending" | "active" | "done" }
 export interface BoardSnapshot { todos: Todo[]; inquiries: Inquiry[] }
@@ -109,6 +118,10 @@ function currentFile(store: Store, session: string): string | null {
 }
 
 // ── Ledger ─────────────────────────────────────────────────────────────────────
+function turnKey(session: string): string { return `turnAt:${session}`; }
+function turnStart(store: Store, session: string): number | null {
+	return store.get<number | null>(turnKey(session), null);
+}
 export function openInquiry(store: Store, session: string, question: string, why?: string): Inquiry {
 	return store.transaction(() => {
 		const count = Number(store.db.prepare("SELECT COUNT(*) n FROM inquiries WHERE session=?").get(session)!.n);
@@ -116,8 +129,8 @@ export function openInquiry(store: Store, session: string, question: string, why
 		// Where the model stands when it asks: the last file it opened, not a symbol it guesses.
 		const here = currentFile(store, session);
 		const anchors = here ? [`file:${here}`] : [];
-		store.db.prepare(`INSERT INTO inquiries(session,id,title,why,anchors,opened_at,opened_seq) VALUES (?,?,?,?,?,?,?)`)
-			.run(session, id, gist(question, TITLE_MAX), why?.trim() ? gist(why, SERVER_TEXT_MAX) : null, JSON.stringify(anchors), Date.now(), touchSeq(store, session));
+		store.db.prepare(`INSERT INTO inquiries(session,id,title,why,anchors,opened_at,opened_seq,turn_at) VALUES (?,?,?,?,?,?,?,?)`)
+			.run(session, id, gist(question, TITLE_MAX), why?.trim() ? gist(why, SERVER_TEXT_MAX) : null, JSON.stringify(anchors), Date.now(), touchSeq(store, session), turnStart(store, session));
 		return getInquiry(store, session, id)!;
 	});
 }
@@ -140,8 +153,11 @@ export function closeInquiry(store: Store, session: string, id: string, input: {
 		const since = touchedFiles(store, session, item.opened_seq, AUTO_GROUNDED_MAX);
 		const auto = (since.length ? since : touchedFiles(store, session, 0, AUTO_GROUNDED_MAX)).map((file) => `file:${file}`);
 		const grounded = narrowed.length ? narrowed : auto;
-		store.db.prepare("UPDATE inquiries SET state=?,answer=?,grounded=?,closed_at=? WHERE session=? AND id=?")
-			.run(input.status === "abandoned" ? "abandoned" : "resolved", answer.slice(0, SERVER_ANSWER_MAX), JSON.stringify(grounded), Date.now(), session, id);
+		// A close is a new body: an open landing the server rejected does not stop it,
+		// and it lands as one closed row (ref is still null). The close cites its own
+		// turn's message, so the turn is the close's.
+		store.db.prepare("UPDATE inquiries SET state=?,answer=?,grounded=?,closed_at=?,turn_at=?,landing_error=NULL WHERE session=? AND id=?")
+			.run(input.status === "abandoned" ? "abandoned" : "resolved", answer.slice(0, SERVER_ANSWER_MAX), JSON.stringify(grounded), Date.now(), turnStart(store, session), session, id);
 		return { ok: true, item: getInquiry(store, session, id)! };
 	});
 }
@@ -216,7 +232,18 @@ export function renderBoardBlock(snap: BoardSnapshot, opts: { promptOpen?: boole
 }
 
 // ── Hooks ──────────────────────────────────────────────────────────────────────
-export interface BoardHookOutput { context?: string; decision?: "block"; reason?: string }
+export interface BoardHookOutput { context?: string; decision?: "block"; reason?: string; heldTurnEnds?: boolean }
+
+function heldKey(session: string): string { return `boardHeld:${session}`; }
+/** Whether this Stop ends the turn for usage receipts. A Stop the board blocks does
+ * not: the model is sent back to close its questions and may report memory use
+ * then. The forced follow-up's own Stop (stop_hook_active) ends it instead; a
+ * follow-up forced by another hook does not. Undefined for other events. */
+export function stopEndsTurn(input: JsonRecord, board: BoardHookOutput): boolean | undefined {
+	if (String(input.hook_event_name ?? "") !== "Stop") return undefined;
+	if (board.decision === "block") return false;
+	return input.stop_hook_active !== true || board.heldTurnEnds === true;
+}
 
 /** Runs inside capture.lock; touches SQLite only. Returns nothing for a session
  * without board state so hosts that do not use the board see no change. */
@@ -227,29 +254,76 @@ export function boardHook(store: Store, input: JsonRecord): BoardHookOutput {
 	if (event === "PreToolUse") recordTouch(store, session, input.tool_name, input.tool_input, input.cwd);
 	if (event === "PostToolUse" && input.tool_name === "TodoWrite") mirrorTodos(store, session, input.tool_input);
 	if (event === "UserPromptSubmit") {
+		store.set(turnKey(session), Date.now());
 		const block = renderBoardBlock(snapshot(store, session), { promptOpen: touchSeq(store, session) > 0 });
 		return block ? { context: block } : {};
 	}
+	if (event === "Stop" && input.stop_hook_active === true && store.get(heldKey(session), false)) {
+		store.db.prepare("DELETE FROM settings WHERE key=?").run(heldKey(session));
+		return { heldTurnEnds: true };
+	}
 	if (event === "Stop" && input.stop_hook_active !== true) {
+		store.db.prepare("DELETE FROM settings WHERE key=?").run(heldKey(session));
 		// A question that was hunted after it was opened and is still open when the
 		// turn ends is probably answered in the model's head. One forced follow-up
 		// per question asks for the close; a question kept open on purpose survives
 		// the session, which is the open-inquiry channel's job.
 		const hunted = openInquiries(store, session).filter((item) => !item.nudged && touchedFiles(store, session, item.opened_seq, 1).length > 0);
 		if (hunted.length) {
-			store.transaction(() => { for (const item of hunted) store.db.prepare("UPDATE inquiries SET nudged=1 WHERE session=? AND id=?").run(session, item.id); });
+			store.transaction(() => {
+				for (const item of hunted) store.db.prepare("UPDATE inquiries SET nudged=1 WHERE session=? AND id=?").run(session, item.id);
+				store.set(heldKey(session), true);
+			});
 			const list = hunted.map((item) => `${item.id} "${gist(item.title, 80)}"`).join(", ");
 			return { decision: "block", reason: `Open Loom inquiries you dug into are still unanswered: ${list}. If you learned the answer, call inquiry_close(id, answer) now so the next session skips your hunt; if you could not settle it, close it with status "abandoned" and what you ruled out; if it must stay open across sessions, say so in one line and finish.` };
 		}
 	}
-	if (event === "SessionEnd") store.db.prepare("DELETE FROM touches WHERE session=?").run(session);
+	if (event === "SessionEnd") {
+		store.db.prepare("DELETE FROM touches WHERE session=?").run(session);
+		store.db.prepare("DELETE FROM settings WHERE key IN (?,?)").run(turnKey(session), heldKey(session));
+	}
 	return {};
 }
 
 // ── Landing ────────────────────────────────────────────────────────────────────
 interface Grounding { id: number; at: number }
-/** The captured user message that preceded the question, once the server acknowledged it. */
-export function groundingKey(session: string): string { return `userEpisode:${session}`; }
+/** The session's recently acknowledged user messages, oldest first. */
+export function groundingKey(session: string): string { return `userEpisodes:${session}`; }
+
+/** Called with each acknowledged batch: remembers the captured user messages of each
+ * host session with their episode ids, by capture time. Board landings cite the one
+ * that began the question's turn as grounded_by. */
+export function rememberGrounding(store: Store, rows: Array<{ id: string; body: string }>, acknowledged: Map<string, number | undefined>): void {
+	const found = new Map<string, Grounding[]>();
+	for (const row of rows) {
+		const id = acknowledged.get(row.id);
+		if (typeof id !== "number") continue;
+		let episode: { actor_type?: string; type?: string; created_at?: string; metadata?: { source_session_id?: unknown; part?: unknown } };
+		try { episode = JSON.parse(row.body); } catch { continue; }
+		if (episode.actor_type !== "user" || episode.type !== "message" || episode.metadata?.part !== 1) continue;
+		const session = episode.metadata?.source_session_id;
+		const at = typeof episode.created_at === "string" ? Date.parse(episode.created_at) : NaN;
+		if (typeof session !== "string" || !Number.isFinite(at)) continue;
+		found.set(session, [...found.get(session) ?? [], { id, at }]);
+	}
+	for (const [session, added] of found) {
+		const known = store.get<Grounding[]>(groundingKey(session), []);
+		const merged = [...new Map([...known, ...added].map((item) => [item.id, item])).values()]
+			.sort((a, b) => a.at - b.at).slice(-GROUNDING_HISTORY);
+		store.set(groundingKey(session), merged);
+	}
+}
+
+/** The user message that began the turn: the latest acknowledged one between the
+ * turn's start and the event. None when the turn is unknown or its message is not
+ * acknowledged yet; a wrong turn's message is worse than none. */
+function groundingFor(store: Store, item: Inquiry, eventAt: number): number[] {
+	if (item.turn_at === null || item.turn_at === undefined) return [];
+	const from = item.turn_at - TURN_SKEW_MS;
+	const match = store.get<Grounding[]>(groundingKey(item.session), [])
+		.filter((candidate) => candidate.at >= from && candidate.at <= eventAt).at(-1);
+	return match ? [match.id] : [];
+}
 
 /** Opened questions land once as `open`; a close updates the same row. Sending a
  * second insert would split one question into an open row and a closed row, and
@@ -261,8 +335,7 @@ export async function deliverBoard(store: Store, fetcher = fetch): Promise<void>
 		const eventAt = item.state === "open" ? item.opened_at : item.closed_at ?? item.opened_at;
 		const queued = store.db.prepare("SELECT 1 FROM outbox WHERE segment IN (SELECT segment FROM sources WHERE session=?) LIMIT 1").get(item.session);
 		if (queued && Date.now() < eventAt + LANDING_GROUNDING_WAIT_MS) continue;
-		const grounding = store.get<Grounding | null>(groundingKey(item.session), null);
-		const groundedBy = grounding && grounding.at <= eventAt ? [grounding.id] : [];
+		const groundedBy = groundingFor(store, item, eventAt);
 		// The model writes these fields itself; like captured records, they leave the
 		// machine only after the plugin's own credentials are scrubbed. "[REDACTED]" can
 		// be longer than the value it replaces, so the server's limits apply again after.

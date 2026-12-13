@@ -116,11 +116,15 @@ export class Store {
 			CREATE TABLE IF NOT EXISTS inquiries (session TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, why TEXT,
 			 state TEXT NOT NULL DEFAULT 'open', answer TEXT, grounded TEXT NOT NULL DEFAULT '[]', anchors TEXT NOT NULL DEFAULT '[]',
 			 ref INTEGER, opened_at INTEGER NOT NULL, closed_at INTEGER, opened_seq INTEGER NOT NULL DEFAULT 0,
-			 landed TEXT NOT NULL DEFAULT '', landing_error TEXT, nudged INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session, id));
+			 landed TEXT NOT NULL DEFAULT '', landing_error TEXT, nudged INTEGER NOT NULL DEFAULT 0, turn_at INTEGER, PRIMARY KEY (session, id));
 			CREATE TABLE IF NOT EXISTS touches (seq INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, file TEXT NOT NULL,
 			 at INTEGER NOT NULL DEFAULT (unixepoch()*1000));
 			CREATE TABLE IF NOT EXISTS board_todos (session TEXT PRIMARY KEY, todos TEXT NOT NULL);
 		`);
+		// A ledger created by a pre-release build of the board lacks the turn column.
+		if (!this.db.prepare("PRAGMA table_info(inquiries)").all().some((row) => row.name === "turn_at")) {
+			try { this.db.exec("ALTER TABLE inquiries ADD COLUMN turn_at INTEGER"); } catch { /* a concurrent opener added it */ }
+		}
 
 	}
 	/** Concurrent hook processes may open a pre-migration store at the same time. */

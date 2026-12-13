@@ -3,32 +3,9 @@ import { collectAll } from "./collector.js";
 import { Store } from "./store.js";
 import { captureLock } from "./capture-lock.js";
 import { accessToken } from "./auth.js";
-import { groundingKey } from "./board.js";
+import { rememberGrounding } from "./board.js";
 
 interface DeliveryState { retryAt: number; failures: number; lastSuccess: number; error?: string }
-
-/** The latest acknowledged user message of each host session, by capture time.
- * Board landings cite it as grounded_by when it precedes the question; an older
- * turn's message is never substituted. */
-function rememberGrounding(store: Store, rows: Array<{ id: string; body: string }>, acknowledged: Map<string, number | undefined>): void {
-	const latest = new Map<string, { id: number; at: number }>();
-	for (const row of rows) {
-		const id = acknowledged.get(row.id);
-		if (typeof id !== "number") continue;
-		let episode: { actor_type?: string; type?: string; created_at?: string; metadata?: { source_session_id?: unknown; part?: unknown } };
-		try { episode = JSON.parse(row.body); } catch { continue; }
-		if (episode.actor_type !== "user" || episode.type !== "message" || episode.metadata?.part !== 1) continue;
-		const session = episode.metadata?.source_session_id;
-		const at = typeof episode.created_at === "string" ? Date.parse(episode.created_at) : NaN;
-		if (typeof session !== "string" || !Number.isFinite(at)) continue;
-		const current = latest.get(session);
-		if (!current || current.at < at) latest.set(session, { id, at });
-	}
-	for (const [session, candidate] of latest) {
-		const key = groundingKey(session);
-		if ((store.get<{ at: number } | null>(key, null)?.at ?? -1) < candidate.at) store.set(key, candidate);
-	}
-}
 export class DeliveryError extends Error {
 	constructor(readonly status: number, readonly retryAfterMs = 0) { super(`Memory API HTTP ${status}`); }
 }

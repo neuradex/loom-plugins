@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { dataHome, NotConnectedError, readConfig, saveConfig } from "./config.js";
 import { captureHook, hookLockWaitMs, recallHook, startFinalDrain } from "./hooks.js";
-import { boardHook } from "./board.js";
+import { boardHook, stopEndsTurn } from "./board.js";
 import { sessionOrientation } from "./orientation.js";
 import { readSettings } from "./settings.js";
 import { connectionHook, createRuntime } from "./runtime.js";
@@ -86,16 +86,18 @@ async function main(): Promise<void> {
 				if (event === "UserPromptSubmit") {
 					for (const prior of await runtime.routing.all()) prior.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(String(input.session_id ?? ""));
 				}
-				const captureError = captureHook(selected.store, input);
+				// The board reads and writes SQLite only; it shares the lock with capture.
+				// It runs first: a Stop it blocks does not end the turn, so receipts stay open.
+				const board = boardHook(selected.store, input);
+				const endsTurn = stopEndsTurn(input, board);
+				const captureError = captureHook(selected.store, input, endsTurn);
 				// A switch can leave the current turn's receipt in an earlier graph.
-				if (event === "Stop" && input.stop_hook_active !== true || event === "Interrupt") {
+				if (endsTurn === true || event === "Interrupt") {
 					for (const prior of await runtime.routing.all()) {
 						prior.db.prepare("UPDATE receipts SET state=CASE WHEN ? THEN 'aborted' WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'")
 							.run(event === "Interrupt" ? 1 : 0, String(input.session_id ?? ""));
 					}
 				}
-				// The board reads and writes SQLite only; it shares the lock with capture.
-				const board = boardHook(selected.store, input);
 				return { ...selected, captureError, board };
 			}, { waitMs: hookLockWaitMs(event) });
 			// Recall is a network round trip; it runs after the lock is released.

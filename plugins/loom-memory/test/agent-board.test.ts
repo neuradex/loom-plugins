@@ -9,7 +9,7 @@ import { validateConfig } from "../src/agent/config.js";
 import { handleHook } from "../src/agent/hooks.js";
 import { createAgentServer } from "../src/agent/server.js";
 import { drain } from "../src/agent/delivery.js";
-import { BOARD_TAG_OPEN, BUDGET_CHARS, closeInquiry, deliverBoard, groundingKey, openInquiry, renderBoardBlock, snapshot, toRepoRelative } from "../src/agent/board.js";
+import { BOARD_TAG_OPEN, BUDGET_CHARS, closeInquiry, deliverBoard, groundingKey, openInquiry, rememberGrounding, renderBoardBlock, snapshot, toRepoRelative } from "../src/agent/board.js";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
@@ -125,6 +125,25 @@ describe("working board: hook positions", () => {
 		expect(await hook({ hook_event_name: "Stop", stop_hook_active: true })).toEqual({});
 		expect(await hook({ hook_event_name: "Stop" })).toEqual({});
 	});
+	it("keeps the turn's receipts open while the board holds the turn, and seals them when the forced follow-up stops", async () => {
+		const { store, hook, cwd } = fixture();
+		const prompt = await hook({ hook_event_name: "UserPromptSubmit", prompt: "work" });
+		const receipt = String((prompt.hookSpecificOutput as any).additionalContext).match(/Receipt: ([\w-]+)/)![1]!;
+		const state = () => (store.db.prepare("SELECT state FROM receipts WHERE id=?").get(receipt) as { state: string }).state;
+		openInquiry(store, "host-session", "hunted question");
+		await hook({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: join(cwd, "a.ts") } });
+		expect((await hook({ hook_event_name: "Stop" })).decision).toBe("block");
+		expect(state()).toBe("open");
+		await hook({ hook_event_name: "Stop", stop_hook_active: true });
+		expect(state()).toBe("unknown");
+	});
+	it("does not seal receipts on a follow-up that another hook forced", async () => {
+		const { store, hook } = fixture();
+		const prompt = await hook({ hook_event_name: "UserPromptSubmit", prompt: "work" });
+		const receipt = String((prompt.hookSpecificOutput as any).additionalContext).match(/Receipt: ([\w-]+)/)![1]!;
+		await hook({ hook_event_name: "Stop", stop_hook_active: true });
+		expect(store.db.prepare("SELECT state FROM receipts WHERE id=?").get(receipt)).toMatchObject({ state: "open" });
+	});
 	it("renders within budget and reports what it dropped", () => {
 		const inquiries = Array.from({ length: 40 }, (_, i) => ({ id: `q${i}`, title: `question ${i} ${"x".repeat(100)}`, state: "open" as const }));
 		const block = renderBoardBlock({ todos: [], inquiries: inquiries as any })!;
@@ -142,7 +161,7 @@ describe("working board: landing", () => {
 		await deliverBoard(store, fetcher);
 		expect(requests.filter((request) => request.path === "/ingest/inquiries")).toHaveLength(0);
 		await drain(store, fetcher, true);
-		expect(store.get(groundingKey("host-session"), null)).toMatchObject({ id: 500 });
+		expect(store.get(groundingKey("host-session"), [])).toEqual([expect.objectContaining({ id: 500 })]);
 		await deliverBoard(store, fetcher);
 		const opened = requests.filter((request) => request.path === "/ingest/inquiries");
 		expect(opened).toHaveLength(1);
@@ -179,6 +198,43 @@ describe("working board: landing", () => {
 		expect(snapshot(store, "host-session").inquiries.find((row) => row.id === bad.id)).toMatchObject({ landed: "", landing_error: "Memory API HTTP 400" });
 		await deliverBoard(store, fetcher);
 		expect(requests.filter((request) => request.path === "/ingest/inquiries")).toHaveLength(1);
+	});
+	it("sends the close of a question whose open landing was rejected", async () => {
+		const { store, fetcher, requests } = fixture();
+		const item = openInquiry(store, "host-session", "rejected open");
+		const rejecting = (async (url, init) => new URL(String(url)).pathname === "/ingest/inquiries" ? new Response("{}", { status: 422 }) : fetcher(url, init)) as typeof fetch;
+		await deliverBoard(store, rejecting);
+		expect(snapshot(store, "host-session").inquiries[0]).toMatchObject({ landing_error: "Memory API HTTP 422" });
+		closeInquiry(store, "host-session", item.id, { answer: "found it" });
+		expect(snapshot(store, "host-session").inquiries[0]).toMatchObject({ landing_error: null });
+		await deliverBoard(store, fetcher);
+		const sent = requests.filter((request) => request.path === "/ingest/inquiries");
+		expect(sent).toHaveLength(1); expect(sent[0]!.body).toMatchObject({ status: "resolved", answer: "found it" });
+		expect(sent[0]!.body.id).toBeUndefined();
+	});
+	it("cites only the message that began the question's turn", async () => {
+		const { store, fetcher, requests } = fixture();
+		const now = Date.now();
+		const message = (key: string, at: number) => ({ id: key, body: JSON.stringify({ actor_type: "user", type: "message", created_at: new Date(at).toISOString(), metadata: { source_session_id: "host-session", part: 1 } }) });
+		// Turn 1's message is acknowledged; turn 2's is still queued when the wait runs out.
+		rememberGrounding(store, [message("m1", now - 300_000)], new Map([["m1", 501]]));
+		const late = openInquiry(store, "host-session", "asked in turn 2");
+		store.db.prepare("UPDATE inquiries SET turn_at=?, opened_at=? WHERE id=?").run(now - 100_000, now - 90_000, late.id);
+		await deliverBoard(store, fetcher);
+		expect(requests.at(-1)!.body).toMatchObject({ question: "asked in turn 2" });
+		expect(requests.at(-1)!.body.grounded_by).toBeUndefined();
+		// Two turns acknowledged in one batch: the earlier turn's question finds its own message.
+		rememberGrounding(store, [message("m2", now - 100_000), message("m3", now - 50_000)], new Map([["m2", 502], ["m3", 503]]));
+		const early = openInquiry(store, "host-session", "asked in turn 2, landed late");
+		store.db.prepare("UPDATE inquiries SET turn_at=?, opened_at=? WHERE id=?").run(now - 100_500, now - 95_000, early.id);
+		await deliverBoard(store, fetcher);
+		expect(requests.at(-1)!.body).toMatchObject({ question: "asked in turn 2, landed late", grounded_by: [502] });
+		// Without a known turn start (no hooks) nothing is cited.
+		const unhooked = openInquiry(store, "host-session", "no turn");
+		store.db.prepare("UPDATE inquiries SET turn_at=NULL WHERE id=?").run(unhooked.id);
+		await deliverBoard(store, fetcher);
+		expect(requests.at(-1)!.body.grounded_by).toBeUndefined();
+		expect(store.get(groundingKey("host-session"), []).map((item: any) => item.id)).toEqual([501, 502, 503]);
 	});
 	it("scrubs credentials from what the model wrote before the row leaves the machine", async () => {
 		const { store, fetcher, requests } = fixture();
@@ -238,6 +294,23 @@ describe("working board: MCP tools", () => {
 		expect((await call("inquiry_open", { question: "q" })).value).toMatchObject({ id: "q1" });
 		expect(snapshot(store, "only-session").inquiries).toHaveLength(1);
 		store.db.prepare("INSERT INTO touches(session,file) VALUES (?,?)").run("other-session", "b.ts");
+		expect((await call("inquiry_open", { question: "q" })).isError).toBe(true);
+	});
+	it("without a receipt, counts live sessions by lifecycle rather than board history", async () => {
+		const { store, fetcher } = fixture();
+		const call = await mcp(store, fetcher);
+		// An ended session: its touches and questions remain, but it is not a candidate.
+		store.source("ended-session", join(store.home, "ended.jsonl"));
+		store.db.prepare("INSERT INTO touches(session,file) VALUES (?,?)").run("ended-session", "a.ts");
+		openInquiry(store, "ended-session", "old question");
+		store.markEnded("ended-session");
+		// A live session that has not touched a file or opened a question yet.
+		store.source("live-session", join(store.home, "live.jsonl"));
+		store.source("live-session:agent:x", join(store.home, "agent.jsonl"));
+		expect((await call("inquiry_open", { question: "new question" })).value).toMatchObject({ id: "q1" });
+		expect(snapshot(store, "live-session").inquiries.map((item) => item.title)).toEqual(["new question"]);
+		// A session idle past the live window ages out.
+		store.db.prepare("UPDATE sources SET last_seen=? WHERE session='live-session'").run(Date.now() - 7 * 3_600_000);
 		expect((await call("inquiry_open", { question: "q" })).isError).toBe(true);
 	});
 });

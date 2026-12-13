@@ -33317,11 +33317,17 @@ var Store = class {
 			CREATE TABLE IF NOT EXISTS inquiries (session TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, why TEXT,
 			 state TEXT NOT NULL DEFAULT 'open', answer TEXT, grounded TEXT NOT NULL DEFAULT '[]', anchors TEXT NOT NULL DEFAULT '[]',
 			 ref INTEGER, opened_at INTEGER NOT NULL, closed_at INTEGER, opened_seq INTEGER NOT NULL DEFAULT 0,
-			 landed TEXT NOT NULL DEFAULT '', landing_error TEXT, nudged INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session, id));
+			 landed TEXT NOT NULL DEFAULT '', landing_error TEXT, nudged INTEGER NOT NULL DEFAULT 0, turn_at INTEGER, PRIMARY KEY (session, id));
 			CREATE TABLE IF NOT EXISTS touches (seq INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, file TEXT NOT NULL,
 			 at INTEGER NOT NULL DEFAULT (unixepoch()*1000));
 			CREATE TABLE IF NOT EXISTS board_todos (session TEXT PRIMARY KEY, todos TEXT NOT NULL);
 		`);
+    if (!this.db.prepare("PRAGMA table_info(inquiries)").all().some((row) => row.name === "turn_at")) {
+      try {
+        this.db.exec("ALTER TABLE inquiries ADD COLUMN turn_at INTEGER");
+      } catch {
+      }
+    }
   }
   home;
   config;
@@ -33762,6 +33768,8 @@ var TITLE_MAX = 180;
 var MAX_ANCHORS = 16;
 var AUTO_GROUNDED_MAX = 8;
 var LANDING_GROUNDING_WAIT_MS = 6e4;
+var TURN_SKEW_MS = 1e4;
+var GROUNDING_HISTORY = 16;
 var SERVER_ANSWER_MAX = 32e3;
 var SERVER_TEXT_MAX = 2e3;
 var rowToInquiry = (row) => ({
@@ -33822,13 +33830,19 @@ function currentFile(store, session) {
   const row = store.db.prepare("SELECT file FROM touches WHERE session=? ORDER BY seq DESC LIMIT 1").get(session);
   return row ? String(row.file) : null;
 }
+function turnKey(session) {
+  return `turnAt:${session}`;
+}
+function turnStart(store, session) {
+  return store.get(turnKey(session), null);
+}
 function openInquiry(store, session, question, why) {
   return store.transaction(() => {
     const count = Number(store.db.prepare("SELECT COUNT(*) n FROM inquiries WHERE session=?").get(session).n);
     const id = `q${count + 1}`;
     const here = currentFile(store, session);
     const anchors = here ? [`file:${here}`] : [];
-    store.db.prepare(`INSERT INTO inquiries(session,id,title,why,anchors,opened_at,opened_seq) VALUES (?,?,?,?,?,?,?)`).run(session, id, gist(question, TITLE_MAX), why?.trim() ? gist(why, SERVER_TEXT_MAX) : null, JSON.stringify(anchors), Date.now(), touchSeq(store, session));
+    store.db.prepare(`INSERT INTO inquiries(session,id,title,why,anchors,opened_at,opened_seq,turn_at) VALUES (?,?,?,?,?,?,?,?)`).run(session, id, gist(question, TITLE_MAX), why?.trim() ? gist(why, SERVER_TEXT_MAX) : null, JSON.stringify(anchors), Date.now(), touchSeq(store, session), turnStart(store, session));
     return getInquiry(store, session, id);
   });
 }
@@ -33847,7 +33861,7 @@ function closeInquiry(store, session, id, input) {
     const since = touchedFiles(store, session, item.opened_seq, AUTO_GROUNDED_MAX);
     const auto = (since.length ? since : touchedFiles(store, session, 0, AUTO_GROUNDED_MAX)).map((file2) => `file:${file2}`);
     const grounded = narrowed.length ? narrowed : auto;
-    store.db.prepare("UPDATE inquiries SET state=?,answer=?,grounded=?,closed_at=? WHERE session=? AND id=?").run(input.status === "abandoned" ? "abandoned" : "resolved", answer.slice(0, SERVER_ANSWER_MAX), JSON.stringify(grounded), Date.now(), session, id);
+    store.db.prepare("UPDATE inquiries SET state=?,answer=?,grounded=?,closed_at=?,turn_at=?,landing_error=NULL WHERE session=? AND id=?").run(input.status === "abandoned" ? "abandoned" : "resolved", answer.slice(0, SERVER_ANSWER_MAX), JSON.stringify(grounded), Date.now(), turnStart(store, session), session, id);
     return { ok: true, item: getInquiry(store, session, id) };
   });
 }
@@ -33911,6 +33925,14 @@ function renderBoardBlock(snap, opts = {}) {
   if (promptOpen) sections.push(OPEN_TRIGGER);
   return [BOARD_TAG_OPEN, ...sections, BOARD_TAG_CLOSE].join("\n");
 }
+function heldKey(session) {
+  return `boardHeld:${session}`;
+}
+function stopEndsTurn(input, board) {
+  if (String(input.hook_event_name ?? "") !== "Stop") return void 0;
+  if (board.decision === "block") return false;
+  return input.stop_hook_active !== true || board.heldTurnEnds === true;
+}
 function boardHook(store, input) {
   const event = String(input.hook_event_name ?? "");
   const session = String(input.session_id ?? "");
@@ -33918,24 +33940,63 @@ function boardHook(store, input) {
   if (event === "PreToolUse") recordTouch(store, session, input.tool_name, input.tool_input, input.cwd);
   if (event === "PostToolUse" && input.tool_name === "TodoWrite") mirrorTodos(store, session, input.tool_input);
   if (event === "UserPromptSubmit") {
+    store.set(turnKey(session), Date.now());
     const block = renderBoardBlock(snapshot(store, session), { promptOpen: touchSeq(store, session) > 0 });
     return block ? { context: block } : {};
   }
+  if (event === "Stop" && input.stop_hook_active === true && store.get(heldKey(session), false)) {
+    store.db.prepare("DELETE FROM settings WHERE key=?").run(heldKey(session));
+    return { heldTurnEnds: true };
+  }
   if (event === "Stop" && input.stop_hook_active !== true) {
+    store.db.prepare("DELETE FROM settings WHERE key=?").run(heldKey(session));
     const hunted = openInquiries(store, session).filter((item) => !item.nudged && touchedFiles(store, session, item.opened_seq, 1).length > 0);
     if (hunted.length) {
       store.transaction(() => {
         for (const item of hunted) store.db.prepare("UPDATE inquiries SET nudged=1 WHERE session=? AND id=?").run(session, item.id);
+        store.set(heldKey(session), true);
       });
       const list = hunted.map((item) => `${item.id} "${gist(item.title, 80)}"`).join(", ");
       return { decision: "block", reason: `Open Loom inquiries you dug into are still unanswered: ${list}. If you learned the answer, call inquiry_close(id, answer) now so the next session skips your hunt; if you could not settle it, close it with status "abandoned" and what you ruled out; if it must stay open across sessions, say so in one line and finish.` };
     }
   }
-  if (event === "SessionEnd") store.db.prepare("DELETE FROM touches WHERE session=?").run(session);
+  if (event === "SessionEnd") {
+    store.db.prepare("DELETE FROM touches WHERE session=?").run(session);
+    store.db.prepare("DELETE FROM settings WHERE key IN (?,?)").run(turnKey(session), heldKey(session));
+  }
   return {};
 }
 function groundingKey(session) {
-  return `userEpisode:${session}`;
+  return `userEpisodes:${session}`;
+}
+function rememberGrounding(store, rows, acknowledged) {
+  const found = /* @__PURE__ */ new Map();
+  for (const row of rows) {
+    const id = acknowledged.get(row.id);
+    if (typeof id !== "number") continue;
+    let episode;
+    try {
+      episode = JSON.parse(row.body);
+    } catch {
+      continue;
+    }
+    if (episode.actor_type !== "user" || episode.type !== "message" || episode.metadata?.part !== 1) continue;
+    const session = episode.metadata?.source_session_id;
+    const at = typeof episode.created_at === "string" ? Date.parse(episode.created_at) : NaN;
+    if (typeof session !== "string" || !Number.isFinite(at)) continue;
+    found.set(session, [...found.get(session) ?? [], { id, at }]);
+  }
+  for (const [session, added] of found) {
+    const known = store.get(groundingKey(session), []);
+    const merged = [...new Map([...known, ...added].map((item) => [item.id, item])).values()].sort((a, b) => a.at - b.at).slice(-GROUNDING_HISTORY);
+    store.set(groundingKey(session), merged);
+  }
+}
+function groundingFor(store, item, eventAt) {
+  if (item.turn_at === null || item.turn_at === void 0) return [];
+  const from = item.turn_at - TURN_SKEW_MS;
+  const match = store.get(groundingKey(item.session), []).filter((candidate) => candidate.at >= from && candidate.at <= eventAt).at(-1);
+  return match ? [match.id] : [];
 }
 async function deliverBoard(store, fetcher = fetch) {
   if (store.get("boardRetryAt", 0) > Date.now()) return;
@@ -33944,8 +34005,7 @@ async function deliverBoard(store, fetcher = fetch) {
     const eventAt = item.state === "open" ? item.opened_at : item.closed_at ?? item.opened_at;
     const queued = store.db.prepare("SELECT 1 FROM outbox WHERE segment IN (SELECT segment FROM sources WHERE session=?) LIMIT 1").get(item.session);
     if (queued && Date.now() < eventAt + LANDING_GROUNDING_WAIT_MS) continue;
-    const grounding = store.get(groundingKey(item.session), null);
-    const groundedBy = grounding && grounding.at <= eventAt ? [grounding.id] : [];
+    const groundedBy = groundingFor(store, item, eventAt);
     const redactor = store.redactor();
     const scrub2 = (text, max) => redactor.text(text).slice(0, max);
     const anchors = normalizeAnchors((item.state === "open" ? item.anchors : [...item.grounded, ...item.anchors]).map((anchor) => redactor.text(anchor)));
@@ -33977,29 +34037,6 @@ async function deliverBoard(store, fetcher = fetch) {
 }
 
 // plugins/loom-memory/src/agent/delivery.ts
-function rememberGrounding(store, rows, acknowledged) {
-  const latest = /* @__PURE__ */ new Map();
-  for (const row of rows) {
-    const id = acknowledged.get(row.id);
-    if (typeof id !== "number") continue;
-    let episode;
-    try {
-      episode = JSON.parse(row.body);
-    } catch {
-      continue;
-    }
-    if (episode.actor_type !== "user" || episode.type !== "message" || episode.metadata?.part !== 1) continue;
-    const session = episode.metadata?.source_session_id;
-    const at = typeof episode.created_at === "string" ? Date.parse(episode.created_at) : NaN;
-    if (typeof session !== "string" || !Number.isFinite(at)) continue;
-    const current = latest.get(session);
-    if (!current || current.at < at) latest.set(session, { id, at });
-  }
-  for (const [session, candidate] of latest) {
-    const key = groundingKey(session);
-    if ((store.get(key, null)?.at ?? -1) < candidate.at) store.set(key, candidate);
-  }
-}
 var DeliveryError = class extends Error {
   constructor(status, retryAfterMs = 0) {
     super(`Memory API HTTP ${status}`);
@@ -34233,7 +34270,7 @@ function recordRecall(store, error51) {
     store.set("recall", { ...previous, status: "unavailable", failures: (previous.failures ?? 0) + 1, lastFailureAt: Date.now(), lastError });
   });
 }
-function captureHook(store, input) {
+function captureHook(store, input, endsTurn) {
   const event = String(input.hook_event_name ?? "");
   const session = String(input.session_id ?? "");
   if (!session) return void 0;
@@ -34269,7 +34306,7 @@ function captureHook(store, input) {
     if (event === "SessionEnd") store.markEnded(session);
     if (event === "Stop") store.db.prepare("UPDATE sources SET checkpoint=1 WHERE session=?").run(session);
   }
-  if (event === "Stop" && input.stop_hook_active !== true) {
+  if (event === "Stop" && (endsTurn ?? input.stop_hook_active !== true)) {
     store.db.prepare("UPDATE receipts SET state=CASE WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'").run(session);
   }
   if (event === "Interrupt") {
@@ -42949,6 +42986,7 @@ function active(store, id) {
   if (!receipt || receipt.state !== "open") throw new Error("This receipt is not active. Use the receipt from the current turn's Loom context.");
   return receipt;
 }
+var LIVE_SESSION_MS = 6 * 36e5;
 function boardSession(store, receipt) {
   if (receipt) {
     const row = store.db.prepare("SELECT session FROM receipts WHERE id=?").get(receipt);
@@ -42956,7 +42994,10 @@ function boardSession(store, receipt) {
     return String(row.session);
   }
   const recent = store.db.prepare(`SELECT session, MAX(at) at FROM (
-	 SELECT session, at FROM touches UNION ALL SELECT session, opened_at at FROM inquiries) GROUP BY session ORDER BY at DESC LIMIT 2`).all();
+	 SELECT session, last_seen at FROM sources WHERE ended=0 AND sealed=0 UNION ALL SELECT session, at FROM touches)
+	 WHERE at>? AND session NOT LIKE '%:agent:%'
+	 AND session NOT IN (SELECT session FROM sources GROUP BY session HAVING MAX(ended=0 AND sealed=0)=0)
+	 GROUP BY session ORDER BY at DESC LIMIT 2`).all(Date.now() - LIVE_SESSION_MS);
   if (recent.length !== 1) throw new Error("Pass the current turn's receipt so the inquiry joins this session's board.");
   return String(recent[0].session);
 }
@@ -44279,13 +44320,14 @@ async function main() {
         if (event === "UserPromptSubmit") {
           for (const prior of await runtime.routing.all()) prior.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(String(input.session_id ?? ""));
         }
-        const captureError2 = captureHook(selected.store, input);
-        if (event === "Stop" && input.stop_hook_active !== true || event === "Interrupt") {
+        const board2 = boardHook(selected.store, input);
+        const endsTurn = stopEndsTurn(input, board2);
+        const captureError2 = captureHook(selected.store, input, endsTurn);
+        if (endsTurn === true || event === "Interrupt") {
           for (const prior of await runtime.routing.all()) {
             prior.db.prepare("UPDATE receipts SET state=CASE WHEN ? THEN 'aborted' WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'").run(event === "Interrupt" ? 1 : 0, String(input.session_id ?? ""));
           }
         }
-        const board2 = boardHook(selected.store, input);
         return { ...selected, captureError: captureError2, board: board2 };
       }, { waitMs: hookLockWaitMs(event) });
       let output = await recallHook(store, input, fetch, project?.file, captureError, board);
