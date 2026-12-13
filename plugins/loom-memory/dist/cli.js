@@ -15012,7 +15012,7 @@ var require_cross_spawn = __commonJS({
     var cp = __require("child_process");
     var parse5 = require_parse();
     var enoent = require_enoent();
-    function spawn4(command, args, options) {
+    function spawn5(command, args, options) {
       const parsed = parse5(command, args, options);
       const spawned = cp.spawn(parsed.command, parsed.args, parsed.options);
       enoent.hookChildProcess(spawned, parsed);
@@ -15024,8 +15024,8 @@ var require_cross_spawn = __commonJS({
       result.error = result.error || enoent.verifyENOENTSync(result.status, parsed);
       return result;
     }
-    module.exports = spawn4;
-    module.exports.spawn = spawn4;
+    module.exports = spawn5;
+    module.exports.spawn = spawn5;
     module.exports.sync = spawnSync;
     module.exports._parse = parse5;
     module.exports._enoent = enoent;
@@ -43392,7 +43392,7 @@ function loginGuidance(given, cliPath) {
   const cli = cliPath ? `node ${shellQuote(cliPath)} login` : "the plugin's `node dist/cli.js login`";
   return `Loom memory is not signed in, so automatic capture and recall are off. Give the person this link to open in a browser on this machine: ${link.url} \u2014 after they sign in, capture and recall start by themselves; there is no /mcp step, restart or tool call to make. Do not open or fetch the link yourself: it only works as the person's own browser visit. If their browser is on another machine, they forward the port first (ssh -L ${port}:127.0.0.1:${port} <this host>) and open the same link there. Without port forwarding, the person runs ${cli} in a terminal on this host: it prints a direct link and the port its sign-in returns to (usually ${port}, but the command's own output is what counts). After signing in through that link, the page at http://127.0.0.1:<that port>${CALLBACK_PATH}?\u2026 fails to load; its full address, pasted within ${CODE_TTL_TEXT}, goes unchanged to the local complete_connection as callback_url (or to the command it printed).`;
 }
-var loginLine = (link) => shown(link) ? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent). If /mcp says the \`loom\` server needs authentication, that is a separate optional connection: this sign-in alone turns on capture and recall.` : "Loom memory is off until you sign in: ask the agent for a login link.";
+var loginLine = (link) => shown(link) ? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent). This also signs in the \`loom\` server that /mcp lists as needing authentication, from the next session or after Reconnect in /mcp.` : "Loom memory is off until you sign in: ask the agent for a login link.";
 
 // plugins/loom-memory/src/agent/runtime.ts
 async function adoptEnrollment(routing) {
@@ -43552,6 +43552,109 @@ function mergeHookOutput(output, extra) {
     ...systemMessage ? { systemMessage } : {},
     ...hookSpecificOutput ? { hookSpecificOutput: { ...hookSpecificOutput, additionalContext: contexts.join("\n") } } : {}
   };
+}
+
+// plugins/loom-memory/src/agent/mcp-headers.ts
+import { spawn as spawn3 } from "node:child_process";
+import { createHash as createHash4 } from "node:crypto";
+var MCP_HEADERS_BUDGET_MS = 6500;
+var PROBE_TIMEOUT_MS = 1500;
+var REFRESH_MARGIN_MS = 6e4;
+var tokenDigest = (token) => createHash4("sha256").update(token).digest("base64url");
+function detachedRefresh(cliPath) {
+  return (rejected) => {
+    const child = spawn3(
+      process.execPath,
+      [cliPath, "refresh-token", ...rejected ? ["--rejected", rejected] : []],
+      { detached: true, stdio: "ignore", env: process.env, windowsHide: true }
+    );
+    child.on("error", () => {
+    });
+    child.unref();
+  };
+}
+async function refreshForHelper(home, rejected, fetcher = fetch) {
+  const config2 = await readConfig(home);
+  if (!config2.oauth || config2.oauth.needsReconnect) return;
+  if (rejected && tokenDigest(config2.token) !== rejected) return;
+  await accessToken(home, config2, fetcher, rejected ? config2.token : void 0);
+}
+async function tokenVerdict(endpoint, token, fetcher, timeoutMs) {
+  if (timeoutMs < 200) return "unknown";
+  try {
+    const response = await fetcher(endpoint, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "loom-memory-headers", version: "1" } } })
+    });
+    await response.body?.cancel();
+    return response.status === 401 ? "rejected" : response.ok ? "ok" : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+async function savedAfter(home, previous, until) {
+  while (Date.now() < until) {
+    await new Promise((resolve3) => setTimeout(resolve3, 100));
+    let config2;
+    try {
+      config2 = await readConfig(home);
+    } catch {
+      return void 0;
+    }
+    if (!config2.oauth || config2.oauth.needsReconnect) return void 0;
+    if (config2.token !== previous) return config2;
+  }
+  return void 0;
+}
+async function markRejected(home, token, waitMs) {
+  if (waitMs < 50) return;
+  await authLock(home, async () => {
+    const latest = await readConfig(home);
+    if (latest.oauth && latest.token === token && !latest.oauth.needsReconnect) {
+      await saveConfig({ ...latest, oauth: { ...latest.oauth, needsReconnect: true } }, home);
+    }
+  }, waitMs).catch(() => {
+  });
+}
+async function mcpHeaders(home, serverUrl, options = {}) {
+  const started = Date.now();
+  const end = started + MCP_HEADERS_BUDGET_MS;
+  const left = () => end - Date.now();
+  const fetcher = options.fetcher ?? fetch;
+  try {
+    let config2 = await readConfig(home);
+    if (!config2.oauth || config2.oauth.needsReconnect || !serverUrl) return {};
+    const endpoint = `${config2.url.replace(/\/+$/, "")}/mcp`;
+    if (serverUrl !== endpoint && serverUrl !== `${endpoint}/`) return {};
+    let refreshed = false;
+    if (config2.oauth.expiresAt <= Date.now() + REFRESH_MARGIN_MS) {
+      if (!options.refresh) return {};
+      options.refresh();
+      const next = await savedAfter(home, config2.token, end - PROBE_TIMEOUT_MS);
+      if (!next) return {};
+      config2 = next;
+      refreshed = true;
+    }
+    const bearer = (token) => ({ Authorization: `Bearer ${token}` });
+    const verdict = await tokenVerdict(endpoint, config2.token, fetcher, Math.min(PROBE_TIMEOUT_MS, left()));
+    if (verdict !== "rejected") return verdict === "ok" ? bearer(config2.token) : {};
+    if (!refreshed) {
+      if (!options.refresh || left() < 2 * PROBE_TIMEOUT_MS) return {};
+      options.refresh(tokenDigest(config2.token));
+      const next = await savedAfter(home, config2.token, end - PROBE_TIMEOUT_MS);
+      if (!next) return {};
+      const again = await tokenVerdict(endpoint, next.token, fetcher, Math.min(PROBE_TIMEOUT_MS, left()));
+      if (again !== "rejected") return again === "ok" ? bearer(next.token) : {};
+      config2 = next;
+    }
+    await markRejected(home, config2.token, Math.min(500, left() - 100));
+    return {};
+  } catch {
+    return {};
+  }
 }
 
 // node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/client.js
@@ -44606,6 +44709,15 @@ async function main() {
       `then copy the address of the page that fails to load (it starts with http://127.0.0.1:${direct.port}/callback?) and, within ${CODE_TTL_TEXT}, run:`,
       `  node ${shellQuote(CLI_PATH)} login --callback '<address>'`
     ].join("\n"));
+    return;
+  }
+  if (command === "mcp-headers") {
+    process.stdout.write(JSON.stringify(await mcpHeaders(dataHome(), process.env.CLAUDE_CODE_MCP_SERVER_URL, { refresh: detachedRefresh(CLI_PATH) })));
+    return;
+  }
+  if (command === "refresh-token") {
+    await refreshForHelper(dataHome(), process.argv[3] === "--rejected" ? process.argv[4] : void 0).catch(() => {
+    });
     return;
   }
   if (!["hook", "mcp", "mcp-worker", "flush", "status"].includes(command ?? "")) {

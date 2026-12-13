@@ -112,11 +112,25 @@ sign-in part of a hook keeps to a deadline 9 seconds after the hook process star
 hooks' 12. The listener wait and the auth-lock wait are cut
 to fit, and if the lock is busy the request is left to `memory_status`.
 
-That host notice is about the remote `loom` server, which Claude Code connects to by itself
-with its own MCP login. It may keep saying the server needs authentication after the plugin is
-signed in: the plugin login alone is enough for capture and recall, and the remote server only
-adds its own tools (search, fetch, remember) once authenticated in `/mcp`. The login line says
-so.
+That host notice is about the remote `loom` server, which Claude Code connects to by itself.
+Its `.mcp.json` entry has a `headersHelper` (`cli.js mcp-headers`) that gives Claude Code the
+plugin's own credential, a token Loom issued for its MCP endpoint, so that server needs no second
+login: from the next session, or right away after Reconnect in `/mcp`.
+- It gives the token only for exactly the enrolled Loom's `/mcp` URL (`CLAUDE_CODE_MCP_SERVER_URL`,
+  one trailing slash at most).
+- It gives the token only after one request to that endpoint accepted it. A timeout, a 5xx, a
+  busy lock or anything else gives `{}`, and Claude Code falls back to its own OAuth.
+- The helper never refreshes a token itself. Claude Code stops a helper after 10 seconds, and a
+  helper stopped between Loom's answer and the save would lose the rotated refresh token. When
+  the token is near expiry, or Loom rejects it early, a detached `cli.js refresh-token` process
+  refreshes it through the plugin's normal refresh path; the host cannot stop that process. The
+  helper waits for the saved result within its 6.5-second budget, and otherwise gives `{}` this
+  time and the token the next time.
+- If even a freshly refreshed token is rejected, the sign-in is marked to need reconnecting. The
+  login link is then offered again, and a browser sign-in may replace the credential.
+
+Before sign-in the notice remains, and the login line says the plugin sign-in clears it. Codex,
+which has no `headersHelper`, keeps its own login for `loom`.
 
 The plugin runs the OAuth itself, as a public client of Loom's existing authorization server
 (Dynamic Client Registration, authorization code with S256 PKCE, `resource` set to the MCP

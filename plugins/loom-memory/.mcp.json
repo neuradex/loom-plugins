@@ -2,7 +2,8 @@
   "mcpServers": {
     "loom": {
       "type": "http",
-      "url": "https://api.neuradex.ai/mcp"
+      "url": "https://api.neuradex.ai/mcp",
+      "headersHelper": "node \"${CLAUDE_PLUGIN_ROOT}/dist/cli.js\" mcp-headers"
     },
     "loom-memory": {
       "command": "node",

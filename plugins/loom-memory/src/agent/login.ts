@@ -596,5 +596,5 @@ export function loginGuidance(given: LoginLink | undefined, cliPath?: string): s
 
 /** The one line shown to the person. */
 export const loginLine = (link: LoginLink) => shown(link)
-	? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent). If /mcp says the \`loom\` server needs authentication, that is a separate optional connection: this sign-in alone turns on capture and recall.`
+	? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent). This also signs in the \`loom\` server that /mcp lists as needing authentication, from the next session or after Reconnect in /mcp.`
 	: "Loom memory is off until you sign in: ask the agent for a login link.";
