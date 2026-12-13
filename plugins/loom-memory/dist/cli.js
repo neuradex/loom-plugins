@@ -33915,10 +33915,10 @@ async function drain(store, fetcher = fetch, force = false) {
 }
 
 // plugins/loom-memory/src/agent/speaker.ts
-var NEUTRAL = { "[": "(", "]": ")", "<": "\u2039", ">": "\u203A", ":": "\uFF1A", "\xB7": "\u30FB" };
+var LINE_BREAK = /\r\n|[\n\r\u000b\u000c\u0085\u2028\u2029]/g;
+var CONTROL = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
 function speakerName(value) {
-  const text = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim().replace(/[[\]<>:·]/g, (c) => NEUTRAL[c]);
-  return text || null;
+  return value.replace(LINE_BREAK, " ").replace(CONTROL, "");
 }
 
 // plugins/loom-memory/src/agent/recall-lines.ts
@@ -33944,19 +33944,20 @@ function decodeLabel(value) {
 function episodeLabel(attrs) {
   const attribute = /\s+([A-Za-z_:][-\w:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
   const names = [];
-  let value;
+  const values = [];
   let at = 0;
   for (; ; ) {
     attribute.lastIndex = at;
     const m = attribute.exec(attrs);
     if (!m) break;
     names.push(m[1]);
-    value = m[2] ?? m[3];
+    values.push(m[2] ?? m[3]);
     at = attribute.lastIndex;
   }
   if (!/^\s*$/.test(attrs.slice(at))) return void 0;
   const once = (name) => names.filter((n) => n === name).length === 1;
-  return once("id") && once("role") && once("label") && names.at(-1) === "label" ? value : void 0;
+  if (!once("id") || !once("role") || !once("label") || names.at(-1) !== "label") return void 0;
+  return { label: values.at(-1), role: values[names.indexOf("role")] };
 }
 function squash(s) {
   return s.replace(/\s+/g, " ").trim();
@@ -34013,8 +34014,9 @@ function compactCandidateLine(line, snippetChars = RECALL_SNIPPET_CHARS) {
   }
   if (!text) return null;
   const role = attr(attrs, "role");
-  const label = speakerName(decodeLabel(episodeLabel(attrs) ?? ""));
-  const speaker = label ? `${label} [${role}]` : role;
+  const tag2 = episodeLabel(attrs);
+  const label = tag2 && tag2.role === role ? speakerName(decodeLabel(tag2.label)).trim() : "";
+  const speaker = label ? `${label} [${speakerName(role)}]` : role;
   return { ref: ref2, line: `${[ref2, kind, speaker, date5].filter(Boolean).join(" ")} \xB7 ${snippet(text, snippetChars)}` };
 }
 function buildRecallBlock(result, options = {}) {
@@ -42639,26 +42641,18 @@ function registerBugReportTools(server, getStore, fetcher = fetch) {
 // plugins/loom-memory/src/agent/transcript.ts
 var WITHHELD_TEXT = "(text not visible to you)";
 var WITHHELD_SPEAKER = "(another member)";
-function primitive(value) {
-  if (typeof value === "string") return value === "" ? null : value;
-  if (typeof value === "number") return value;
-  return null;
-}
-function labelKey(label) {
-  return label ? primitive(label) : null;
-}
 function ownLabel(label) {
-  const value = labelKey(label);
-  return value === null ? null : speakerName(String(value));
+  if (!label || typeof label !== "string" && typeof label !== "number") return null;
+  return speakerName(String(label)) || null;
 }
 function agentLabel(name) {
-  return typeof name === "string" ? speakerName(name) : null;
+  return typeof name === "string" ? speakerName(name).trim() || null : null;
 }
 function speakerOf(ep, options) {
   if (ep.withheld) return WITHHELD_SPEAKER;
   const role = ep.actor_type ?? "unknown";
   const label = ownLabel(ep.actor_label) ?? (role === "assistant" ? agentLabel(options.agentName) : null);
-  return label ? `${label} [${role}]` : role;
+  return label ? `${label} [${typeof role === "string" ? speakerName(role) : String(role)}]` : role;
 }
 function splitTs(ts) {
   const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(ts);
@@ -42672,15 +42666,14 @@ function mergeTurns(episodes, options = {}) {
   for (const ep of episodes) {
     const { date: date5, time: time3 } = splitTs(ep.ts);
     const speaker = speakerOf(ep, options);
-    const keyLabel = labelKey(ep.actor_label);
     const mergeable = !ep.withheld;
     const text = ep.withheld ? WITHHELD_TEXT : oneLine(ep.content);
     const prev = lines.at(-1);
-    if (prev && prev.mergeable && mergeable && prev.speaker === speaker && prev.keyLabel === keyLabel && prev.date === date5) {
+    if (prev && prev.mergeable && mergeable && prev.speaker === speaker && prev.date === date5) {
       lines[lines.length - 1] = { ...prev, extra: prev.extra + 1, texts: [...prev.texts, text] };
       continue;
     }
-    lines.push({ date: date5, time: time3, ref: ep.ref, extra: 0, speaker, keyLabel, texts: [text], mergeable });
+    lines.push({ date: date5, time: time3, ref: ep.ref, extra: 0, speaker, texts: [text], mergeable });
   }
   return lines;
 }

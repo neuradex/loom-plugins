@@ -26,7 +26,7 @@ function attr(attrs: string, name: string): string | undefined {
 const NAMED: Record<string, string> = { lt: "<", gt: ">", quot: "\"", apos: "'", amp: "&" };
 /** A label value as text, in one pass so `&amp;lt;` stays `&lt;`. Numeric references
  * are decoded when they name a valid code point; anything else is left as written.
- * Control characters are dropped later by speakerName. */
+ * Line breaks and control characters are taken out later by speakerName. */
 function decodeLabel(value: string): string {
 	return value.replace(/&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-fA-F]+);/g, (whole, ref: string) => {
 		if (!ref.startsWith("#")) return NAMED[ref]!;
@@ -39,23 +39,25 @@ function decodeLabel(value: string): string {
  * attribute, after id and role, so the lookups above (first match wins) never read
  * id or role from inside it. It is read only when the attribute list parses as
  * attributes, each of id, role and label appears exactly once, and label is last;
- * otherwise the card has no label and reads exactly as it always did. */
-function episodeLabel(attrs: string): string | undefined {
+ * otherwise the card has no label and reads exactly as it always did. Returns the
+ * label with the role the tag parses to, which must be the role the card prints. */
+function episodeLabel(attrs: string): { label: string; role: string } | undefined {
 	const attribute = /\s+([A-Za-z_:][-\w:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
 	const names: string[] = [];
-	let value: string | undefined;
+	const values: string[] = [];
 	let at = 0;
 	for (;;) {
 		attribute.lastIndex = at;
 		const m = attribute.exec(attrs);
 		if (!m) break;
 		names.push(m[1]!);
-		value = m[2] ?? m[3];
+		values.push(m[2] ?? m[3]!);
 		at = attribute.lastIndex;
 	}
 	if (!/^\s*$/.test(attrs.slice(at))) return undefined;
 	const once = (name: string) => names.filter((n) => n === name).length === 1;
-	return once("id") && once("role") && once("label") && names.at(-1) === "label" ? value : undefined;
+	if (!once("id") || !once("role") || !once("label") || names.at(-1) !== "label") return undefined;
+	return { label: values.at(-1)!, role: values[names.indexOf("role")]! };
 }
 function squash(s: string): string { return s.replace(/\s+/g, " ").trim(); }
 function snippet(s: string, max: number): string {
@@ -113,8 +115,9 @@ export function compactCandidateLine(line: string, snippetChars = RECALL_SNIPPET
 	// Who said it, when the server names the speaker: `金潤洙 [participant]`, the same
 	// form read_session prints. Without a label the card is exactly as before.
 	const role = attr(attrs, "role");
-	const label = speakerName(decodeLabel(episodeLabel(attrs) ?? ""));
-	const speaker = label ? `${label} [${role}]` : role;
+	const tag = episodeLabel(attrs);
+	const label = tag && tag.role === role ? speakerName(decodeLabel(tag.label)).trim() : "";
+	const speaker = label ? `${label} [${speakerName(role!)}]` : role;
 	return { ref, line: `${[ref, kind, speaker, date].filter(Boolean).join(" ")} · ${snippet(text, snippetChars)}` };
 }
 
