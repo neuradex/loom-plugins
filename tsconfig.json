@@ -23,5 +23,8 @@
   "include": [
     "plugins/*/src/**/*.ts",
     "plugins/*/test/**/*.ts"
+  ],
+  "exclude": [
+    "plugins/orca-loom/**"
   ]
 }

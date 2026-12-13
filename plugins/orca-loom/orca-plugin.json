@@ -1,0 +1,65 @@
+{
+  "manifestVersion": 2,
+  "id": "loom-orca",
+  "name": "Loom",
+  "version": "0.0.1",
+  "description": "Shows Loom memory's sign-in, graph and upload queue in Orca, and picks a graph per workspace. Spike; needs the loom-memory agent plugin.",
+  "author": { "name": "Neuradex" },
+  "repository": "https://github.com/neuradex/loom-plugins",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "workspace:read" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "loom",
+        "title": "Loom",
+        "icon": "database",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      { "id": "loom.showSidebar", "title": "Loom: Show or hide the right sidebar", "action": "sidebar.right.toggle" },
+      { "id": "loom.status", "title": "Loom: Show status" }
+    ],
+    "statusBarItems": [
+      {
+        "id": "loom-status",
+        "text": "Loom",
+        "icon": "database",
+        "tooltip": "Loom memory",
+        "command": "loom.showSidebar"
+      }
+    ],
+    "events": [{ "on": "workspace.changed" }],
+    "hooks": [{ "event": "agent.launch.before" }],
+    "settings": [
+      {
+        "key": "graphMode",
+        "title": "Graph selection",
+        "description": "What picking a graph in the Loom panel does. env: new agents in the workspace start with LOOM_MEMORY_GRAPH set (loom-memory does not read it yet). loom-yml: writes graph to the workspace's .loom.yml, as /loom-memory:switch does. off: nothing.",
+        "type": "string",
+        "default": "env",
+        "enum": ["env", "loom-yml", "off"],
+        "enumLabels": ["Agent environment (LOOM_MEMORY_GRAPH)", "Write .loom.yml", "Off"]
+      },
+      {
+        "key": "loginUrl",
+        "title": "Login page",
+        "description": "Opened by the panel's Log in button (https only).",
+        "type": "string",
+        "default": "https://withloom.ai/login"
+      }
+    ]
+  }
+}
