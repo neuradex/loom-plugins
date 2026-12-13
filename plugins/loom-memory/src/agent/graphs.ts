@@ -3,6 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { accessToken } from "./auth.js";
 import type { Store } from "./store.js";
 import type { Routing } from "./routing.js";
+import { NotConnectedError } from "./config.js";
 
 const slug = z.string().regex(/^[a-z0-9][a-z0-9-]{0,49}(\/[a-z0-9][a-z0-9-]{0,49})?$/);
 async function request(store: Store, path: string, body: unknown, fetcher: typeof fetch): Promise<any> {
@@ -52,10 +53,12 @@ export function resolveGraphTarget(requested: string, available: readonly Listed
 	if (team.length > 1) throw new Error(`"${requested}" names more than one organization. Pass the team graph's slug instead: ${choices}. No configuration was changed.`);
 	throw new Error(`"${requested}" is not an accessible graph slug or organization name. Accessible: ${choices}. No configuration was changed.`);
 }
-export function registerGraphTools(server: McpServer, routing: Routing, fetcher = fetch): void {
+export function registerGraphTools(server: McpServer, routing: Routing, fetcher = fetch, notSignedIn?: () => Promise<string>): void {
 	const run = async (fn: () => Promise<unknown>) => {
 		try { return { content: [{ type: "text" as const, text: JSON.stringify(await fn()) }] }; }
-		catch (error) { return { isError: true, content: [{ type: "text" as const, text: error instanceof Error && !["ZodError", "SyntaxError"].includes(error.name) ? error.message : "Invalid graph response. The pending data is retained." }] }; }
+		catch (error) {
+			if (error instanceof NotConnectedError && notSignedIn) return { isError: true, content: [{ type: "text" as const, text: await notSignedIn().catch(() => error.message) }] };
+			return { isError: true, content: [{ type: "text" as const, text: error instanceof Error && !["ZodError", "SyntaxError"].includes(error.name) ? error.message : "Invalid graph response. The pending data is retained." }] }; }
 	};
 	server.registerTool("list_graphs", { description: "List accessible Loom graphs before switching. Each team organization has one team graph (isOrgDefault, label \"<org> (team)\") that every member can read and write without an owner creating anything — use it for work the team should share.", inputSchema: {}, annotations: { readOnlyHint: true } },
 		() => run(async () => graphs(await routing.base(), fetcher)));

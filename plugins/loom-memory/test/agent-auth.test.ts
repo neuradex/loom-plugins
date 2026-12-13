@@ -100,7 +100,7 @@ describe("one-login collector enrollment", () => {
 		const wrongAccount = (async () => Response.json({ result: { content: [{ type: "text", text: JSON.stringify({ graphs: [{ kind: "personal", id: randomUUID() }] }) }] } })) as typeof fetch;
 		await expect(completeConnection(await seal(payload), f.home, wrongAccount)).rejects.toThrow("verification");
 		await saveConfig({ token: "another", userId: randomUUID() }, f.home);
-		await expect(completeConnection(await seal(payload), f.home, f.verify)).rejects.toThrow("another enrollment");
+		await expect(completeConnection(await seal(payload), f.home, f.verify)).rejects.toThrow("another Loom account");
 	});
 	it("does not print repeated setup errors on tool/Stop/compaction hooks", async () => {
 		const f = await fixture();

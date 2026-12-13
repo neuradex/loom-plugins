@@ -7,7 +7,7 @@ This repository contains the client source, ready-to-run bundles, and both hosts
 ## Requirements and login
 
 - Node.js **22.13 or later** on the machine running your coding agent.
-- A Loom account and a host that supports MCP OAuth, local MCP processes and hooks.
+- A Loom account and a host that supports local MCP processes and hooks. A browser to open the login link in (MCP OAuth in the host is optional since 0.4.6).
 - Server support for `connect_collector` and `capture_record` episodes. The matching server change is [nd-cloud #540](https://github.com/neuradex/nd-cloud/pull/540); deploy it before activating this release.
 
 The bundle is committed: installation does not require npm or a compiler.
@@ -70,7 +70,9 @@ refresh token into the outbox, inside escaped JSON where server-side redaction d
 it. Every transcript line and hook observation is now scrubbed before it is split and queued:
 the current access and refresh token (from the process and from `config.json`, so a rotation
 by another process is seen within a second) and up to 16 credentials retired by a refresh or
-re-enrollment in the last 7 days are replaced with `[REDACTED]`, raw, JSON-escaped,
+re-enrollment in the last 7 days (plus, since 0.4.6, the browser login's retired link and
+CLI secrets of the last 7 days, kept by age rather than count and apart from credentials so
+they never push one out) are replaced with `[REDACTED]`, raw, JSON-escaped,
 URL-encoded or base64-encoded. Retired values are kept in `retired-credentials.json` (mode
 0600) beside `config.json`, whose strict format older versions sharing the home still read. A
 generic pass also redacts OAuth-shaped values of unknown credentials at any depth of JSON
@@ -85,6 +87,105 @@ scrubbed together, and the stored copy is replaced; rows further back keep their
 disk until then. Bug-report previews use the same redactor, and a credential pasted into a
 prompt no longer reaches the recall query or the local receipt. Record ids still hash the line
 as read, so re-reading a line does not upload it twice.
+
+Version 0.4.6 signs the plugin in with one link. Until now a person whose capture was off
+(`authentication_required`) had to open `/mcp`, pick `plugin:loom-memory:loom`, authenticate it,
+and then ask the agent to relay `connect_collector` into `complete_connection`; pressing
+Reconnect on the local `loom-memory` server instead did nothing for login. Now, when the plugin
+is not signed in, the session-start hook shows one line, `Loom memory is off until you sign in:
+http://127.0.0.1:<port>/login/<secret>`, and the same link is in `memory_status` (`login_url`),
+`/loom-memory:graph` and every tool refusal. Opening it and signing in is all it takes: capture
+and recall start by themselves in the running session.
+
+Claude Code shows a SessionStart hook's `systemMessage` under its banner (`SessionStart:startup
+says: …`) and a UserPromptSubmit one above the reply. The hook waits for the login listener
+it starts until its sign-in deadline (below) less 3 seconds, about 6 seconds when nothing else
+ran first; `memory_status` waits up to 8, and `login` up to 10. A first start can be slow (a
+cold Node start of the bundle, macOS scanning a new process, a fresh home), so the hook keeps
+waiting while the process it spawned is still alive. Before, it gave up after 2 seconds if `login.json` was not written yet, and the
+session then started with no link line at all, only the host's "MCP server needs authentication"
+notice. If the link still is not ready at session start, or it changed since, the first prompt
+shows it. Each link is shown once per session (`login-notice/` keeps one empty marker per
+session and link, named by a digest, never the link; it is created exclusively, so of several
+concurrent hooks of one session, SessionStart or prompts, only one shows the line). The
+sign-in part of a hook keeps to a deadline 9 seconds after the hook process started, within the
+hooks' 12. The listener wait and the auth-lock wait are cut
+to fit, and if the lock is busy the request is left to `memory_status`.
+
+That host notice is about the remote `loom` server, which Claude Code connects to by itself
+with its own MCP login. It may keep saying the server needs authentication after the plugin is
+signed in: the plugin login alone is enough for capture and recall, and the remote server only
+adds its own tools (search, fetch, remember) once authenticated in `/mcp`. The login line says
+so.
+
+The plugin runs the OAuth itself, as a public client of Loom's existing authorization server
+(Dynamic Client Registration, authorization code with S256 PKCE, `resource` set to the MCP
+endpoint). A small detached listener on `127.0.0.1` serves every session on the machine. Its
+login link carries a random secret that only the owner's 0600 `login.json` holds, so another
+local user who finds the port cannot start a sign-in. The link itself is shown to the person and
+to the model (session start, `memory_status`, refusals), and is safe to be read: only a top-level
+browser navigation the person started (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Site: none`, as a
+browser sends when a link is opened from the agent or a terminal, or typed) is redirected to
+Loom. Any other client, a model's fetch tool included, gets a page saying to open the link in a
+browser, never an authorization URL or a state; a visit another site started is refused. Each
+redirect starts its own flow whose state and PKCE verifier exist only in the listener's memory,
+and the code comes back to its `/callback`. When 32 sign-ins are open new ones are refused rather
+than pushing an open one out, and no flow is started that could not finish before the listener's
+total lifetime ends; a fresh listener is handed out instead. Callbacks are answered one at a time,
+and a working credential is never replaced: the first enrollment to save wins (browser link or
+`/mcp`, same account or not), and a later one gets an "already connected" page. After a sign-in
+(here or through `/mcp`) the listener starts no new flow but stays until the tabs already open on
+a flow are answered or expire, so a slow tab gets that page instead of a closed port. A callback
+that arrives after `/mcp` saved is not exchanged; only a `/mcp` save that lands while a browser
+code is already at Loom's token endpoint lets that code be spent, and its tokens are then
+discarded unsaved. The listener
+answers only requests addressed to its own origin, sends the code only to the trusted enrollment
+URL (the environment, the existing enrollment or the default; never a file it reads),
+re-registers instead of using a stored registration whose redirect is not exactly its own, and
+runs for 30 minutes after the link was last handed out, two hours at most. `login.json` (pid,
+port, a random id, the link secret, a second secret for `cli.js login`'s direct link, expiry)
+names it; readers validate it and ask the listener for that id before trusting it. The credential
+gets the same account check as `complete_connection` and is saved where capture reads it. An
+installation enrolled to one account is never moved to another. A legacy static token without an
+account (`configure`) may be replaced by signing in with `node <plugin>/dist/cli.js login`; its
+old queue stays on disk under its own key but is no longer uploaded, so run `flush` first. No
+server change is needed, and the `/mcp` + `connect_collector` + `complete_connection` path keeps
+working.
+
+When the browser runs on another machine than the agent (SSH, a container, a remote dev
+host), forward the port first (`ssh -L <port>:127.0.0.1:<port> <host>`) and open the same link
+there. Without forwarding, `node <plugin>/dist/cli.js login` on the agent's host prints a
+one-time direct link for the other browser. After signing in, that browser fails to load
+`http://127.0.0.1:<port>/callback?…`; within 2 minutes (the lifetime of Loom's authorization
+code) pass that address to `cli.js login --callback '<address>'`, or paste it to the agent for
+`complete_connection`'s `callback_url`. Only this listener's own callback address, exactly as
+Loom sent it, is accepted (also the address of a listener the current one took over from while it
+finishes its flows; `login` prints the port to expect), and its code is useless without the
+verifier in the listener's memory. A callback is accepted for Loom's 10-minute request lifetime
+plus the code's own 2 minutes, so a sign-in finished at the last moment still completes. Once
+credentials are saved, `complete_connection` reports success even if starting local capture
+fails afterwards (that is logged and retried), and a callback sent again after connecting says
+Loom is already connected. Commands shown to the person single-quote the install path for the
+shell.
+Captured records have the query of such addresses and of direct links, the login link's secret
+and both `login.json` secrets replaced with `[REDACTED]` before they are queued, whether written
+with `localhost`, percent-encoded, JSON-escaped (`\/`) or with JSON unicode escapes (`\u002f`);
+a listener's secrets stay on the retired list after `login.json` stops naming it (or, while
+that list cannot be written, in `login.json` itself). Loom's
+authorization server offers no device-code grant for connector tokens, so there is no
+device-code fallback.
+
+What the browser login protects, and what it does not. It protects against other local users
+(they cannot read the owner's 0600 `login.json`, so they cannot start a sign-in on the port),
+against web pages in the person's browser (Host check against DNS rebinding, refusal of visits
+another site started, no CORS, so a page can neither read a flow's state nor start one), and
+against a model or tool that only reads the link (it gets no state, so it cannot pin the sign-in
+to an account of its choosing). It does not protect against processes running as the same OS
+user: such a process can send the headers a browser sends, read `cliKey` from `login.json` or run
+`cli.js login`, and so start a sign-in of its own. That is deliberate. The same process can read
+`config.json` and use the saved credentials directly, so the login flow gives it nothing it
+lacks; like every credential file in the plugin's home, the login trusts the user's own
+processes.
 
 The plugin keeps the host MCP connection in a supervisor and runs capture/tools
 in a replaceable worker. Requests have a 30-second response deadline; an independent
@@ -131,9 +232,9 @@ people used to do in Loom CLI: `/loom-memory:graph`, `/loom-memory:switch <slug>
 `/loom-memory:create`. No CLAUDE.md is needed for any of this; a project that should share
 a team graph commits `.loom.yml` with `graph: org/slug`.
 
-Install the plugin, then authenticate **Loom** in the host's MCP authentication UI. The assistant completes the local collector connection automatically. There is no API-key copy, private JSON preparation, or `configure` command in the normal flow.
+Install the plugin and start a session. Until the plugin is signed in, the session shows one line, `Loom memory is off until you sign in: <link>`; open the link, sign in to Loom, and capture and recall start by themselves. `memory_status` and `/loom-memory:graph` show the same link. Authenticating **Loom** in the host's MCP authentication UI and letting the assistant relay `connect_collector` into `complete_connection` still works too. There is no API-key copy, private JSON preparation, or `configure` command in the normal flow.
 
-The remote MCP works on its own. The plugin adds a local helper for capture, prompt recall, receipts and delivery status. After login, the helper receives an encrypted, renewable credential for the same Loom account. Only the local installation can decrypt it; the assistant does not receive readable tokens. Automatic capture starts in the personal graph after verification. A revoked or expired grant triggers reconnection while retaining queued experience.
+The remote MCP works on its own. The plugin adds a local helper for capture, prompt recall, receipts and delivery status. After login, the helper holds a renewable credential for the same Loom account: either from its own browser login, or encrypted to a key only the local installation can decrypt. The assistant does not receive readable tokens. Automatic capture starts in the personal graph after verification. A revoked or expired grant triggers reconnection while retaining queued experience.
 
 Capture covers sessions connected to the installed hooks, including available messages and tool inputs/results. It does not crawl unrelated historical sessions. Credentials and the durable queue live under `~/.loom/agent-memory/`, outside the plugin cache. `LOOM_MEMORY_HOME` can override that location consistently for hooks and local MCP.
 

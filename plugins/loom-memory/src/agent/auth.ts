@@ -8,11 +8,12 @@ import { credentialKey, atomicJson, dataHome, NotConnectedError, readConfig, sav
 const API_URL = "https://api.neuradex.ai";
 interface Pending { nonce: string; public_key: JWK; private_key: JWK; expiresAt: number }
 
-/** Short exclusive lock shared by hook/MCP processes, including refresh rotation. */
-export async function authLock<T>(home: string, fn: () => Promise<T>): Promise<T> {
+/** Short exclusive lock shared by hook/MCP processes, including refresh rotation. A
+ * signed-out hook passes a shorter `waitMs` to keep to its deadline. */
+export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 10_000): Promise<T> {
 	await mkdir(home, { recursive: true, mode: 0o700 });
 	const path = join(home, "auth.lock");
-	const deadline = Date.now() + 10_000;
+	const deadline = Date.now() + waitMs;
 	while (true) {
 		try { await mkdir(path, { mode: 0o700 }); break; }
 		catch (error) {
@@ -27,7 +28,7 @@ export async function authLock<T>(home: string, fn: () => Promise<T>): Promise<T
 	try { return await fn(); } finally { await rm(path, { recursive: true, force: true }); }
 }
 
-export async function connectionRequest(home = dataHome()): Promise<{ nonce: string; public_key: JWK }> {
+export async function connectionRequest(home = dataHome(), lockWaitMs?: number): Promise<{ nonce: string; public_key: JWK }> {
 	return authLock(home, async () => {
 		let pending: Pending | undefined;
 		try { pending = JSON.parse(await readFile(join(home, "connection.json"), "utf8")); } catch { /* first connection */ }
@@ -38,13 +39,13 @@ export async function connectionRequest(home = dataHome()): Promise<{ nonce: str
 			await atomicJson(join(home, "connection.json"), pending);
 		}
 		return { nonce: pending.nonce, public_key: pending.public_key };
-	});
+	}, lockWaitMs);
 }
 
-const tokensSchema = z.object({ access_token: z.string().min(1), refresh_token: z.string().min(1),
+export const tokensSchema = z.object({ access_token: z.string().min(1), refresh_token: z.string().min(1),
 	expires_in: z.number().positive().max(86_400), scope: z.string() });
 
-function checkIdentity(token: string, userId: string): void {
+export function checkIdentity(token: string, userId: string): void {
 	// Signature trust comes from the fixed HTTPS issuer (and MCP on enrollment).
 	const claims = decodeJwt(token);
 	const scope = Array.isArray(claims.scope) ? claims.scope : typeof claims.scope === "string" ? claims.scope.split(" ") : [];
@@ -53,42 +54,90 @@ function checkIdentity(token: string, userId: string): void {
 	}
 }
 
-export async function completeConnection(encrypted: string, home = dataHome(), fetcher = fetch): Promise<void> {
+/** The memory API this installation enrolls against. An explicit process environment
+ * override supports local development. Never accept an issuer URL from a tool result,
+ * a browser callback or a project's configuration. */
+export function enrollmentUrl(previous?: Config): string {
+	return validateConfig({ token: "url-validation", url: previous?.url ?? process.env.LOOM_MEMORY_API_URL ?? API_URL }).url;
+}
+
+/** Reads the existing enrollment, if any, without treating "not connected" as an error. */
+export async function currentEnrollment(home: string): Promise<Config | undefined> {
+	try { return await readConfig(home); } catch (error) { if (!(error instanceof NotConnectedError)) throw error; return undefined; }
+}
+
+/** Another sign-in (browser link or /mcp hand-off) finished first: nothing was saved. */
+export class AlreadyConnectedError extends Error {
+	constructor() { super("Loom was already connected by an earlier sign-in on this machine; nothing was changed."); this.name = "AlreadyConnectedError"; }
+}
+const connectedOAuth = (config: Config | undefined) => !!config?.oauth && !config.oauth.needsReconnect;
+
+/** An installation enrolled to one Loom account is never moved to another; its queue
+ * belongs to that account. A legacy static token (configured by hand, no account
+ * identity) may be replaced by a sign-in: its queue keeps its own token-based key. */
+function refuseOtherAccount(previous: Config | undefined, userId: string): void {
+	if (previous?.userId && previous.userId !== userId) {
+		throw new Error("This collector already belongs to another Loom account. Its queue is retained; sign in with that account.");
+	}
+}
+
+/** Verifies a connector credential against Loom and saves it. Both the encrypted
+ * collector hand-off and the plugin's own browser login end here. The network check
+ * runs outside authLock (other processes wait on that lock for at most 10 s); the
+ * account is re-checked under the lock before saving. A completed enrollment also
+ * ends the other path's pending request, so a late result cannot overwrite it. */
+export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>, userId: string, fetcher = fetch, issuer?: string): Promise<void> {
+	checkIdentity(tokens.access_token, userId);
+	const before = await currentEnrollment(home);
+	if (connectedOAuth(before)) throw new AlreadyConnectedError();
+	refuseOtherAccount(before, userId);
+	const url = enrollmentUrl(before);
+	if (issuer !== undefined && issuer !== url) throw new Error("The Loom login was started against a different server. Open a new login link.");
+	// /me/graphs is internal to memory, not a public ALB route. Verify through
+	// the same stateless public MCP endpoint that the host just authenticated.
+	const response = await fetcher(`${url}/mcp`, { method: "POST", headers: {
+		authorization: `Bearer ${tokens.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream",
+	}, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_graphs", arguments: {} } }),
+		redirect: "error", signal: AbortSignal.timeout(8000) });
+	if (!response.ok) throw new Error("Loom could not verify the collector account. Reconnect Loom and retry.");
+	const rpc = await response.json() as { result?: { isError?: boolean; content?: Array<{ type: string; text?: string }> } };
+	const text = rpc.result?.content?.find(item => item.type === "text")?.text;
+	if (rpc.result?.isError || !text) throw new Error("Loom account verification failed.");
+	const result = JSON.parse(text) as { graphs?: Array<{ kind: string; id: string }> };
+	if (!result.graphs?.some(g => g.kind === "personal" && g.id === userId)) throw new Error("Loom account verification did not match.");
+	let saved = false;
 	await authLock(home, async () => {
-		let pending: Pending;
-		try { pending = JSON.parse(await readFile(join(home, "connection.json"), "utf8")); }
-		catch { throw new Error("No pending Loom connection. Read memory_status to start one."); }
-		if (pending.expiresAt < Date.now()) throw new Error("Loom connection request expired. Read memory_status and connect again.");
-		const key = await importJWK(pending.private_key, "ECDH-ES");
-		const { plaintext } = await compactDecrypt(encrypted, key, { keyManagementAlgorithms: ["ECDH-ES"], contentEncryptionAlgorithms: ["A256GCM"] });
-		const payload = z.object({ nonce: z.literal(pending.nonce), user_id: z.string().uuid(), expires_at: z.number() })
-			.and(tokensSchema).parse(JSON.parse(new TextDecoder().decode(plaintext)));
-		if (payload.expires_at < Date.now() || payload.expires_at > Date.now() + 180_000) throw new Error("Loom connection response expired.");
-		checkIdentity(payload.access_token, payload.user_id);
-		let previous: Config | undefined;
-		try { previous = await readConfig(home); } catch (error) { if (!(error instanceof NotConnectedError)) throw error; }
-		if (previous && (!previous.userId || previous.userId !== payload.user_id)) {
-			throw new Error("This collector already belongs to another enrollment. Disconnect it before switching accounts; its queue is retained.");
-		}
-		// An explicit process environment override supports local development. Never
-		// accept an issuer URL from a tool result or from a project's configuration.
-		const url = validateConfig({ token: "url-validation", url: previous?.url ?? process.env.LOOM_MEMORY_API_URL ?? API_URL }).url;
-		// /me/graphs is internal to memory, not a public ALB route. Verify through
-		// the same stateless public MCP endpoint that the host just authenticated.
-		const response = await fetcher(`${url}/mcp`, { method: "POST", headers: {
-			authorization: `Bearer ${payload.access_token}`, "content-type": "application/json", accept: "application/json, text/event-stream",
-		}, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_graphs", arguments: {} } }),
-			redirect: "error", signal: AbortSignal.timeout(8000) });
-		if (!response.ok) throw new Error("Loom could not verify the collector account. Reconnect Loom and retry.");
-		const rpc = await response.json() as { result?: { isError?: boolean; content?: Array<{ type: string; text?: string }> } };
-		const text = rpc.result?.content?.find(item => item.type === "text")?.text;
-		if (rpc.result?.isError || !text) throw new Error("Loom account verification failed.");
-		const result = JSON.parse(text) as { graphs?: Array<{ kind: string; id: string }> };
-		if (!result.graphs?.some(g => g.kind === "personal" && g.id === payload.user_id)) throw new Error("Loom account verification did not match.");
-		await saveConfig({ ...previous, url, userId: payload.user_id, token: payload.access_token,
-			oauth: { refreshToken: payload.refresh_token, expiresAt: Date.now() + payload.expires_in * 1000 } }, home);
-		await rm(join(home, "connection.json"), { force: true });
+		const previous = await currentEnrollment(home);
+		// A working sign-in is never replaced, even for the same account: whichever
+		// enrollment saves first (browser link or /mcp hand-off) wins, and an enrollment
+		// is only for an installation that is not connected or needs reconnecting.
+		if (connectedOAuth(previous)) throw new AlreadyConnectedError();
+		refuseOtherAccount(previous, userId);
+		if (enrollmentUrl(previous) !== url) throw new Error("The Loom configuration changed during sign-in. Open a new login link.");
+		await saveConfig({ ...previous, url, userId, token: tokens.access_token,
+			oauth: { refreshToken: tokens.refresh_token, expiresAt: Date.now() + tokens.expires_in * 1000 } }, home);
+		saved = true;
+		// The credential is saved: housekeeping that fails now must not turn this into a
+		// reported failure. A pending hand-off request ends here; the browser login's
+		// listener sees the enrollment and winds itself down.
+		await rm(join(home, "connection.json"), { force: true }).catch(() => {});
+	}).catch((error: unknown) => {
+		// Releasing the lock can fail too; a stale lock is reclaimed after 30 seconds.
+		if (!saved) throw error;
 	});
+}
+
+export async function completeConnection(encrypted: string, home = dataHome(), fetcher = fetch): Promise<void> {
+	let pending: Pending;
+	try { pending = JSON.parse(await readFile(join(home, "connection.json"), "utf8")); }
+	catch { throw new Error("No pending Loom connection. Read memory_status to start one."); }
+	if (pending.expiresAt < Date.now()) throw new Error("Loom connection request expired. Read memory_status and connect again.");
+	const key = await importJWK(pending.private_key, "ECDH-ES");
+	const { plaintext } = await compactDecrypt(encrypted, key, { keyManagementAlgorithms: ["ECDH-ES"], contentEncryptionAlgorithms: ["A256GCM"] });
+	const payload = z.object({ nonce: z.literal(pending.nonce), user_id: z.string().uuid(), expires_at: z.number() })
+		.and(tokensSchema).parse(JSON.parse(new TextDecoder().decode(plaintext)));
+	if (payload.expires_at < Date.now() || payload.expires_at > Date.now() + 180_000) throw new Error("Loom connection response expired.");
+	await enroll(home, payload, payload.user_id, fetcher);
 }
 
 /** Never race two rotating refreshes or replay a queue under a newly signed-in user. */
