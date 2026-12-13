@@ -5,6 +5,15 @@ Verified locally and against the deployed service on 2026-09-17. Server [nd-clou
 - The real gateway OAuth test with a dedicated PostgreSQL 18.3 database passes: client registration, PKCE authorization, simulated identity-provider completion, code exchange, encrypted collector enrollment, refresh rotation and rejection of non-memory API access. Only the external identity-provider completion is simulated.
 - MCP tests cover remote tool scope advertisement, fixed issuer forwarding, missing/read-only/legacy/API-key credential rejection, private/invalid key rejection, ciphertext binding, nonce/expiry checks, account verification and account-switch rejection.
 - Client tests cover shared refresh locking, stable account queues across token rotation/restart, a bounded retry after an explicit 401, revoked-grant reconnection and retention of unsent feedback.
+- Refresh rotation tests cover:
+  - a hook killed by SIGKILL after Loom answered a refresh, with the detached `refresh-token` process still saving the rotated token and releasing the lock;
+  - callers that stop waiting, or only wait for another process's refresh;
+  - refusals that never mark needsReconnect over newer credentials;
+  - auth-lock ownership: a lock is never evicted while its owner is alive, many waiters on a dead owner's lock never overlap, the same refresh token is sent once, and an eviction that cannot remove the lock still keeps to the deadline;
+  - refreshes whose answer or body stalls, which end and release the lock in bounded time;
+  - a request and its 401 retry sharing one time bound;
+  - a 60-second token being used;
+  - a rotated token saved even when the retired-credential list cannot be written.
 - A fresh standalone distribution bundle starts without config, exposes status/setup tools, and returns empty output on unauthenticated tool/Stop/compaction hooks. The test enrolls through its real stdio tool, verifies the token against a local HTTP MCP fixture, captures a complete record, recalls a candidate, sends explicit picks after Stop, and verifies connected state after restarting the process.
 - The HTTP bundle fixture validates signed synthetic credentials; it does not use a real user's account or external model. The real gateway/database path and the standalone client path are separate tests. This is not a claim that every host automatically approves the setup tool calls.
 

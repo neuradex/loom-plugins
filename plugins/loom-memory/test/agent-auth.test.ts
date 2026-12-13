@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { CompactEncrypt, importJWK } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { accessToken, completeConnection, connectionRequest } from "../src/agent/auth.js";
+import { accessToken, authLock, completeConnection, connectionRequest, refreshLimits, refreshPolicy, refreshStored } from "../src/agent/auth.js";
 import { accountKey, readConfig, saveConfig } from "../src/agent/config.js";
 import { createRuntime, connectionHook } from "../src/agent/runtime.js";
 import { Store } from "../src/agent/store.js";
@@ -162,5 +163,161 @@ describe("refresh and outbox ownership", () => {
 		await deliverUsage(store, (async url => { calls++; expect(String(url)).toContain("/oauth/token"); return new Response(null, { status: 400 }); }) as typeof fetch);
 		expect(calls).toBe(1);
 		expect(store.db.prepare("SELECT state FROM receipts WHERE id='pending'").get()!.state).toBe("ready");
+	});
+});
+
+describe("auth lock ownership", () => {
+	const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
+	it("never evicts a lock whose owner process is alive, however old", async () => {
+		const f = await fixture(); const lock = join(f.home, "auth.lock");
+		await mkdir(lock); await writeFile(join(lock, "pid"), String(process.pid)); await writeFile(join(lock, "owner"), "someone-else");
+		await utimes(lock, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+		let ran = false;
+		await expect(authLock(f.home, async () => { ran = true; }, 300)).rejects.toThrow("busy");
+		expect(ran).toBe(false); expect(await readFile(join(lock, "owner"), "utf8")).toBe("someone-else");
+	});
+	it("evicts a lock at once when its owner process is gone, and an unpublished one only after the grace", async () => {
+		const f = await fixture(); const lock = join(f.home, "auth.lock");
+		await mkdir(lock); await writeFile(join(lock, "pid"), String(deadPid())); await writeFile(join(lock, "owner"), "gone");
+		expect(await authLock(f.home, async () => "ran", 300)).toBe("ran");
+		await mkdir(lock); // an earlier version's lock, or one whose owner is still publishing
+		await expect(authLock(f.home, async () => "ran", 300)).rejects.toThrow("busy");
+		await utimes(lock, new Date(Date.now() - 31_000), new Date(Date.now() - 31_000));
+		expect(await authLock(f.home, async () => "ran", 300)).toBe("ran");
+	});
+	it("releases only its own acquisition (compare-and-delete on the owner id)", async () => {
+		const f = await fixture(); const lock = join(f.home, "auth.lock");
+		await authLock(f.home, async () => { await writeFile(join(lock, "owner"), "the-next-holder"); });
+		expect(await readFile(join(lock, "owner"), "utf8")).toBe("the-next-holder");
+	});
+});
+
+describe("refresh rotation", () => {
+	const restore = () => { const saved = { ...refreshPolicy }; cleanup.push(() => { Object.assign(refreshPolicy, saved); delete refreshPolicy.deadline; if (saved.deadline !== undefined) refreshPolicy.deadline = saved.deadline; }); };
+	it("never marks needsReconnect over credentials that changed after the refused request started", async () => {
+		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
+		const refused = (async () => {
+			// A newer credential is saved while this refresh is in flight.
+			const current = await readConfig(f.home);
+			await writeFile(join(f.home, "config.json"), JSON.stringify({ ...current, oauth: { refreshToken: "newer", expiresAt: Date.now() + 3_600_000 } }));
+			return new Response(null, { status: 400 });
+		}) as typeof fetch;
+		await refreshStored(f.home, undefined, refused);
+		const saved = await readConfig(f.home);
+		expect(saved.oauth).toEqual({ refreshToken: "newer", expiresAt: expect.any(Number) });
+	});
+	it("still marks needsReconnect when Loom refuses the stored refresh token itself", async () => {
+		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
+		await refreshStored(f.home, undefined, (async () => new Response(null, { status: 401 })) as typeof fetch);
+		expect((await readConfig(f.home)).oauth?.needsReconnect).toBe(true);
+	});
+	it("lets a caller stop waiting while the refresh it started still saves the rotated token", async () => {
+		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
+		restore(); refreshPolicy.waitMs = 100;
+		let finished!: Promise<void>;
+		const start = refreshPolicy.start;
+		refreshPolicy.start = (home, rejected, fetcher) => (finished = start(home, rejected, fetcher));
+		const slow = (async () => { await new Promise(r => setTimeout(r, 500));
+			return Response.json({ access_token: f.token, refresh_token: "rotated-late", expires_in: 3600, scope: "memory:read memory:write" }); }) as typeof fetch;
+		await expect(accessToken(f.home, { ...config }, slow)).rejects.toThrow("still running");
+		await finished;
+		expect((await readConfig(f.home)).oauth?.refreshToken).toBe("rotated-late");
+		// The next caller finds the saved result without another rotation.
+		expect(await accessToken(f.home, { ...config }, (async () => { throw new Error("no second refresh"); }) as typeof fetch)).toBe(f.token);
+	});
+	it("waits for a refresh another process runs rather than rotating in its own", async () => {
+		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
+		restore(); const started: Array<string | undefined> = [];
+		refreshPolicy.start = async (home, rejected) => { started.push(rejected);
+			await refreshStored(home, rejected, (async () => Response.json({ access_token: f.token, refresh_token: "elsewhere", expires_in: 3600, scope: "memory:read memory:write" })) as typeof fetch); };
+		const never = (async () => { throw new Error("the caller itself never refreshes"); }) as typeof fetch;
+		expect(await accessToken(f.home, { ...config }, never)).toBe(f.token);
+		expect(started).toEqual([undefined]);
+		expect((await readConfig(f.home)).oauth?.refreshToken).toBe("elsewhere");
+	});
+});
+
+describe("round 11: bounded, single refreshes", () => {
+	const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
+	const deadLock = async (home: string) => {
+		const lock = join(home, "auth.lock");
+		await mkdir(lock); await writeFile(join(lock, "pid"), String(deadPid())); await writeFile(join(lock, "owner"), randomUUID());
+	};
+	const limits = () => { const saved = { ...refreshLimits }; cleanup.push(() => { Object.assign(refreshLimits, saved); }); };
+	it("lets exactly one of many waiters evict a dead owner's lock, so holders never overlap", async () => {
+		const f = await fixture(); await deadLock(f.home);
+		let inside = 0, most = 0;
+		await Promise.all(Array.from({ length: 16 }, () => authLock(f.home, async () => {
+			inside++; most = Math.max(most, inside);
+			await new Promise(r => setTimeout(r, 5)); inside--;
+		}, 10_000)));
+		expect(most).toBe(1);
+		expect((await readdir(f.home)).filter(name => name.startsWith("auth.lock"))).toEqual([]);
+	});
+	it("sends one refresh token once, even when many callers find a dead owner's lock", async () => {
+		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
+		await deadLock(f.home);
+		const sent: string[] = [];
+		const loom = (async (_url: unknown, init?: RequestInit) => {
+			sent.push(new URLSearchParams(String(init!.body)).get("refresh_token")!);
+			await new Promise(r => setTimeout(r, 20));
+			return Response.json({ access_token: f.token, refresh_token: `rotated-${sent.length}`, expires_in: 3600, scope: "memory:read memory:write" });
+		}) as typeof fetch;
+		await Promise.all(Array.from({ length: 8 }, () => refreshStored(f.home, undefined, loom)));
+		expect(sent).toEqual(["synthetic-refresh"]);
+		expect((await readConfig(f.home)).oauth?.refreshToken).toBe("rotated-1");
+	});
+	it("ends a refresh whose answer body stalls, and releases the lock in bounded time", async () => {
+		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
+		limits(); refreshLimits.bodyMs = 300;
+		const stalled = (async () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"access_token":')); } }), { status: 200 })) as typeof fetch;
+		const began = Date.now();
+		await expect(refreshStored(f.home, undefined, stalled)).rejects.toThrow("timed out");
+		expect(Date.now() - began).toBeLessThan(2_000);
+		expect((await readdir(f.home)).includes("auth.lock")).toBe(false);
+		expect((await readConfig(f.home)).oauth?.refreshToken).toBe("synthetic-refresh");
+	});
+	it("ends a refresh that Loom never answers within the answer timeout", async () => {
+		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
+		limits(); refreshLimits.timeoutMs = 200;
+		const silent = (() => new Promise<Response>(() => {})) as typeof fetch;
+		const began = Date.now();
+		await expect(refreshStored(f.home, undefined, silent)).rejects.toThrow("timed out");
+		expect(Date.now() - began).toBeLessThan(2_000);
+		expect((await readdir(f.home)).includes("auth.lock")).toBe(false);
+	});
+	it.skipIf(process.getuid?.() === 0)("keeps to its deadline when a dead owner's lock cannot be removed", async () => {
+		const f = await fixture(); await deadLock(f.home);
+		const lock = join(f.home, "auth.lock");
+		await chmod(lock, 0o500); cleanup.push(() => chmod(lock, 0o700));
+		const began = Date.now();
+		await expect(authLock(f.home, async () => {}, 400)).rejects.toThrow("busy");
+		expect(Date.now() - began).toBeLessThan(1_500);
+		expect((await readdir(f.home)).filter(name => name.startsWith("auth.lock.evict-"))).toEqual([]);
+	});
+	it("bounds a request and its 401 retry together", async () => {
+		const f = await fixture(); const { config } = await f.connect();
+		const store = new Store(f.home, config); cleanup.push(() => store.close());
+		const fetcher = (async (url: unknown) => {
+			if (String(url).endsWith("/oauth/token")) { await new Promise(r => setTimeout(r, 3_000)); return Response.json({}); }
+			return new Response(null, { status: 401 });
+		}) as typeof fetch;
+		const began = Date.now();
+		await expect(api(store, "/retrieve", {}, fetcher, 800)).rejects.toThrow();
+		expect(Date.now() - began).toBeLessThan(1_500);
+	});
+	it("uses a just-rotated token even when Loom issued it for only 60 seconds", async () => {
+		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
+		let calls = 0;
+		const short = (async () => { calls++; return Response.json({ access_token: f.token, refresh_token: `short-${calls}`, expires_in: 60, scope: "memory:read memory:write" }); }) as typeof fetch;
+		expect(await accessToken(f.home, { ...config }, short)).toBe(f.token);
+		expect(calls).toBe(1);
+	});
+	it("saves a rotated token even when the retired-credential list cannot be written", async () => {
+		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
+		await rm(join(f.home, "retired-credentials.json"), { force: true });
+		await mkdir(join(f.home, "retired-credentials.json")); // a write there now fails
+		await refreshStored(f.home, undefined, (async () => Response.json({ access_token: f.token, refresh_token: "kept", expires_in: 3600, scope: "memory:read memory:write" })) as typeof fetch);
+		expect((await readConfig(f.home)).oauth?.refreshToken).toBe("kept");
 	});
 });
