@@ -1,5 +1,5 @@
-import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { chmodSync } from "node:fs";
+import { access, lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmodSync, constants } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -31,27 +31,40 @@ export class AuthLockFaultError extends Error {
  * unreadable or missing). `fault`: auth.lock is something other than a directory (a file,
  * or a symlink), or this holder's directory could not be moved aside: the next attempt has
  * to move it aside the same way, and fails on it as AuthLockFaultError until it is
- * removed. */
+ * removed: immediately when the lock is marked released (or is no directory at all),
+ * otherwise once the lock is stale. */
 export type ReleaseFailure = "busy" | "guard" | "check" | "fault";
 
 /** The work under the lock finished, but the lock could not be released. The lock is
  * marked released when that is possible, and `marked` is true only when the next waiter of
  * this version can use that mark: auth.lock is still this holder's directory, its owner
- * file names this holder and can be read, the marker is a regular file, and the failure was
- * not the guard itself. Only then does the next waiter take it over at once; otherwise it
- * waits for the 30 s staleness cutoff (or, with a broken guard, for the guard to be
- * fixed; with a fault at auth.lock, for it to be removed). Either way the call does not report success. `result` is what the work under
+ * file names this holder and can be read, the marker is a regular file, the data directory
+ * lets the next waiter rename the lock aside, and the failure was neither the guard itself
+ * nor a fault. Only then does the next waiter take it over at once; otherwise it waits for
+ * the 30 s staleness cutoff (or, with a broken guard, for the guard to be fixed; with a
+ * fault at auth.lock, or a lock it cannot rename, for it to be removed). Either way the
+ * call does not report success. `result` is what the work under
  * the lock returned: it completed, and what it saved stays saved. */
 export class AuthLockReleaseError extends Error {
 	override name = "AuthLockReleaseError";
-	constructor(readonly marked: boolean, readonly result: unknown = undefined, readonly reason: ReleaseFailure = "busy", readonly guard = "auth.guard") {
+	/** `next` says what the next waiter meets: `immediate` when it acts on this lock at once
+	 * (the marker exists and names this holder, or auth.lock is not a directory at all), and
+	 * `movable` false when the rename it then makes fails the same way (a fault, or a data
+	 * directory this process cannot write). `unmarked` says why no marker could be made. */
+	constructor(readonly marked: boolean, readonly result: unknown = undefined, readonly reason: ReleaseFailure = "busy", readonly guard = "auth.guard",
+		readonly next: { immediate?: boolean; movable?: boolean; unmarked?: string | undefined } = {}) {
+		const lock = lockPath(guard);
+		const stuck = `sign-in and token refresh stay unavailable until ${lock} is removed.`;
 		super(`Loom's authentication lock could not be released (${reason === "busy" ? "another process held its guard busy"
 			: reason === "guard" ? `its guard, ${guard}, could not be opened`
-			: reason === "fault" ? `${lockPath(guard)} is not a lock directory, or could not be moved aside` : "it could not be checked"})${marked
+			: reason === "fault" ? `${lock} is not a lock directory, or could not be moved aside` : "it could not be checked"})${marked
 			? "; it is marked released, so the next attempt takes it over at once. Retry shortly."
 			: reason === "guard" ? `; sign-in and token refresh stay unavailable until ${guard} is a file the current user can open, or is removed.`
-			: reason === "fault" ? `; the next attempt has to move it aside too and fails the same way, so sign-in and token refresh stay unavailable until ${lockPath(guard)} is removed.`
-			: "; it is reclaimed after 30 s, so retry after that."}`);
+			: next.movable === false ? `${next.unmarked && !next.immediate ? `; it could not be marked released (${next.unmarked})` : ""}; the next attempt has to move it aside${reason === "fault"
+				? " too" : ", which the data directory does not allow,"} and ${next.immediate
+				? "fails the same way immediately"
+				: "waits for it as for a held lock until this process exits or the lock is 30 s old, then fails the same way"}, so ${stuck}`
+			: `${next.unmarked ? `; it could not be marked released (${next.unmarked})` : ""}; it is reclaimed after 30 s, so retry after that.`}`);
 	}
 }
 
@@ -241,11 +254,24 @@ export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 1
 		// guard take it over at once; a marker that lands in a replacement names the wrong
 		// owner. Whether that will work is checked, not assumed: see AuthLockReleaseError.
 		// Something other than this holder's directory gets no marker: a symlink there would
-		// carry it elsewhere. A directory that cannot be moved aside is marked, so the next
-		// waiter meets the rename fault at once instead of after the 30 s cutoff; no
-		// takeover is promised for it.
-		if (published && !foreign) await writeFile(marker(path, owner), "", { flag: "wx", mode: 0o600 }).catch(() => {});
-		throw new AuthLockReleaseError(reason !== "guard" && !fault && published && await takeover(), result, reason, join(home, "auth.guard"));
+		// carry it elsewhere. A directory that cannot be moved aside is marked where it can
+		// be, so the next waiter meets the rename fault immediately instead of after the 30 s
+		// cutoff; no takeover is promised for it, and the error says which of the two it is.
+		// A marker that cannot be written is reported as such, never as written.
+		let unmarked: string | undefined = published ? undefined : "its owner was never written";
+		if (published && !foreign) {
+			await writeFile(marker(path, owner), "", { flag: "wx", mode: 0o600 })
+				.catch((error: unknown) => { if (code(error) !== "EEXIST") unmarked = error instanceof Error ? error.message : String(error); });
+		}
+		// What the next waiter meets is checked, not assumed: whether its released() check
+		// passes on this lock (the marker is there and names this holder), and whether the
+		// rename it then makes can work (not after a fault; not in a data directory this
+		// process cannot write).
+		const found = published && !foreign && await takeover();
+		if (published && !foreign && !found && unmarked === undefined) unmarked = "its owner file no longer names this holder, or the marker is missing";
+		const movable = !fault && await renamable();
+		throw new AuthLockReleaseError(reason !== "guard" && found && movable, result, reason, join(home, "auth.guard"),
+			{ immediate: foreign || found, movable, unmarked: foreign ? undefined : unmarked });
 	}
 	/** Whether the next waiter's released() check would pass on this holder's lock. */
 	async function takeover(): Promise<boolean> {
@@ -253,6 +279,11 @@ export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 1
 		if (!info?.isDirectory() || (mine !== undefined && info.ino !== mine)) return false;
 		if (await readFile(join(path, "owner"), "utf8").catch(() => undefined) !== owner) return false;
 		return released(path);
+	}
+	/** Whether the next waiter's eviction can rename auth.lock aside: it writes the data
+	 * directory, which a read-only parent or filesystem does not allow. */
+	async function renamable(): Promise<boolean> {
+		return access(home, constants.W_OK | constants.X_OK).then(() => true, () => false);
 	}
 }
 

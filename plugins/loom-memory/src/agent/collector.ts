@@ -131,7 +131,7 @@ export function collect(store: Store, sourceId: string): number {
 /** As collect(), but no wait for another process's write lock blocks the event loop: the
  * lock is polled, and `waiting` runs before every retry, and inside the transaction before
  * the read and before the commit, and may throw (a deadline) to give up. A failure of the
- * read itself is recorded on the source the same way, after the same clock check; giving up
+ * read itself is recorded on the source the same way, between the same clock checks; giving up
  * while waiting, or a read that fails only after the deadline, records nothing and surfaces
  * as what `waiting` threw. */
 export async function collectWaiting(store: Store, sourceId: string, waiting: () => void): Promise<number> {
@@ -155,7 +155,9 @@ export async function collectWaiting(store: Store, sourceId: string, waiting: ()
 		// before the error is recorded, as before any commit, and what `waiting` threw is
 		// what surfaces.
 		waiting();
-		await store.writeTransaction(() => { waiting(); store.db.prepare("UPDATE sources SET error=? WHERE id=?").run(message, sourceId); }, waiting)
+		// Checked again after the UPDATE, inside the same transaction: an UPDATE that ran
+		// across the deadline is rolled back rather than committed as the result.
+		await store.writeTransaction(() => { waiting(); store.db.prepare("UPDATE sources SET error=? WHERE id=?").run(message, sourceId); waiting(); }, waiting)
 			.catch((recording: unknown) => { if (!(recording instanceof WriterBusy)) throw recording; });
 		throw error;
 	}

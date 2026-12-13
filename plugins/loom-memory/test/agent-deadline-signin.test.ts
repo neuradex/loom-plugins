@@ -344,6 +344,41 @@ describe("a release that cannot be completed", () => {
 		await expect(authLock(home, async () => "taken", 1_000)).rejects.toBeInstanceOf(AuthLockFaultError);
 		expect(Date.now() - began).toBeLessThan(500);
 	});
+	it.skipIf(process.getuid?.() === 0)("does not promise a takeover for a missing owner file when the next waiter cannot rename the lock", async () => {
+		const home = scratch();
+		writeFileSync(join(home, "auth.guard"), "");
+		cleanup.push(() => chmodSync(home, 0o700));
+		const refused = authLock(home, async () => { rmSync(join(home, "auth.lock", "owner")); chmodSync(home, 0o500); return "done"; });
+		await expect(refused).rejects.toMatchObject({ marked: false, reason: "check", result: "done" });
+		await expect(refused).rejects.not.toThrow("at once");
+		await expect(refused).rejects.toThrow("which the data directory does not allow");
+		// The marker is there, so the next waiter tries the rename immediately, and faults.
+		await expect(authLock(home, async () => "taken", 1_000)).rejects.toBeInstanceOf(AuthLockFaultError);
+	});
+	it.skipIf(process.getuid?.() === 0)("says a fault without a marker keeps the lock busy until it is stale, not that the next attempt fails immediately", async () => {
+		const home = scratch();
+		writeFileSync(join(home, "auth.guard"), "");
+		const lock = join(home, "auth.lock");
+		cleanup.push(() => { chmodSync(home, 0o700); if (existsSync(lock)) chmodSync(lock, 0o700); });
+		// Neither the data directory nor the lock directory can be written: no rename, no marker.
+		const refused = authLock(home, async () => { chmodSync(lock, 0o500); chmodSync(home, 0o500); return "done"; });
+		await expect(refused).rejects.toMatchObject({ marked: false, reason: "fault", result: "done" });
+		await expect(refused).rejects.toThrow("could not be marked released");
+		await expect(refused).rejects.toThrow("until this process exits or the lock is 30 s old");
+		await expect(refused).rejects.not.toThrow("immediately");
+		expect(readdirSync(lock).some(name => name.startsWith("released."))).toBe(false);
+		// The holder is alive and unmarked: the next waiter waits as for a held lock.
+		await expect(authLock(home, async () => "taken", 200)).rejects.toBeInstanceOf(AuthBusyError);
+	});
+	it.skipIf(process.getuid?.() === 0)("says the next attempt fails immediately only when the marker exists", async () => {
+		const home = scratch();
+		writeFileSync(join(home, "auth.guard"), "");
+		cleanup.push(() => chmodSync(home, 0o700));
+		const refused = authLock(home, async () => { chmodSync(home, 0o500); return "done"; });
+		await expect(refused).rejects.toThrow("fails the same way immediately");
+		const lock = join(home, "auth.lock");
+		expect(readdirSync(lock).some(name => name.startsWith("released."))).toBe(true);
+	});
 	it("reports a file or a symlink found at auth.lock on release as a fault, not as released", async () => {
 		for (const make of [(path: string) => writeFileSync(path, ""), (path: string) => { mkdirSync(`${path}.elsewhere`); symlinkSync(`${path}.elsewhere`, path); }]) {
 			const home = scratch();

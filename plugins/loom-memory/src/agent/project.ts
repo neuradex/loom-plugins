@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync, renameSync, rmSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fchmodSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync, renameSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parseDocument, parse } from "yaml";
@@ -65,25 +65,47 @@ function holds(path: string, write: ProjectWrite): boolean {
 
 /** Moves the non-directory at `file` to a fresh `aside` path in one step. The aside name is
  * first taken by an empty placeholder file: renaming a directory onto a file fails, so a
- * directory that appeared at `file` (not something this switch wrote) is never moved. A
- * file, symlink or other non-directory that was moved can always be linked back. Returns
- * false, with nothing moved, when the move did not happen. */
-function moveAside(file: string, aside: string): boolean {
-	try { writeFileSync(aside, "", { flag: "wx", mode: 0o600 }); } catch { return false; }
-	try { renameSync(file, aside); return true; }
-	catch { rmSync(aside, { force: true }); return false; }
+ * directory that appeared at `file` (not something this switch wrote) is never moved.
+ * When nothing was moved, `placeholder` says whether the placeholder had been created (the
+ * rename failed) or not (nothing was attempted at `file`). */
+function moveAside(file: string, aside: string): { moved: true } | { moved: false; placeholder: boolean; error: unknown } {
+	try { writeFileSync(aside, "", { flag: "wx", mode: 0o600 }); }
+	catch (error) { return { moved: false, placeholder: false, error }; }
+	try { renameSync(file, aside); return { moved: true }; }
+	catch (error) { rmSync(aside, { force: true }); return { moved: false, placeholder: true, error }; }
 }
-/** Puts `aside` back at `file` without replacing anything that appeared there meanwhile.
- * Returns true when the path holds something afterwards (the aside put back, or a
- * newcomer); false leaves `aside` on disk for the caller to keep. */
-function putBack(aside: string, file: string): boolean {
-	try { linkSync(aside, file); rmSync(aside, { force: true }); return true; }
-	catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return true; }
-	// No hard link here (a filesystem without them): moved back by name while the path is
-	// still empty.
-	try { lstatSync(file); return true; } catch { /* empty */ }
-	try { renameSync(aside, file); return true; } catch { return false; }
+/** How putting a file back at the path went. "restored": `from` is at the path, and its old
+ * name is gone. "occupied": something else already was at the path, which is kept, and
+ * `from` stays on disk. "failed": `from` stays on disk, and the path may be empty or hold a
+ * partial copy that this call created. */
+type PutBack = { result: "restored" } | { result: "occupied" | "failed"; error: unknown };
+/** Puts `from` back at `file` without ever replacing anything that is there: a hard link,
+ * or where there are none (a filesystem without them), a copy created exclusively (a
+ * symlink recreated, a regular file opened with O_EXCL and written). Nothing is checked
+ * first and then replaced: every step that creates the path fails on one that exists. */
+function putBack(from: string, file: string): PutBack {
+	const occupied = (error: unknown): PutBack => ({ result: (error as NodeJS.ErrnoException).code === "EEXIST" ? "occupied" : "failed", error });
+	try { linkSync(from, file); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") return { result: "occupied", error };
+		let info;
+		try { info = lstatSync(from); } catch (cause) { return { result: "failed", error: cause }; }
+		if (info.isSymbolicLink()) {
+			try { symlinkSync(readlinkSync(from), file); } catch (cause) { return occupied(cause); }
+		} else if (info.isFile()) {
+			let fd: number;
+			try { fd = openSync(file, "wx", info.mode & 0o7777); } catch (cause) { return occupied(cause); }
+			// A write that fails part way leaves this call's own partial copy at the path (it
+			// is not removed by name, which could remove a newcomer); `from` stays whole.
+			try { writeFileSync(fd, readFileSync(from)); fchmodSync(fd, info.mode & 0o7777); }
+			catch (cause) { return { result: "failed", error: cause }; }
+			finally { closeSync(fd); }
+		} else return { result: "failed", error };
+	}
+	rmSync(from, { force: true });
+	return { result: "restored" };
 }
+const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 /** What is at `file` now, so that a write made after this can be undone: `written()` with
  * what the write put there once it has landed, `undo()` to put back what was there (a
@@ -92,10 +114,11 @@ function putBack(aside: string, file: string): boolean {
  * (a rewrite in place, a chmod, a replacement) is never clobbered: the file is first moved
  * aside in one step (never a directory: see moveAside), checked there, and put back without
  * replacing anything that appeared at the path meanwhile when it is not ours; what was there
- * before is put back the same way, never over a newcomer. A previous regular file is on
- * disk again before the write is moved aside, and the write is deleted only once the path
- * holds something; when neither can be put back, both stay beside the path, and undo
- * throws naming them. */
+ * before is put back the same way, never over a newcomer (see putBack). A previous regular
+ * file is on disk before the write is moved aside, and is deleted only once the path holds
+ * it again, or holds again the change of someone else that replaced the write. Undo
+ * returns only then; in every other case it throws naming every file it left beside the
+ * path (and a previous symlink's target), and deletes none of them. */
 export function projectFileSnapshot(file: string): { written(write: ProjectWrite): void; undo(): void } {
 	let before: { kind: "missing" } | { kind: "link"; target: string } | { kind: "file"; bytes: Buffer; mode: number };
 	try {
@@ -117,28 +140,43 @@ export function projectFileSnapshot(file: string): { written(write: ProjectWrite
 				try { writeFileSync(previous, before.bytes, { flag: "wx", mode: before.mode }); chmodSync(previous, before.mode); }
 				catch (error) { rmSync(previous, { force: true }); throw error; }
 			}
+			const replaced = previous ? `the file it replaced is kept at ${previous}`
+				: before.kind === "link" ? `the symlink it replaced pointed to ${before.target}` : undefined;
+			/** Undo could not finish: what is where, and what to move back by hand. */
+			const unfinished = (cause: unknown, at: string, aside?: string) => new Error(`.loom.yml could not be put back (${reason(cause)}): ${at}`
+				+ `${aside ? `; the switch's write is kept at ${aside}` : ""}${replaced ? `; ${replaced}` : ""}.`
+				+ ` ${previous || aside ? `Move ${previous && aside ? "one of them" : "it"} to ${file}` : before.kind === "link" ? `Recreate that symlink at ${file}` : `Remove ${file}`}.`);
 			const aside = `${file}.${randomUUID()}.undo`;
-			if (!moveAside(file, aside)) { if (previous) rmSync(previous, { force: true }); return; }
+			const move = moveAside(file, aside);
+			if (!move.moved) {
+				// Nothing was moved. A directory or another change that took the path since the
+				// check is kept, as at the check; while the write is still there, or when no
+				// placeholder could be made, the previous file stays on disk.
+				if (move.placeholder && !holds(file, ours)) { if (previous) rmSync(previous, { force: true }); return; }
+				throw unfinished(move.error, holds(file, ours) ? `${file} still holds the switch's write` : `${file} was changed since the switch`);
+			}
 			if (!holds(aside, ours)) {
-				// Changed between the check and the move: put it back, unless something new is
-				// at the path by now, in which case it stays beside it rather than be lost.
-				putBack(aside, file);
-				if (previous) rmSync(previous, { force: true });
-				return;
+				// Changed between the check and the move: put it back. When that fails, or
+				// something new is at the path by now, it stays beside it rather than be lost.
+				const back = putBack(aside, file);
+				if (back.result === "restored") { if (previous) rmSync(previous, { force: true }); return; }
+				throw new Error(`.loom.yml could not be put back (${reason(back.error)}): a change made to it during the undo is kept at ${aside}${replaced ? `; ${replaced}` : ""}. Move ${previous ? "one of them" : "it"} to ${file}.`);
 			}
-			let failure: unknown;
-			try {
-				if (before.kind === "link") symlinkSync(before.target, file);
-				else if (previous) linkSync(previous, file);
-			} catch (error) {
-				// Something new took the path while it was empty: it is kept.
-				if ((error as NodeJS.ErrnoException).code !== "EEXIST") failure = error;
-			}
-			if (failure === undefined) { rmSync(aside, { force: true }); if (previous) rmSync(previous, { force: true }); return; }
+			let restore: PutBack = { result: "restored" };
+			if (before.kind === "link") {
+				try { symlinkSync(before.target, file); }
+				catch (error) { restore = { result: (error as NodeJS.ErrnoException).code === "EEXIST" ? "occupied" : "failed", error }; }
+			} else if (previous) restore = putBack(previous, file);
+			if (restore.result === "restored") { rmSync(aside, { force: true }); return; }
+			// Something new took the path while it was empty: it is kept, and neither file goes
+			// back over it.
+			if (restore.result === "occupied") throw unfinished(restore.error, `${file} already holds something else (another change made during the undo, or a partial copy the undo could not finish), which is kept`, aside);
 			// The previous file could not be put back: the switch's write goes back instead,
-			// rather than nothing at all. When that fails too, both stay on disk beside the path.
-			if (putBack(aside, file)) { if (previous) rmSync(previous, { force: true }); throw failure; }
-			throw new Error(`.loom.yml could not be put back: the switch's write is kept at ${aside}${previous ? `, and the file it replaced at ${previous}` : ""}. Move one of them to ${file}.`);
+			// rather than nothing at all, and the previous file stays beside it.
+			const back = putBack(aside, file);
+			throw unfinished(restore.error, back.result === "restored" ? `${file} holds the switch's write again`
+				: back.result === "occupied" ? `${file} already holds something else (another change made during the undo, or a partial copy the undo could not finish), which is kept` : `${file} could not be restored either (${reason(back.error)})`,
+				back.result === "restored" ? undefined : aside);
 		},
 	};
 }

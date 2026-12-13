@@ -7746,11 +7746,11 @@ var require_codegen = __commonJS({
         const rhs = this.rhs === void 0 ? "" : ` = ${this.rhs}`;
         return `${varKind} ${this.name}${rhs};` + _n;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants2) {
         if (!names[this.name.str])
           return;
         if (this.rhs)
-          this.rhs = optimizeExpr(this.rhs, names, constants);
+          this.rhs = optimizeExpr(this.rhs, names, constants2);
         return this;
       }
       get names() {
@@ -7767,10 +7767,10 @@ var require_codegen = __commonJS({
       render({ _n }) {
         return `${this.lhs} = ${this.rhs};` + _n;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants2) {
         if (this.lhs instanceof code_1.Name && !names[this.lhs.str] && !this.sideEffects)
           return;
-        this.rhs = optimizeExpr(this.rhs, names, constants);
+        this.rhs = optimizeExpr(this.rhs, names, constants2);
         return this;
       }
       get names() {
@@ -7831,8 +7831,8 @@ var require_codegen = __commonJS({
       optimizeNodes() {
         return `${this.code}` ? this : void 0;
       }
-      optimizeNames(names, constants) {
-        this.code = optimizeExpr(this.code, names, constants);
+      optimizeNames(names, constants2) {
+        this.code = optimizeExpr(this.code, names, constants2);
         return this;
       }
       get names() {
@@ -7861,12 +7861,12 @@ var require_codegen = __commonJS({
         }
         return nodes.length > 0 ? this : void 0;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants2) {
         const { nodes } = this;
         let i = nodes.length;
         while (i--) {
           const n = nodes[i];
-          if (n.optimizeNames(names, constants))
+          if (n.optimizeNames(names, constants2))
             continue;
           subtractNames(names, n.names);
           nodes.splice(i, 1);
@@ -7919,12 +7919,12 @@ var require_codegen = __commonJS({
           return void 0;
         return this;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants2) {
         var _a3;
-        this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants);
-        if (!(super.optimizeNames(names, constants) || this.else))
+        this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants2);
+        if (!(super.optimizeNames(names, constants2) || this.else))
           return;
-        this.condition = optimizeExpr(this.condition, names, constants);
+        this.condition = optimizeExpr(this.condition, names, constants2);
         return this;
       }
       get names() {
@@ -7947,10 +7947,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.iteration})` + super.render(opts);
       }
-      optimizeNames(names, constants) {
-        if (!super.optimizeNames(names, constants))
+      optimizeNames(names, constants2) {
+        if (!super.optimizeNames(names, constants2))
           return;
-        this.iteration = optimizeExpr(this.iteration, names, constants);
+        this.iteration = optimizeExpr(this.iteration, names, constants2);
         return this;
       }
       get names() {
@@ -7986,10 +7986,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.varKind} ${this.name} ${this.loop} ${this.iterable})` + super.render(opts);
       }
-      optimizeNames(names, constants) {
-        if (!super.optimizeNames(names, constants))
+      optimizeNames(names, constants2) {
+        if (!super.optimizeNames(names, constants2))
           return;
-        this.iterable = optimizeExpr(this.iterable, names, constants);
+        this.iterable = optimizeExpr(this.iterable, names, constants2);
         return this;
       }
       get names() {
@@ -8031,11 +8031,11 @@ var require_codegen = __commonJS({
         (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNodes();
         return this;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants2) {
         var _a3, _b;
-        super.optimizeNames(names, constants);
-        (_a3 = this.catch) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants);
-        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names, constants);
+        super.optimizeNames(names, constants2);
+        (_a3 = this.catch) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants2);
+        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names, constants2);
         return this;
       }
       get names() {
@@ -8336,7 +8336,7 @@ var require_codegen = __commonJS({
     function addExprNames(names, from) {
       return from instanceof code_1._CodeOrName ? addNames(names, from.names) : names;
     }
-    function optimizeExpr(expr, names, constants) {
+    function optimizeExpr(expr, names, constants2) {
       if (expr instanceof code_1.Name)
         return replaceName(expr);
       if (!canOptimize(expr))
@@ -8351,14 +8351,14 @@ var require_codegen = __commonJS({
         return items;
       }, []));
       function replaceName(n) {
-        const c = constants[n.str];
+        const c = constants2[n.str];
         if (c === void 0 || names[n.str] !== 1)
           return n;
         delete names[n.str];
         return c;
       }
       function canOptimize(e) {
-        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants[c.str] !== void 0);
+        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants2[c.str] !== void 0);
       }
     }
     function subtractNames(names, from) {
@@ -15033,8 +15033,8 @@ var require_cross_spawn = __commonJS({
 });
 
 // plugins/loom-memory/src/agent/auth.ts
-import { lstat, mkdir as mkdir2, readFile as readFile2, rename as rename2, rm as rm2, writeFile as writeFile2 } from "node:fs/promises";
-import { chmodSync } from "node:fs";
+import { access, lstat, mkdir as mkdir2, readFile as readFile2, rename as rename2, rm as rm2, writeFile as writeFile2 } from "node:fs/promises";
+import { chmodSync, constants } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join as join2 } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -31325,17 +31325,25 @@ var AuthLockFaultError = class extends Error {
   }
 };
 var AuthLockReleaseError = class extends Error {
-  constructor(marked, result = void 0, reason = "busy", guard = "auth.guard") {
-    super(`Loom's authentication lock could not be released (${reason === "busy" ? "another process held its guard busy" : reason === "guard" ? `its guard, ${guard}, could not be opened` : reason === "fault" ? `${lockPath(guard)} is not a lock directory, or could not be moved aside` : "it could not be checked"})${marked ? "; it is marked released, so the next attempt takes it over at once. Retry shortly." : reason === "guard" ? `; sign-in and token refresh stay unavailable until ${guard} is a file the current user can open, or is removed.` : reason === "fault" ? `; the next attempt has to move it aside too and fails the same way, so sign-in and token refresh stay unavailable until ${lockPath(guard)} is removed.` : "; it is reclaimed after 30 s, so retry after that."}`);
+  /** `next` says what the next waiter meets: `immediate` when it acts on this lock at once
+   * (the marker exists and names this holder, or auth.lock is not a directory at all), and
+   * `movable` false when the rename it then makes fails the same way (a fault, or a data
+   * directory this process cannot write). `unmarked` says why no marker could be made. */
+  constructor(marked, result = void 0, reason2 = "busy", guard = "auth.guard", next = {}) {
+    const lock = lockPath(guard);
+    const stuck = `sign-in and token refresh stay unavailable until ${lock} is removed.`;
+    super(`Loom's authentication lock could not be released (${reason2 === "busy" ? "another process held its guard busy" : reason2 === "guard" ? `its guard, ${guard}, could not be opened` : reason2 === "fault" ? `${lock} is not a lock directory, or could not be moved aside` : "it could not be checked"})${marked ? "; it is marked released, so the next attempt takes it over at once. Retry shortly." : reason2 === "guard" ? `; sign-in and token refresh stay unavailable until ${guard} is a file the current user can open, or is removed.` : next.movable === false ? `${next.unmarked && !next.immediate ? `; it could not be marked released (${next.unmarked})` : ""}; the next attempt has to move it aside${reason2 === "fault" ? " too" : ", which the data directory does not allow,"} and ${next.immediate ? "fails the same way immediately" : "waits for it as for a held lock until this process exits or the lock is 30 s old, then fails the same way"}, so ${stuck}` : `${next.unmarked ? `; it could not be marked released (${next.unmarked})` : ""}; it is reclaimed after 30 s, so retry after that.`}`);
     this.marked = marked;
     this.result = result;
-    this.reason = reason;
+    this.reason = reason2;
     this.guard = guard;
+    this.next = next;
   }
   marked;
   result;
   reason;
   guard;
+  next;
   name = "AuthLockReleaseError";
 };
 var lockPath = (guard) => join2(dirname(guard), "auth.lock");
@@ -31523,16 +31531,32 @@ async function authLock(home, fn, waitMs = 1e4) {
     } catch {
       if (settled) return;
     }
-    const reason = busy2 ? "busy" : fault ? "fault" : entered ? "check" : "guard";
-    if (published && !foreign) await writeFile2(marker(path, owner), "", { flag: "wx", mode: 384 }).catch(() => {
-    });
-    throw new AuthLockReleaseError(reason !== "guard" && !fault && published && await takeover(), result2, reason, join2(home, "auth.guard"));
+    const reason2 = busy2 ? "busy" : fault ? "fault" : entered ? "check" : "guard";
+    let unmarked = published ? void 0 : "its owner was never written";
+    if (published && !foreign) {
+      await writeFile2(marker(path, owner), "", { flag: "wx", mode: 384 }).catch((error51) => {
+        if (code(error51) !== "EEXIST") unmarked = error51 instanceof Error ? error51.message : String(error51);
+      });
+    }
+    const found = published && !foreign && await takeover();
+    if (published && !foreign && !found && unmarked === void 0) unmarked = "its owner file no longer names this holder, or the marker is missing";
+    const movable = !fault && await renamable();
+    throw new AuthLockReleaseError(
+      reason2 !== "guard" && found && movable,
+      result2,
+      reason2,
+      join2(home, "auth.guard"),
+      { immediate: foreign || found, movable, unmarked: foreign ? void 0 : unmarked }
+    );
   }
   async function takeover() {
     const info = await lstat(path).catch(() => void 0);
     if (!info?.isDirectory() || mine !== void 0 && info.ino !== mine) return false;
     if (await readFile2(join2(path, "owner"), "utf8").catch(() => void 0) !== owner) return false;
     return released(path);
+  }
+  async function renamable() {
+    return access(home, constants.W_OK | constants.X_OK).then(() => true, () => false);
   }
 }
 async function connectionRequest(home = dataHome(), lockWaitMs) {
@@ -33418,7 +33442,7 @@ import { join as join5 } from "node:path";
 
 // plugins/loom-memory/src/agent/project.ts
 var import_yaml = __toESM(require_dist(), 1);
-import { chmodSync as chmodSync2, closeSync, existsSync, fstatSync, linkSync, lstatSync, openSync, readFileSync as readFileSync2, readlinkSync, statSync as statSync2, symlinkSync, writeFileSync, renameSync, rmSync } from "node:fs";
+import { chmodSync as chmodSync2, closeSync, existsSync, fchmodSync, fstatSync, linkSync, lstatSync, openSync, readFileSync as readFileSync2, readlinkSync, statSync as statSync2, symlinkSync, writeFileSync, renameSync, rmSync } from "node:fs";
 import { dirname as dirname2, isAbsolute, join as join4, resolve as resolve2 } from "node:path";
 import { randomUUID as randomUUID3 } from "node:crypto";
 function readProjectFile(file2) {
@@ -33479,37 +33503,56 @@ function holds(path, write) {
 function moveAside(file2, aside) {
   try {
     writeFileSync(aside, "", { flag: "wx", mode: 384 });
-  } catch {
-    return false;
+  } catch (error51) {
+    return { moved: false, placeholder: false, error: error51 };
   }
   try {
     renameSync(file2, aside);
-    return true;
-  } catch {
-    rmSync(aside, { force: true });
-    return false;
-  }
-}
-function putBack(aside, file2) {
-  try {
-    linkSync(aside, file2);
-    rmSync(aside, { force: true });
-    return true;
+    return { moved: true };
   } catch (error51) {
-    if (error51.code === "EEXIST") return true;
-  }
-  try {
-    lstatSync(file2);
-    return true;
-  } catch {
-  }
-  try {
-    renameSync(aside, file2);
-    return true;
-  } catch {
-    return false;
+    rmSync(aside, { force: true });
+    return { moved: false, placeholder: true, error: error51 };
   }
 }
+function putBack(from, file2) {
+  const occupied = (error51) => ({ result: error51.code === "EEXIST" ? "occupied" : "failed", error: error51 });
+  try {
+    linkSync(from, file2);
+  } catch (error51) {
+    if (error51.code === "EEXIST") return { result: "occupied", error: error51 };
+    let info;
+    try {
+      info = lstatSync(from);
+    } catch (cause) {
+      return { result: "failed", error: cause };
+    }
+    if (info.isSymbolicLink()) {
+      try {
+        symlinkSync(readlinkSync(from), file2);
+      } catch (cause) {
+        return occupied(cause);
+      }
+    } else if (info.isFile()) {
+      let fd;
+      try {
+        fd = openSync(file2, "wx", info.mode & 4095);
+      } catch (cause) {
+        return occupied(cause);
+      }
+      try {
+        writeFileSync(fd, readFileSync2(from));
+        fchmodSync(fd, info.mode & 4095);
+      } catch (cause) {
+        return { result: "failed", error: cause };
+      } finally {
+        closeSync(fd);
+      }
+    } else return { result: "failed", error: error51 };
+  }
+  rmSync(from, { force: true });
+  return { result: "restored" };
+}
+var reason = (error51) => error51 instanceof Error ? error51.message : String(error51);
 function projectFileSnapshot(file2) {
   let before;
   try {
@@ -33537,33 +33580,44 @@ function projectFileSnapshot(file2) {
           throw error51;
         }
       }
+      const replaced = previous ? `the file it replaced is kept at ${previous}` : before.kind === "link" ? `the symlink it replaced pointed to ${before.target}` : void 0;
+      const unfinished = (cause, at, aside2) => new Error(`.loom.yml could not be put back (${reason(cause)}): ${at}${aside2 ? `; the switch's write is kept at ${aside2}` : ""}${replaced ? `; ${replaced}` : ""}. ${previous || aside2 ? `Move ${previous && aside2 ? "one of them" : "it"} to ${file2}` : before.kind === "link" ? `Recreate that symlink at ${file2}` : `Remove ${file2}`}.`);
       const aside = `${file2}.${randomUUID3()}.undo`;
-      if (!moveAside(file2, aside)) {
-        if (previous) rmSync(previous, { force: true });
-        return;
+      const move = moveAside(file2, aside);
+      if (!move.moved) {
+        if (move.placeholder && !holds(file2, ours)) {
+          if (previous) rmSync(previous, { force: true });
+          return;
+        }
+        throw unfinished(move.error, holds(file2, ours) ? `${file2} still holds the switch's write` : `${file2} was changed since the switch`);
       }
       if (!holds(aside, ours)) {
-        putBack(aside, file2);
-        if (previous) rmSync(previous, { force: true });
-        return;
+        const back2 = putBack(aside, file2);
+        if (back2.result === "restored") {
+          if (previous) rmSync(previous, { force: true });
+          return;
+        }
+        throw new Error(`.loom.yml could not be put back (${reason(back2.error)}): a change made to it during the undo is kept at ${aside}${replaced ? `; ${replaced}` : ""}. Move ${previous ? "one of them" : "it"} to ${file2}.`);
       }
-      let failure;
-      try {
-        if (before.kind === "link") symlinkSync(before.target, file2);
-        else if (previous) linkSync(previous, file2);
-      } catch (error51) {
-        if (error51.code !== "EEXIST") failure = error51;
-      }
-      if (failure === void 0) {
+      let restore = { result: "restored" };
+      if (before.kind === "link") {
+        try {
+          symlinkSync(before.target, file2);
+        } catch (error51) {
+          restore = { result: error51.code === "EEXIST" ? "occupied" : "failed", error: error51 };
+        }
+      } else if (previous) restore = putBack(previous, file2);
+      if (restore.result === "restored") {
         rmSync(aside, { force: true });
-        if (previous) rmSync(previous, { force: true });
         return;
       }
-      if (putBack(aside, file2)) {
-        if (previous) rmSync(previous, { force: true });
-        throw failure;
-      }
-      throw new Error(`.loom.yml could not be put back: the switch's write is kept at ${aside}${previous ? `, and the file it replaced at ${previous}` : ""}. Move one of them to ${file2}.`);
+      if (restore.result === "occupied") throw unfinished(restore.error, `${file2} already holds something else (another change made during the undo, or a partial copy the undo could not finish), which is kept`, aside);
+      const back = putBack(aside, file2);
+      throw unfinished(
+        restore.error,
+        back.result === "restored" ? `${file2} holds the switch's write again` : back.result === "occupied" ? `${file2} already holds something else (another change made during the undo, or a partial copy the undo could not finish), which is kept` : `${file2} could not be restored either (${reason(back.error)})`,
+        back.result === "restored" ? void 0 : aside
+      );
     }
   };
 }
@@ -34234,6 +34288,7 @@ async function collectWaiting(store, sourceId, waiting) {
     await store.writeTransaction(() => {
       waiting();
       store.db.prepare("UPDATE sources SET error=? WHERE id=?").run(message2, sourceId);
+      waiting();
     }, waiting).catch((recording) => {
       if (!(recording instanceof WriterBusy)) throw recording;
     });
@@ -34797,10 +34852,10 @@ function createMemoryClient(baseUrl, options = {}) {
   };
 }
 var MemoryTransportError = class extends MemoryApiError {
-  constructor(kind, reason, message2) {
-    super(503, `memory_${kind}`, { reason, message: message2 });
+  constructor(kind, reason2, message2) {
+    super(503, `memory_${kind}`, { reason: reason2, message: message2 });
     this.kind = kind;
-    this.reason = reason;
+    this.reason = reason2;
     this.name = "MemoryTransportError";
   }
   kind;
@@ -34823,8 +34878,8 @@ function transportError(err, phase) {
   const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
   if (timedOut) return new MemoryTransportError("timeout", void 0, message2);
   const cause = err instanceof Error ? err.cause : void 0;
-  const reason = phase === "request" && typeof cause?.code === "string" ? NOT_SENT[cause.code] : void 0;
-  return reason ? new MemoryTransportError("unreachable", reason, message2) : new MemoryTransportError("connection_lost", void 0, message2);
+  const reason2 = phase === "request" && typeof cause?.code === "string" ? NOT_SENT[cause.code] : void 0;
+  return reason2 ? new MemoryTransportError("unreachable", reason2, message2) : new MemoryTransportError("connection_lost", void 0, message2);
 }
 function safeJson(text) {
   try {
@@ -34848,9 +34903,9 @@ var ToolDeadlineError = class extends Error {
   name = "ToolDeadlineError";
 };
 var AuthRefreshError = class extends Error {
-  constructor(reason) {
-    super(`Loom sign-in refresh failed (${reason}).`);
-    this.reason = reason;
+  constructor(reason2) {
+    super(`Loom sign-in refresh failed (${reason2}).`);
+    this.reason = reason2;
   }
   reason;
   name = "AuthRefreshError";
@@ -41270,7 +41325,7 @@ var Protocol = class {
           }
         };
       }
-      const cancel = (reason) => {
+      const cancel = (reason2) => {
         this._responseHandlers.delete(messageId);
         this._progressHandlers.delete(messageId);
         this._cleanupTimeout(messageId);
@@ -41279,10 +41334,10 @@ var Protocol = class {
           method: "notifications/cancelled",
           params: {
             requestId: messageId,
-            reason: String(reason)
+            reason: String(reason2)
           }
         }, { relatedRequestId, resumptionToken, onresumptiontoken }).catch((error52) => this._onerror(new Error(`Failed to send cancellation: ${error52}`)));
-        const error51 = reason instanceof McpError ? reason : new McpError(ErrorCode.RequestTimeout, String(reason));
+        const error51 = reason2 instanceof McpError ? reason2 : new McpError(ErrorCode.RequestTimeout, String(reason2));
         reject(error51);
       };
       this._responseHandlers.set(messageId, (response) => {
@@ -43399,8 +43454,8 @@ function registerBugReportTools(server, getStore, fetcher = fetch) {
       });
       if ([400, 401, 403, 413, 429].includes(response.status)) {
         store.db.prepare("UPDATE bug_report_drafts SET state='prepared' WHERE id=?").run(draft_id);
-        const reason = { 400: "invalid_request", 401: "authentication_required", 403: "permission_denied", 413: "report_too_large", 429: "too_many_reports" }[response.status];
-        return json2({ error: reason, status: response.status, message: "Report rejected. The draft is retained. Check authentication/server support or limits before retrying." }, true);
+        const reason2 = { 400: "invalid_request", 401: "authentication_required", 403: "permission_denied", 413: "report_too_large", 429: "too_many_reports" }[response.status];
+        return json2({ error: reason2, status: response.status, message: "Report rejected. The draft is retained. Check authentication/server support or limits before retrying." }, true);
       }
       const result = external_exports.object({ ok: external_exports.literal(true), id: external_exports.string().uuid(), created_at: external_exports.string().datetime() }).safeParse(await response.json());
       if (!response.ok || !result.success) throw new Error("Uncertain response");
