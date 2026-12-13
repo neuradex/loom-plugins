@@ -3,7 +3,7 @@ import { collectAll } from "./collector.js";
 import { Store } from "./store.js";
 import { captureLock } from "./capture-lock.js";
 import { accessToken } from "./auth.js";
-import { decodeIdentity } from "./session-identity.js";
+import { decodeIdentity, redactIdentity } from "./session-identity.js";
 
 interface DeliveryState { retryAt: number; failures: number; lastSuccess: number; error?: string }
 export class DeliveryError extends Error {
@@ -76,11 +76,12 @@ export async function drain(store: Store, fetcher = fetch, force = false): Promi
 		// overtake an episode in its segment, including after a restart or 429.
 		// Servers before nd-cloud#588 strip the unknown client_context key.
 		const ready = store.db.prepare(`SELECT segments.id AS id, sources.client_context AS context,
-		 sources.session_identity AS identity FROM segments
+		 segments.session_identity AS identity FROM segments
 		 LEFT JOIN sources ON sources.id=segments.source WHERE segments.closed=1 AND segments.finalized=0
 		 AND NOT EXISTS (SELECT 1 FROM outbox WHERE segment=segments.id) LIMIT 1`).get();
 		if (ready) {
-			const identity = decodeIdentity(ready.identity as string | null);
+			// The identity snapshotted with the segment's episodes, scrubbed again here.
+			const identity = redactIdentity(decodeIdentity(ready.identity as string | null), (text) => store.redactor().text(text));
 			await api(store, "/ingest/session-end", { session_id: ready.id, ...(ready.context ? { client_context: ready.context } : {}),
 				...(identity ? { session_identity: identity } : {}) }, fetcher);
 			store.db.prepare("UPDATE segments SET finalized=1 WHERE id=?").run(ready.id as string);

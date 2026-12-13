@@ -111,14 +111,16 @@ export class Store {
 		this.addSourceColumn("sealed", "INTEGER NOT NULL DEFAULT 0");
 		this.addSourceColumn("client_context", "TEXT");
 		this.addSourceColumn("session_identity", "TEXT");
+		this.addColumn("segments", "session_identity", "TEXT");
 		this.db.exec("CREATE TABLE IF NOT EXISTS project_graphs (graph TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS graph_switches (session TEXT PRIMARY KEY, value TEXT NOT NULL)");
 
 	}
 	/** Concurrent hook processes may open a pre-migration store at the same time. */
-	private addSourceColumn(name: string, definition: string): void {
-		const exists = () => this.db.prepare("PRAGMA table_info(sources)").all().some(row => row.name === name);
+	private addSourceColumn(name: string, definition: string): void { this.addColumn("sources", name, definition); }
+	private addColumn(table: string, name: string, definition: string): void {
+		const exists = () => this.db.prepare(`PRAGMA table_info(${table})`).all().some(row => row.name === name);
 		if (exists()) return;
-		try { this.db.exec(`ALTER TABLE sources ADD COLUMN ${name} ${definition}`); }
+		try { this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`); }
 		catch (error) { if (!exists()) throw error; }
 	}
 	close(): void { this.db.close(); }
@@ -244,6 +246,10 @@ export class Store {
 		this.db.prepare("INSERT OR IGNORE INTO outbox(id,segment,body,bytes) VALUES (?,?,?,?)")
 			.run(event.idempotency_key, source.segment, body, bytes);
 		this.set("queueBytes", pending + bytes);
+		// The segment keeps the identity its episodes carried, for its session-end:
+		// a later rename, or the source's identity in another graph, cannot change it.
+		const identity = event.metadata.session_identity;
+		if (identity) this.db.prepare("UPDATE segments SET session_identity=? WHERE id=?").run(JSON.stringify(identity), source.segment);
 		this.db.prepare("UPDATE sources SET last_seen=?,error=NULL WHERE id=?").run(Date.now(), source.id);
 	}
 	markEnded(session: string): void {

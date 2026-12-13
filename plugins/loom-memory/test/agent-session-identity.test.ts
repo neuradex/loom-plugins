@@ -59,6 +59,9 @@ describe("sessionIdentity", () => {
 		["blank values", { LOOM_HARNESS: "  ", LOOM_AGENT_ID: "", LOOM_AGENT_NAME: " " }],
 		["a value over 200 characters", { LOOM_HARNESS: "x".repeat(201) }],
 		["control characters", { LOOM_HARNESS: "or\nca", LOOM_AGENT_ID: "a\u00001", LOOM_AGENT_NAME: "Bot" }],
+		["a line break that trimming would hide", { LOOM_HARNESS: "orca\n", LOOM_AGENT_ID: "\ta1", LOOM_AGENT_NAME: "Bot\r\n" }],
+		["line and paragraph separators", { LOOM_HARNESS: "orca\u2028", LOOM_AGENT_ID: "a1", LOOM_AGENT_NAME: "Bot\u2029x" }],
+		["bidi controls", { LOOM_HARNESS: "\u202eorca", LOOM_AGENT_ID: "a1", LOOM_AGENT_NAME: "Bot\u2066" }],
 	])("declares no identity for %s", (_name, env) => {
 		expect(sessionIdentity(env)).toBeUndefined();
 	});
@@ -84,13 +87,14 @@ describe("stored identity", () => {
 });
 
 describe("session identity capture", () => {
-	it("puts the identity on every episode of the session and its subagents, from the hook's environment", () => {
+	it("puts the identity on every episode of the session, and only the harness on its subagents", () => {
 		const { store, path, dir } = fixture();
 		loomEnv(BOT);
 		const child = join(dir, "agent.jsonl"); writeFileSync(child, '{"type":"user","content":"sub"}\n');
 		writeFileSync(path, '{"type":"user","content":"a"}\n');
 		captureHook(store, { session_id: "s", cwd: dir, transcript_path: path, hook_event_name: "SubagentStop", agent_id: "x", agent_transcript_path: child });
-		expect(store.batch().map((row) => JSON.parse(row.body).metadata.session_identity)).toEqual([BOT_IDENTITY, BOT_IDENTITY]);
+		expect(store.batch().map((row) => JSON.parse(row.body).metadata.session_identity)).toEqual([BOT_IDENTITY, { harness: BOT_IDENTITY.harness }]);
+		expect(decodeIdentity(store.sources().find((source) => source.session === "s:agent:x")!.session_identity)).toEqual({ harness: BOT_IDENTITY.harness });
 	});
 	it("omits the key when nothing is declared, and keeps idempotency keys unchanged", () => {
 		const a = fixture(); const b = fixture();
@@ -118,6 +122,37 @@ describe("session identity delivery", () => {
 		writeFileSync(path, '{"type":"user","content":"a"}\n'); collect(store, source.id); store.markEnded("s");
 		const requests: Array<{ path: string; body: any }> = []; await drain(store, successful(requests), true);
 		expect(requests[1]!.body).toEqual({ session_id: source.segment, client_context: "orca-bot", session_identity: BOT_IDENTITY });
+	});
+	it("sends the identity the segment's episodes carried, not one declared after it closed", async () => {
+		const { store, path } = fixture();
+		const renamed = { agent: { id: "other", name: "Other Bot" } };
+		const source = store.source("s", path, undefined, encodeIdentity(BOT_IDENTITY));
+		writeFileSync(path, '{"type":"user","content":"a"}\n'); collect(store, source.id); store.markEnded("s");
+		let fail = true; const requests: Array<{ path: string; body: any }> = []; const ok = successful(requests);
+		const flaky = (async (url, init) => {
+			if (fail && String(url).endsWith("/session-end")) { fail = false; return new Response("busy", { status: 503 }); }
+			return ok(url, init);
+		}) as typeof fetch;
+		await drain(store, flaky, true).catch(() => undefined);
+		store.set("delivery", { retryAt: 0, failures: 1, lastSuccess: 0 });
+		store.source("s", path, undefined, encodeIdentity(renamed));
+		await drain(store, flaky, true);
+		const ends = requests.filter((request) => request.path.endsWith("/session-end"));
+		expect(ends.map((request) => request.body)).toEqual([{ session_id: source.segment, session_identity: BOT_IDENTITY }]);
+	});
+	it("scrubs credentials from the identity in episodes and in session-end", async () => {
+		const dir = scratch(); const secret = "loom-test-access-token-0123456789";
+		const store = new Store(dir, validateConfig({ token: secret, url: "http://127.0.0.1:9999" }));
+		cleanup.push(() => store.close());
+		const path = join(dir, "session.jsonl"); writeFileSync(path, "");
+		const leaked = { agent: { id: "a1", name: `Bot ${secret}` } };
+		const source = store.source("s", path, undefined, encodeIdentity(leaked));
+		writeFileSync(path, '{"type":"user","content":"a"}\n'); collect(store, source.id); store.markEnded("s");
+		const requests: Array<{ path: string; body: any }> = []; await drain(store, successful(requests), true);
+		const sent = JSON.stringify(requests.map((request) => request.body));
+		expect(sent).not.toContain(secret);
+		expect(requests[0]!.body.episodes[0].metadata.session_identity.agent.name).toBe("Bot [REDACTED]");
+		expect(requests[1]!.body.session_identity.agent.name).toBe("Bot [REDACTED]");
 	});
 	it("sends the same session-end body as before when nothing is declared", async () => {
 		const { store, path } = fixture();

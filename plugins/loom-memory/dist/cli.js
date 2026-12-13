@@ -33377,6 +33377,7 @@ var Store = class {
     this.addSourceColumn("sealed", "INTEGER NOT NULL DEFAULT 0");
     this.addSourceColumn("client_context", "TEXT");
     this.addSourceColumn("session_identity", "TEXT");
+    this.addColumn("segments", "session_identity", "TEXT");
     this.db.exec("CREATE TABLE IF NOT EXISTS project_graphs (graph TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS graph_switches (session TEXT PRIMARY KEY, value TEXT NOT NULL)");
   }
   home;
@@ -33384,10 +33385,13 @@ var Store = class {
   db;
   /** Concurrent hook processes may open a pre-migration store at the same time. */
   addSourceColumn(name, definition) {
-    const exists = () => this.db.prepare("PRAGMA table_info(sources)").all().some((row) => row.name === name);
+    this.addColumn("sources", name, definition);
+  }
+  addColumn(table, name, definition) {
+    const exists = () => this.db.prepare(`PRAGMA table_info(${table})`).all().some((row) => row.name === name);
     if (exists()) return;
     try {
-      this.db.exec(`ALTER TABLE sources ADD COLUMN ${name} ${definition}`);
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
     } catch (error51) {
       if (!exists()) throw error51;
     }
@@ -33519,6 +33523,8 @@ var Store = class {
     }
     this.db.prepare("INSERT OR IGNORE INTO outbox(id,segment,body,bytes) VALUES (?,?,?,?)").run(event.idempotency_key, source.segment, body, bytes);
     this.set("queueBytes", pending + bytes);
+    const identity = event.metadata.session_identity;
+    if (identity) this.db.prepare("UPDATE segments SET session_identity=? WHERE id=?").run(JSON.stringify(identity), source.segment);
     this.db.prepare("UPDATE sources SET last_seen=?,error=NULL WHERE id=?").run(Date.now(), source.id);
   }
   markEnded(session) {
@@ -33622,10 +33628,11 @@ var Store = class {
 
 // plugins/loom-memory/src/agent/session-identity.ts
 var MAX = 200;
+var CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
 function value(raw) {
-  if (typeof raw !== "string") return void 0;
+  if (typeof raw !== "string" || CONTROL.test(raw)) return void 0;
   const text = raw.trim();
-  if (!text || text.length > MAX || /[\u0000-\u001f\u007f-\u009f]/.test(text)) return void 0;
+  if (!text || text.length > MAX) return void 0;
   return text;
 }
 function build(get) {
@@ -33645,6 +33652,22 @@ function build(get) {
 }
 function sessionIdentity(env) {
   return build((key) => env[`LOOM_${key.toUpperCase()}`]);
+}
+function subagentIdentity(identity) {
+  return identity?.harness ? { harness: identity.harness } : void 0;
+}
+function redactIdentity(identity, redact) {
+  if (!identity) return void 0;
+  const out = {};
+  if (identity.harness) {
+    const { name, version: version2 } = identity.harness;
+    out.harness = version2 === void 0 ? { name: redact(name) } : { name: redact(name), version: redact(version2) };
+  }
+  if (identity.agent) {
+    const { id, name, role } = identity.agent;
+    out.agent = role === void 0 ? { id: redact(id), name: redact(name) } : { id: redact(id), name: redact(name), role: redact(role) };
+  }
+  return out;
 }
 function encodeIdentity(identity) {
   return identity ? JSON.stringify(identity) : null;
@@ -33760,7 +33783,7 @@ function appendRecord(store, source, original, offset, origin = "transcript") {
     parts.push(raw.slice(start, end));
     start = end;
   }
-  const identity = decodeIdentity(source.session_identity);
+  const identity = redactIdentity(decodeIdentity(source.session_identity), (text) => store.redactor().text(text));
   const timestamp = typeof record2.timestamp === "string" && Number.isFinite(Date.parse(record2.timestamp)) ? { created_at: new Date(record2.timestamp).toISOString() } : {};
   for (const [index, part] of parts.entries()) {
     store.append(source, {
@@ -33944,11 +33967,11 @@ async function drain(store, fetcher = fetch, force = false) {
       store.set("metrics", { batches: metrics.batches + 1, events: metrics.events + rows.length, bytes: metrics.bytes + bytes });
     }
     const ready = store.db.prepare(`SELECT segments.id AS id, sources.client_context AS context,
-		 sources.session_identity AS identity FROM segments
+		 segments.session_identity AS identity FROM segments
 		 LEFT JOIN sources ON sources.id=segments.source WHERE segments.closed=1 AND segments.finalized=0
 		 AND NOT EXISTS (SELECT 1 FROM outbox WHERE segment=segments.id) LIMIT 1`).get();
     if (ready) {
-      const identity = decodeIdentity(ready.identity);
+      const identity = redactIdentity(decodeIdentity(ready.identity), (text) => store.redactor().text(text));
       await api(store, "/ingest/session-end", {
         session_id: ready.id,
         ...ready.context ? { client_context: ready.context } : {},
@@ -34162,8 +34185,8 @@ function captureHook(store, input) {
       store.db.prepare("UPDATE sources SET checkpoint=0 WHERE session=?").run(session);
     }
     const context = clientContext(process.env, typeof input.cwd === "string" ? input.cwd : void 0);
-    const identity = encodeIdentity(sessionIdentity(process.env));
-    const source = store.source(session, transcript2, context, identity);
+    const declared = sessionIdentity(process.env);
+    const source = store.source(session, transcript2, context, encodeIdentity(declared));
     try {
       if (transcript2 && existsSync2(transcript2)) collect(store, source.id);
       else {
@@ -34177,7 +34200,12 @@ function captureHook(store, input) {
       captureError = "Loom capture is waiting for recovery. Run memory_status for the source/queue state.";
     }
     if (typeof input.agent_transcript_path === "string") {
-      const child = store.source(`${session}:agent:${String(input.agent_id ?? digest2(input.agent_transcript_path))}`, input.agent_transcript_path, context, identity);
+      const child = store.source(
+        `${session}:agent:${String(input.agent_id ?? digest2(input.agent_transcript_path))}`,
+        input.agent_transcript_path,
+        context,
+        encodeIdentity(subagentIdentity(declared))
+      );
       try {
         collect(store, child.id);
       } catch {

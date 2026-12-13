@@ -23,12 +23,16 @@ export interface SessionIdentity {
 
 const MAX = 200;
 
-/** A declared value: one line of text, at most 200 characters, no control characters. */
+/** Control characters (C0, C1), line and paragraph separators, and bidi controls. */
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+
+/** A declared value: one line of text, at most 200 characters. A value holding any
+ * control character, line break included, is rejected as written, before trimming. */
 function value(raw: unknown): string | undefined {
-	if (typeof raw !== "string") return undefined;
+	if (typeof raw !== "string" || CONTROL.test(raw)) return undefined;
 	const text = raw.trim();
-	// eslint-disable-next-line no-control-regex
-	if (!text || text.length > MAX || /[\u0000-\u001f\u007f-\u009f]/.test(text)) return undefined;
+	if (!text || text.length > MAX) return undefined;
 	return text;
 }
 
@@ -49,6 +53,28 @@ function build(get: (key: string) => unknown): SessionIdentity | undefined {
 
 export function sessionIdentity(env: NodeJS.ProcessEnv): SessionIdentity | undefined {
 	return build((key) => env[`LOOM_${key.toUpperCase()}`]);
+}
+
+/** The identity a subagent's own session carries: the harness, never the parent's
+ * agent, since the subagent is not that agent. */
+export function subagentIdentity(identity: SessionIdentity | undefined): SessionIdentity | undefined {
+	return identity?.harness ? { harness: identity.harness } : undefined;
+}
+
+/** Every field through the credential redactor, so a token declared by mistake is
+ * scrubbed on every path that sends the identity. */
+export function redactIdentity(identity: SessionIdentity | undefined, redact: (text: string) => string): SessionIdentity | undefined {
+	if (!identity) return undefined;
+	const out: SessionIdentity = {};
+	if (identity.harness) {
+		const { name, version } = identity.harness;
+		out.harness = version === undefined ? { name: redact(name) } : { name: redact(name), version: redact(version) };
+	}
+	if (identity.agent) {
+		const { id, name, role } = identity.agent;
+		out.agent = role === undefined ? { id: redact(id), name: redact(name) } : { id: redact(id), name: redact(name), role: redact(role) };
+	}
+	return out;
 }
 
 /** The stored form: canonical JSON, so an unchanged identity compares equal. */

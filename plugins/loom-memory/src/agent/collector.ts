@@ -1,7 +1,7 @@
 import { openSync, closeSync, fstatSync, readSync } from "node:fs";
 import { digest } from "./config.js";
 import { Store, tailHash, type Episode, type Source } from "./store.js";
-import { decodeIdentity } from "./session-identity.js";
+import { decodeIdentity, redactIdentity } from "./session-identity.js";
 
 const READ_BYTES = 1_048_576;
 const MAX_RECORD_BYTES = 16_777_216;
@@ -97,7 +97,7 @@ export function appendRecord(store: Store, source: Source, original: string, off
 		if (end < raw.length && /[\uD800-\uDBFF]/.test(raw[end - 1]!)) end--;
 		parts.push(raw.slice(start, end)); start = end;
 	}
-	const identity = decodeIdentity(source.session_identity);
+	const identity = redactIdentity(decodeIdentity(source.session_identity), (text) => store.redactor().text(text));
 	const timestamp = typeof record.timestamp === "string" && Number.isFinite(Date.parse(record.timestamp))
 		? { created_at: new Date(record.timestamp).toISOString() } : {};
 	for (const [index, part] of parts.entries()) {
