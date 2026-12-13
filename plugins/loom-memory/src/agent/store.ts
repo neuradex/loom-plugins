@@ -183,10 +183,15 @@ export class Store {
 		this.db.prepare("UPDATE sources SET client_context=? WHERE id=?").run(context, source.id);
 		return { ...source, client_context: context };
 	}
-	/** The latest declared identity wins (a renamed bot is named anew); a hook that
-	 * declares none leaves the stored one. */
+	/** A source's identity is fixed by its first valid declaration. A later hook that
+	 * declares nothing, part of it, or something else leaves it as it is; a different
+	 * value is noted on stderr (never on stdout, which carries hook output). */
 	private identify(source: Source, identity?: string | null): Source {
 		if (!identity || source.session_identity === identity) return source;
+		if (source.session_identity) {
+			process.stderr.write("loom-memory: this session already declared its agent; a different declaration was ignored.\n");
+			return source;
+		}
 		this.db.prepare("UPDATE sources SET session_identity=? WHERE id=?").run(identity, source.id);
 		return { ...source, session_identity: identity };
 	}

@@ -107,12 +107,57 @@ describe("session identity capture", () => {
 		expect(right.metadata.session_identity).toEqual(BOT_IDENTITY);
 		expect(right.idempotency_key).toBe(left.idempotency_key);
 	});
-	it("names a renamed agent anew, and keeps the identity when a later hook declares none", () => {
+	it("fixes a source's identity at its first declaration: later, partial or empty declarations leave it", () => {
 		const { store, path } = fixture();
+		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 		const renamed = { ...BOT_IDENTITY, agent: { ...BOT_IDENTITY.agent, name: "Loom Bmax 2" } };
+		expect(decodeIdentity(store.source("s", path).session_identity)).toBeUndefined();
 		store.source("s", path, undefined, encodeIdentity(BOT_IDENTITY));
-		expect(decodeIdentity(store.source("s", path, undefined, encodeIdentity(renamed)).session_identity)).toEqual(renamed);
-		expect(decodeIdentity(store.source("s", path).session_identity)).toEqual(renamed);
+		expect(stderr).not.toHaveBeenCalled();
+		for (const later of [encodeIdentity(renamed), encodeIdentity({ harness: { name: "orca" } }), null, undefined]) {
+			expect(decodeIdentity(store.source("s", path, undefined, later).session_identity)).toEqual(BOT_IDENTITY);
+		}
+		expect(stderr).toHaveBeenCalledTimes(2);
+		expect(String(stderr.mock.calls[0]![0])).not.toContain("Loom Bmax");
+	});
+	it("keeps the identity of queued episodes and of session-end when a later hook declares another", async () => {
+		const { store, path, dir } = fixture();
+		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		loomEnv(BOT);
+		writeFileSync(path, '{"type":"user","content":"a"}\n');
+		captureHook(store, { session_id: "s", cwd: dir, transcript_path: path, hook_event_name: "UserPromptSubmit" });
+		loomEnv({ ...BOT, LOOM_AGENT_NAME: "Renamed" });
+		writeFileSync(path, '{"type":"user","content":"a"}\n{"type":"user","content":"b"}\n');
+		captureHook(store, { session_id: "s", cwd: dir, transcript_path: path, hook_event_name: "Stop" });
+		store.markEnded("s");
+		const requests: Array<{ path: string; body: any }> = []; await drain(store, successful(requests), true);
+		expect(requests[0]!.body.episodes.map((episode: any) => episode.metadata.session_identity)).toEqual([BOT_IDENTITY, BOT_IDENTITY]);
+		expect(requests[1]!.body.session_identity).toEqual(BOT_IDENTITY);
+	});
+	it("gives a subagent only the harness, at its own first hook, whatever its parent declares later", () => {
+		const { store, path, dir } = fixture();
+		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		const child = join(dir, "agent.jsonl"); writeFileSync(child, '{"type":"user","content":"sub"}\n');
+		const stop = { session_id: "s", cwd: dir, transcript_path: path, hook_event_name: "SubagentStop", agent_id: "x", agent_transcript_path: child };
+		loomEnv(BOT); captureHook(store, stop);
+		loomEnv({ LOOM_HARNESS: "other", LOOM_AGENT_ID: "w1", LOOM_AGENT_NAME: "Worker" }); captureHook(store, stop);
+		const identities = Object.fromEntries(store.sources().map((source) => [source.session, decodeIdentity(source.session_identity)]));
+		expect(identities).toEqual({ s: BOT_IDENTITY, "s:agent:x": { harness: BOT_IDENTITY.harness } });
+	});
+	it("opens a store written before the identity columns and declares on its existing sources", async () => {
+		const { store, path, dir } = fixture();
+		const source = store.source("s", path);
+		store.db.exec("ALTER TABLE sources DROP COLUMN session_identity; ALTER TABLE segments DROP COLUMN session_identity");
+		const reopened = new Store(dir, validateConfig({ token: "test-token", url: "http://127.0.0.1:9999" }));
+		cleanup.push(() => reopened.close());
+		expect(reopened.sources()[0]!.session_identity).toBeNull();
+		loomEnv(BOT);
+		writeFileSync(path, '{"type":"user","content":"a"}\n');
+		captureHook(reopened, { session_id: "s", cwd: dir, transcript_path: path, hook_event_name: "Stop" });
+		reopened.markEnded("s");
+		const requests: Array<{ path: string; body: any }> = []; await drain(reopened, successful(requests), true);
+		expect(requests[0]!.body.episodes[0].metadata.session_identity).toEqual(BOT_IDENTITY);
+		expect(requests[1]!.body).toMatchObject({ session_id: source.segment, session_identity: BOT_IDENTITY });
 	});
 });
 
@@ -198,8 +243,15 @@ describe("session identity delivery", () => {
 		const a = (await runtime.routing.select({ session: "switch", cwd: home })).store;
 		const output = await handleHook(a, { session_id: "switch", cwd: home, transcript_path: transcript, hook_event_name: "UserPromptSubmit", prompt: "q" }, recall);
 		const receipt = ((output.hookSpecificOutput as any).additionalContext as string).match(/Receipt: ([\w-]+)/)![1]!;
+		const child = join(home, "agent.jsonl"); writeFileSync(child, '{"type":"user","content":"sub"}\n');
+		captureHook(a, { session_id: "switch", cwd: home, transcript_path: transcript, hook_event_name: "SubagentStop", agent_id: "x", agent_transcript_path: child });
+		const childSource = a.sources().find((source) => source.session === "switch:agent:x")!;
+		expect(a.db.prepare("SELECT closed FROM segments WHERE source=?").get(childSource.id)?.closed).toBe(0);
 		await runtime.routing.switchGraph({ receipt }, "acme/b");
+		// The subagent's source ends with the old graph, where its episodes are.
+		expect(a.db.prepare("SELECT closed FROM segments WHERE source=?").all(childSource.id).map((row) => row.closed)).toEqual([1]);
 		const b = (await runtime.routing.select({ session: "switch" })).store;
+		expect(b.sources().some((source) => source.session === "switch:agent:x")).toBe(false);
 		expect(decodeIdentity(b.sources().find((source) => source.session === "switch")?.session_identity)).toEqual(BOT_IDENTITY);
 	});
 });
