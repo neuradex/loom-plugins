@@ -188,11 +188,16 @@ export function createMemoryClient(baseUrl: string, options: MemoryClientOptions
 		} catch (err) {
 			// 네트워크·타임아웃은 **거절이 아니다.** 둘을 같은 코드로 뭉개면 클라이언트가
 			// "권한 없음"과 "서버에 못 닿음"을 구분하지 못한다 (0025 의 교훈과 같은 축).
-			const message = err instanceof Error ? err.message : String(err);
-			throw new MemoryApiError(503, "memory_unreachable", message);
+			throw transportError(err);
 		}
 
-		const text = await res.text();
+		// The deadline also covers the body: a 200 whose JSON stalls aborts here.
+		let text: string;
+		try {
+			text = await res.text();
+		} catch (err) {
+			throw transportError(err);
+		}
 		const parsed: unknown = text ? safeJson(text) : null;
 
 		if (!res.ok) {
@@ -215,6 +220,15 @@ export function createMemoryClient(baseUrl: string, options: MemoryClientOptions
 		session: (auth, body) => call(auth, "/retrieve/session", { method: "POST", body: JSON.stringify(body) }),
 		topicSources: (auth, body) => call(auth, "/retrieve/topic-sources", { method: "POST", body: JSON.stringify(body) }),
 	};
+}
+
+/** A deadline is not a refused connection: `memory_timeout` means the request may
+ * have reached the service (a write may have committed), `memory_unreachable` that the
+ * connection failed (refused, DNS, reset). Both keep 503, so neither reads as auth. */
+function transportError(err: unknown): MemoryApiError {
+	const message = err instanceof Error ? err.message : String(err);
+	const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+	return new MemoryApiError(503, timedOut ? "memory_timeout" : "memory_unreachable", message);
 }
 
 function safeJson(text: string): unknown {

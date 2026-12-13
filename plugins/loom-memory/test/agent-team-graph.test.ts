@@ -84,23 +84,62 @@ it("a member switches to the team graph by organization name, end to end through
 	expect(resolveProject(home).graph).toBeNull();
 });
 
-it("memory_status in a cwd whose sessions went to two graphs still reports every graph and says why it could not choose", async () => {
-	// Production (bmax, 2026-12-13): a bot directory had sessions captured to personal before
+describe("a directory whose sessions went to two graphs", () => {
+	// Production (bmax, 2026-12-13): bot directories had sessions captured to personal before
 	// .loom.yml pinned the team graph. With recall down no receipt exists, and status answered
-	// only "temporarily unavailable", hiding both the reason and the per-graph recall state.
-	const home = scratch(); await saveConfig({ token: "fixture", url: "http://127.0.0.1:9" }, home);
-	const runtime = createRuntime(home, (async () => Response.json({ ok: true })) as typeof fetch); cleanup.push(() => runtime.close());
-	const base = await runtime.routing.base();
-	const insert = base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)");
-	insert.run("before-pin", home, null, null);
-	insert.run("after-pin", home, join(home, ".loom.yml"), "neuradex");
-	const [a, b] = InMemoryTransport.createLinkedPair(); const client = new Client({ name: "status", version: "1" });
-	await runtime.server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+	// only "temporarily unavailable", hiding the reason and each graph's recall state.
+	async function mixed(oauth?: Record<string, unknown>) {
+		const home = scratch();
+		await saveConfig({ token: "fixture", url: "http://127.0.0.1:9", ...(oauth ? { userId: "11111111-1111-4111-8111-111111111111", oauth } : {}) }, home);
+		writeFileSync(join(home, ".loom.yml"), "graph: neuradex\n");
+		const runtime = createRuntime(home, (async () => Response.json({ ok: true })) as typeof fetch); cleanup.push(() => runtime.close());
+		const base = await runtime.routing.base();
+		const insert = base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)");
+		insert.run("before-pin", home, null, null);
+		insert.run("after-pin", home, join(home, ".loom.yml"), "neuradex");
+		const team = (await runtime.routing.all()).find(store => store.config.graph === "neuradex")!;
+		base.set("recall", { status: "ok", failures: 0, lastSuccessAt: 1 });
+		team.set("recall", { status: "unavailable", failures: 7, lastError: { kind: "timeout" } });
+		const [a, b] = InMemoryTransport.createLinkedPair(); const client = new Client({ name: "status", version: "1" });
+		await runtime.server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+		const call = async (name: string, args: Record<string, unknown>) => {
+			const result = await client.callTool({ name, arguments: args });
+			return { isError: result.isError, body: JSON.parse((result.content as Array<{ text: string }>)[0]!.text) };
+		};
+		return { home, call };
+	}
 
-	const result = await client.callTool({ name: "memory_status", arguments: { cwd: home } });
-	expect(result.isError).toBeUndefined();
-	const status = JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
-	expect(status.graph).toBeNull();
-	expect(status.selection.error).toContain("Multiple Loom session graphs exist here");
-	expect(status.graphs.map((g: { graph: string }) => g.graph).sort()).toEqual(["neuradex", "personal"]);
+	it("memory_status shows each graph's own recall, the pin, and why none was chosen, with nothing at the top level", async () => {
+		const { home, call } = await mixed();
+		const { isError, body } = await call("memory_status", { cwd: home });
+		expect(isError).toBeUndefined();
+		expect(body.graph).toBeNull();
+		expect(body.recall).toBeUndefined();
+		expect(body.queue).toBeUndefined();
+		expect(body.project).toMatchObject({ file: join(home, ".loom.yml"), graph: "neuradex" });
+		expect(body.selection.graphs).toEqual(["neuradex", "personal"]);
+		expect(body.selection.error).toContain("more than one graph (neuradex, personal)");
+		const byGraph = Object.fromEntries(body.graphs.map((g: { graph: string; recall: unknown }) => [g.graph, g.recall]));
+		expect(byGraph.personal).toMatchObject({ status: "ok" });
+		expect(byGraph.neuradex).toMatchObject({ status: "unavailable", failures: 7 });
+	});
+	it("keeps the selection and graphs when the account must reconnect", async () => {
+		const { home, call } = await mixed({ refreshToken: "r", expiresAt: Date.now() + 3_600_000, needsReconnect: true });
+		const { body } = await call("memory_status", { cwd: home });
+		expect(body.connection).toBe("authentication_required");
+		expect(body.selection.graphs).toEqual(["neuradex", "personal"]);
+		expect(body.graphs).toHaveLength(2);
+	});
+	it("an unknown receipt is reported as such, not as a fallback status", async () => {
+		const { call } = await mixed();
+		const { isError, body } = await call("memory_status", { receipt: "00000000-0000-4000-8000-000000000000" });
+		expect(isError).toBe(true);
+		expect(body.error).toContain("receipt was not found");
+	});
+	it("prepare_bug_report without scope still says which input is missing", async () => {
+		const { call } = await mixed();
+		const { isError, body } = await call("prepare_bug_report", { title: "t", body: "b" });
+		expect(isError).toBe(true);
+		expect(body.error).toContain("Pass the current Loom receipt or an absolute project cwd");
+	});
 });

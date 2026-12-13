@@ -34406,6 +34406,14 @@ import { join as join8 } from "node:path";
 import { randomUUID as randomUUID7 } from "node:crypto";
 import { existsSync as existsSync3, statSync as statSync5 } from "node:fs";
 var RoutingError = class extends Error {
+  /** ambiguous_cwd: the cwd's sessions went to more than one graph (`graphs`, `project`). */
+  constructor(message2, kind, detail = {}) {
+    super(message2);
+    this.kind = kind;
+    this.detail = detail;
+  }
+  kind;
+  detail;
   name = "RoutingError";
 };
 var Routing = class {
@@ -34446,7 +34454,7 @@ var Routing = class {
           return { store, project: project ? { ...project, graph: store.config.graph ?? null } : void 0 };
         }
       }
-      throw new RoutingError("This Loom receipt was not found in the current account.");
+      throw new RoutingError("This Loom receipt was not found in the current account.", "receipt_not_found");
     }
     if (scope.session) {
       const project = base.transaction(() => {
@@ -34469,12 +34477,16 @@ var Routing = class {
       const project = resolveProject(scope.cwd);
       const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=?").all(project.cwd);
       const graphs2 = new Set(bindings.map((binding) => binding.graph));
-      if (graphs2.size > 1) throw new RoutingError("Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.");
+      if (graphs2.size > 1) throw new RoutingError(
+        "Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.",
+        "ambiguous_cwd",
+        { project, graphs: [...graphs2].map((graph) => graph ?? "personal").sort() }
+      );
       if (bindings[0]) project.graph = bindings[0].graph;
       return { store: this.open({ ...base.config, graph: bindings[0] || project.file ? project.graph ?? void 0 : base.config.graph }), project };
     }
     if ((await this.all()).some((store) => store !== base)) {
-      throw new RoutingError("Pass the current Loom receipt or an absolute project cwd so the tool uses the correct .loom.yml graph.");
+      throw new RoutingError("Pass the current Loom receipt or an absolute project cwd so the tool uses the correct .loom.yml graph.", "scope_required");
     }
     return { store: base };
   }
@@ -42531,10 +42543,14 @@ function createMemoryClient(baseUrl, options = {}) {
         signal: AbortSignal.timeout(timeoutMs)
       });
     } catch (err) {
-      const message2 = err instanceof Error ? err.message : String(err);
-      throw new MemoryApiError(503, "memory_unreachable", message2);
+      throw transportError(err);
     }
-    const text = await res.text();
+    let text;
+    try {
+      text = await res.text();
+    } catch (err) {
+      throw transportError(err);
+    }
     const parsed = text ? safeJson(text) : null;
     if (!res.ok) {
       const code = parsed && typeof parsed === "object" && typeof parsed.error === "string" ? parsed.error : `http_${res.status}`;
@@ -42553,12 +42569,36 @@ function createMemoryClient(baseUrl, options = {}) {
     topicSources: (auth, body) => call(auth, "/retrieve/topic-sources", { method: "POST", body: JSON.stringify(body) })
   };
 }
+function transportError(err) {
+  const message2 = err instanceof Error ? err.message : String(err);
+  const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+  return new MemoryApiError(503, timedOut ? "memory_timeout" : "memory_unreachable", message2);
+}
 function safeJson(text) {
   try {
     return JSON.parse(text);
   } catch {
     return { error: "non_json_response", body: text.slice(0, 200) };
   }
+}
+
+// plugins/loom-memory/src/agent/failure.ts
+var TOOL_DEADLINE_MS = 25e3;
+var ToolDeadlineError = class extends Error {
+  name = "ToolDeadlineError";
+};
+var WRITE_AMBIGUOUS = "The save may still have completed: search for it before saving again.";
+function memoryFailureMessage(error51, write = false) {
+  let message2;
+  if (error51 instanceof ToolDeadlineError) {
+    message2 = `Loom did not finish this request within ${TOOL_DEADLINE_MS / 1e3} s (sign-in and the memory service included). The local worker is still running.`;
+  } else if (error51 instanceof MemoryApiError && error51.code === "memory_timeout") {
+    message2 = "The Loom memory service did not answer in time.";
+  } else if (error51 instanceof MemoryApiError && error51.code === "memory_unreachable") {
+    message2 = "The Loom memory service could not be reached (the connection failed: network, DNS or refused).";
+  }
+  if (!message2) return void 0;
+  return write ? `${message2} ${WRITE_AMBIGUOUS}` : `${message2} Retry later; memory_status shows whether recall is failing too.`;
 }
 
 // plugins/loom-memory/src/agent/bug-report.ts
@@ -42647,7 +42687,7 @@ function registerBugReportTools(server, getStore, fetcher = fetch) {
     try {
       return json2(await fn(await getStore(scope)));
     } catch (error51) {
-      return json2({ error: error51 instanceof Error && error51.name === "Error" ? error51.message : "Bug report preparation failed. Check memory_status and retry preparation." }, true);
+      return json2({ error: error51 instanceof Error && (error51.name === "Error" || error51 instanceof RoutingError) ? error51.message : "Bug report preparation failed. Check memory_status and retry preparation." }, true);
     }
   };
   server.registerTool("prepare_bug_report", {
@@ -42837,6 +42877,8 @@ var SESSION_NOT_FOUND_CODES = /* @__PURE__ */ new Set(["ref_not_found", "ref_has
 var SERVER_TOO_OLD = "This Loom server is too old for read_session: it has no /retrieve/session or /retrieve/topic-sources endpoint (added in nd-cloud #608). Read single utterances with memory_read instead.";
 function explain(error51) {
   if (!(error51 instanceof MemoryApiError)) return error51 instanceof Error ? error51 : new Error(String(error51));
+  const failure = memoryFailureMessage(error51);
+  if (failure) return new Error(failure);
   if (error51.status === 404 && !SESSION_NOT_FOUND_CODES.has(error51.code)) return new Error(SERVER_TOO_OLD);
   const detail = error51.detail?.detail;
   if (error51.code === "read_timeout") return new Error("The session read hit the memory service's deadline (read_timeout). Retry, or ask for a smaller limit.");
@@ -42918,22 +42960,32 @@ function expose(store, id, refs) {
   });
 }
 var HEARTBEAT_META = "loom-memory/heartbeat";
-var TOOL_HTTP_TIMEOUT_MS = 15e3;
-var UNREACHABLE = `The Loom memory service did not answer within ${TOOL_HTTP_TIMEOUT_MS / 1e3} s. This is a delay on the Loom server, not on this machine; capture continues and saved experience is retained. Retry later.`;
-function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
+function createAgentServer(source, fetcher = fetch, status2, notSignedIn, options = {}) {
+  const deadlineMs = options.toolDeadlineMs ?? TOOL_DEADLINE_MS;
   const server = new McpServer({ name: "loom-memory", version: "0.4.6" }, { instructions: SERVER_INSTRUCTIONS });
   const getStore = async (scope) => typeof source === "function" ? source(scope) : source;
   registerBugReportTools(server, getStore, fetcher);
-  const memoryFor = (store) => createMemoryClient(store.config.url, { fetch: fetcher, timeoutMs: TOOL_HTTP_TIMEOUT_MS });
+  const memoryFor = (store) => createMemoryClient(store.config.url, { fetch: fetcher });
   const authFor = async (store) => ({ token: await accessToken(store.home, store.config, fetcher), graph: store.config.graph });
   const json2 = (value2) => ({ content: [{ type: "text", text: JSON.stringify(value2) }] });
-  const run = async (fn, scope = {}) => {
+  const run = async (fn, scope = {}, write = false) => {
+    const controller = new AbortController();
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new ToolDeadlineError());
+      }, deadlineMs);
+    });
     try {
-      return json2(await fn(await getStore(scope)));
+      return json2(await Promise.race([(async () => fn(await getStore(scope), controller.signal))(), deadline]));
     } catch (error51) {
       if (error51 instanceof NotConnectedError && notSignedIn) return { ...json2({ error: await notSignedIn().catch(() => error51.message) }), isError: true };
-      if (error51 instanceof MemoryApiError && error51.code === "memory_unreachable") return { ...json2({ error: UNREACHABLE }), isError: true };
+      const failure = memoryFailureMessage(error51, write);
+      if (failure) return { ...json2({ error: failure }), isError: true };
       return { ...json2({ error: error51 instanceof Error && !["ZodError", "SyntaxError"].includes(error51.name) ? error51.message : "Invalid Loom configuration or response." }), isError: true };
+    } finally {
+      clearTimeout(timer);
     }
   };
   server.registerTool("memory_search", {
@@ -42946,9 +42998,10 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
       types: external_exports.array(external_exports.enum(["knowledge", "topic", "episode"])).min(1).optional().describe("Restrict result kinds. Default: all three.")
     },
     annotations: { readOnlyHint: true }
-  }, async ({ query, receipt, cwd, limit, types }) => run(async (store) => {
+  }, async ({ query, receipt, cwd, limit, types }) => run(async (store, signal) => {
     if (receipt) active(store, receipt);
     const result = await memoryFor(store).query(await authFor(store), { text: query, limit, types });
+    signal.throwIfAborted();
     expose(store, receipt, result.results.map((hit) => hit.ref));
     return result.results.some((hit) => hit.type === "episode" || hit.ref.startsWith("ep:")) ? { ...result, next: "ep: results are single utterances. read_session with ref: <ep ref> reads the meeting or conversation around one in order." } : result;
   }, { receipt, cwd }));
@@ -42956,9 +43009,10 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
     description: "Read exact stored evidence using refs returned by recall or memory_search. An episode carries its session_id when it has one; read_session reads that session in order.",
     inputSchema: { refs: external_exports.array(ref).min(1).max(5), receipt: receiptArg, cwd: cwdArg },
     annotations: { readOnlyHint: true }
-  }, async ({ refs, receipt, cwd }) => run(async (store) => {
+  }, async ({ refs, receipt, cwd }) => run(async (store, signal) => {
     if (receipt) active(store, receipt);
     const result = await memoryFor(store).read(await authFor(store), { refs, max_chars_per_item: 8e3 });
+    signal.throwIfAborted();
     expose(store, receipt, result.results.map((hit) => hit.ref));
     return result;
   }, { receipt, cwd }));
@@ -42976,9 +43030,10 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
       cwd: cwdArg
     },
     annotations: { readOnlyHint: true }
-  }, async ({ receipt, cwd, ...args }) => run(async (store) => {
+  }, async ({ receipt, cwd, ...args }) => run(async (store, signal) => {
     if (receipt) active(store, receipt);
     const result = await readSession(memoryFor(store), await authFor(store), args);
+    signal.throwIfAborted();
     if (args.ref) expose(store, receipt, [args.ref]);
     return result;
   }, { receipt, cwd }));
@@ -42986,7 +43041,7 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
     description: "Save a durable fact the user explicitly wants remembered. Search first. This writes user-sourced knowledge; do not use it for your own guesses. Experiences are captured automatically.",
     inputSchema: { content: external_exports.string().min(1), title: external_exports.string().optional(), receipt: receiptArg, cwd: cwdArg },
     annotations: { readOnlyHint: false, destructiveHint: false }
-  }, async ({ content, title, receipt, cwd }) => run(async (store) => memoryFor(store).remember(await authFor(store), { content, title }), { receipt, cwd }));
+  }, async ({ content, title, receipt, cwd }) => run(async (store) => memoryFor(store).remember(await authFor(store), { content, title }), { receipt, cwd }, true));
   server.registerTool("report_memory_use", {
     description: "Report the complete set of offered memories actually used on this turn, just before finishing. Empty means explicitly none. Only a completed turn sends feedback; a missing report stays unknown.",
     inputSchema: { receipt: external_exports.string().uuid(), picked: external_exports.array(ref).max(64) },
@@ -43008,7 +43063,8 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
     if (!status2) return run((store) => store.status());
     try {
       return json2(await status2({ receipt, cwd }, { startLogin: extra._meta?.[HEARTBEAT_META] !== true }));
-    } catch {
+    } catch (error51) {
+      if (error51 instanceof RoutingError) return { ...json2({ error: error51.message }), isError: true };
       return { ...json2({ error: "Loom status is temporarily unavailable. Existing queues are retained." }), isError: true };
     }
   });
@@ -43583,14 +43639,14 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
   async function status2(scope = {}, statusOptions = {}) {
     const start = statusOptions.startLogin ?? true;
     try {
-      let selection;
-      let selected = { store: await routing.base(), project: void 0 };
+      const base = await routing.base();
+      let selected = { store: base, project: void 0 };
       if (scope.cwd || scope.receipt) {
         try {
           selected = await routing.select(scope);
         } catch (error51) {
-          if (!(error51 instanceof RoutingError)) throw error51;
-          selection = { error: error51.message };
+          if (!(error51 instanceof RoutingError) || error51.kind !== "ambiguous_cwd") throw error51;
+          return ambiguous(base, error51, start);
         }
       }
       const current = selected.store;
@@ -43599,17 +43655,30 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
         ...current.status(),
         ...readSettings(home, selected.project?.file),
         project: selected.project,
-        pendingSwitches: (await routing.base()).db.prepare("SELECT session FROM graph_switches").all(),
+        pendingSwitches: base.db.prepare("SELECT session FROM graph_switches").all(),
         graphs: (await routing.all()).map((store) => ({ graph: store.config.graph ?? "personal", ...store.status() })),
         connection: "connected",
         account: current.config.userId,
-        graph: selection ? null : current.config.graph ?? "personal",
-        ...selection ? { selection } : {}
+        graph: current.config.graph ?? "personal"
       };
     } catch (error51) {
       if (error51 instanceof NotConnectedError) return { connection: "authentication_required", capture: false, ...await signIn(start) };
       throw error51;
     }
+  }
+  async function ambiguous(base, error51, start) {
+    const graphs2 = error51.detail.graphs ?? [];
+    const selection = { graphs: graphs2, error: `Sessions in this directory were captured to more than one graph (${graphs2.join(", ")}), so status cannot choose one without the current turn's receipt. Each graph's recall and queue are listed under graphs.` };
+    const project = error51.detail.project;
+    const all = (await routing.all()).map((store) => ({ graph: store.config.graph ?? "personal", ...store.status() }));
+    const common = { graph: null, selection, project, graphs: all, account: base.config.userId };
+    if (base.config.oauth?.needsReconnect) return { ...common, connection: "authentication_required", ...await signIn(start) };
+    return {
+      ...readSettings(home, project?.file),
+      ...common,
+      pendingSwitches: base.db.prepare("SELECT session FROM graph_switches").all(),
+      connection: "connected"
+    };
   }
   const server = createAgentServer(getStore, fetcher, status2, notSignedIn);
   registerGraphTools(server, routing, fetcher, notSignedIn);
@@ -44569,8 +44638,9 @@ var StdioClientTransport = class {
 
 // plugins/loom-memory/src/agent/supervisor.ts
 var RECOVERY_MESSAGE = "The Loom worker stopped responding. Its connection is being recovered; saved experience is retained. This operation was not replayed. Before retrying a write, check whether it completed.";
+var SUPERVISOR_REQUEST_TIMEOUT_MS = 3e4;
 function createSupervisedServer(workerPath, options = {}) {
-  const timeout = options.requestTimeoutMs ?? 3e4;
+  const timeout = options.requestTimeoutMs ?? SUPERVISOR_REQUEST_TIMEOUT_MS;
   const healthTimeout = options.healthTimeoutMs ?? 15e3;
   const server = new Server({ name: "loom-memory", version: "0.4.6" }, {
     capabilities: { tools: {} },

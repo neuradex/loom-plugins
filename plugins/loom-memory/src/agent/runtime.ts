@@ -53,25 +53,38 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 	async function status(scope: Scope = {}, statusOptions: { startLogin?: boolean } = {}): Promise<unknown> {
 		const start = statusOptions.startLogin ?? true;
 		try {
-			let selection: { error: string } | undefined;
-			let selected: Awaited<ReturnType<Routing["select"]>> = { store: await routing.base(), project: undefined };
+			const base = await routing.base();
+			let selected: Awaited<ReturnType<Routing["select"]>> = { store: base, project: undefined };
 			if (scope.cwd || scope.receipt) {
-				// A cwd whose sessions went to more than one graph cannot pick one, and with
-				// recall down there is no receipt to pass. Status must still show every
-				// graph's recall and queue, and say why it could not choose.
 				try { selected = await routing.select(scope); }
-				catch (error) { if (!(error instanceof RoutingError)) throw error; selection = { error: error.message }; }
+				catch (error) {
+					if (!(error instanceof RoutingError) || error.kind !== "ambiguous_cwd") throw error;
+					return ambiguous(base, error, start);
+				}
 			}
 			const current = selected.store;
 			if (current.config.oauth?.needsReconnect) return { ...current.status(), connection: "authentication_required", ...await signIn(start) };
 			return { ...current.status(), ...readSettings(home, selected.project?.file), project: selected.project,
-				pendingSwitches: (await routing.base()).db.prepare("SELECT session FROM graph_switches").all(),
-				graphs: (await routing.all()).map(store => ({ graph: store.config.graph ?? "personal", ...store.status() })), connection: "connected", account: current.config.userId,
-				graph: selection ? null : current.config.graph ?? "personal", ...(selection ? { selection } : {}) };
+				pendingSwitches: base.db.prepare("SELECT session FROM graph_switches").all(),
+				graphs: (await routing.all()).map(store => ({ graph: store.config.graph ?? "personal", ...store.status() })), connection: "connected", account: current.config.userId, graph: current.config.graph ?? "personal" };
 		} catch (error) {
 			if (error instanceof NotConnectedError) return { connection: "authentication_required", capture: false, ...await signIn(start) };
 			throw error;
 		}
+	}
+	/** A cwd whose sessions went to more than one graph, asked about without a receipt
+	 * (none exists when recall failed). No single graph's recall or queue is this
+	 * directory's, so none is shown at the top level: each is under `graphs`, and
+	 * `selection` names the graphs this directory's sessions use and why none was chosen. */
+	async function ambiguous(base: Store, error: RoutingError, start: boolean): Promise<unknown> {
+		const graphs = error.detail.graphs ?? [];
+		const selection = { graphs, error: `Sessions in this directory were captured to more than one graph (${graphs.join(", ")}), so status cannot choose one without the current turn's receipt. Each graph's recall and queue are listed under graphs.` };
+		const project = error.detail.project;
+		const all = (await routing.all()).map(store => ({ graph: store.config.graph ?? "personal", ...store.status() }));
+		const common = { graph: null, selection, project, graphs: all, account: base.config.userId };
+		if (base.config.oauth?.needsReconnect) return { ...common, connection: "authentication_required", ...await signIn(start) };
+		return { ...readSettings(home, project?.file), ...common,
+			pendingSwitches: base.db.prepare("SELECT session FROM graph_switches").all(), connection: "connected" };
 	}
 	const server = createAgentServer(getStore, fetcher, status, notSignedIn);
 	registerGraphTools(server, routing, fetcher, notSignedIn);

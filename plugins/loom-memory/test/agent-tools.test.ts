@@ -7,7 +7,9 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Store } from "../src/agent/store.js";
 import { validateConfig } from "../src/agent/config.js";
 import { handleHook } from "../src/agent/hooks.js";
-import { createAgentServer, deliverUsage, TOOL_HTTP_TIMEOUT_MS } from "../src/agent/server.js";
+import { createAgentServer, deliverUsage } from "../src/agent/server.js";
+import { TOOL_DEADLINE_MS } from "../src/agent/failure.js";
+import { SUPERVISOR_REQUEST_TIMEOUT_MS } from "../src/agent/supervisor.js";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
@@ -143,21 +145,79 @@ describe("hook/MCP feedback loop", () => {
 	});
 });
 
-describe("a slow memory service", () => {
-	it("is reported by the tool before the supervisor's 30 s deadline would kill the worker", async () => {
-		// Production (2026-12-13): /retrieve/query hung server-side. Both deadlines were 30 s,
-		// so the supervisor won and the agent read "The Loom worker stopped responding".
-		expect(TOOL_HTTP_TIMEOUT_MS).toBeLessThanOrEqual(15_000);
+describe("when Loom does not answer", () => {
+	// Production (2026-12-13): /retrieve/query hung server-side. The HTTP deadline equalled the
+	// supervisor's, so the supervisor killed the worker and the agent read "The Loom worker
+	// stopped responding". Each failure now gets wording that claims only what it shows.
+	async function slow(fetcher: typeof fetch, toolDeadlineMs = 300) {
 		const home = mkdtempSync(join(tmpdir(), "loom-slow-test-")); cleanup.push(() => rmSync(home, { force: true, recursive: true }));
 		const store = new Store(home, validateConfig({ token: "test-token", url: "http://127.0.0.1:9999" })); cleanup.push(() => store.close());
-		let signal: AbortSignal | undefined;
-		const fetcher = (async (_url, init) => { signal = init?.signal ?? undefined; throw new DOMException("The operation was aborted due to timeout", "TimeoutError"); }) as typeof fetch;
 		const [a, b] = InMemoryTransport.createLinkedPair();
-		const server = createAgentServer(store, fetcher); const client = new Client({ name: "test", version: "1" });
+		const server = createAgentServer(store, fetcher, undefined, undefined, { toolDeadlineMs }); const client = new Client({ name: "test", version: "1" });
 		await server.connect(a); await client.connect(b); cleanup.push(() => client.close());
-		const result = await client.callTool({ name: "memory_search", arguments: { query: "anything" } });
-		expect(signal).toBeDefined();
+		const call = async (name: string, args: Record<string, unknown>) => {
+			const started = Date.now();
+			const result = await client.callTool({ name, arguments: args });
+			return { elapsed: Date.now() - started, isError: result.isError, text: JSON.parse((result.content as Array<{ text: string }>)[0]!.text).error as string };
+		};
+		return { call, store };
+	}
+	const hang = (() => new Promise<Response>(() => {})) as typeof fetch;
+
+	it("ends the whole call before the supervisor's deadline would kill the worker", async () => {
+		expect(TOOL_DEADLINE_MS).toBeLessThan(SUPERVISOR_REQUEST_TIMEOUT_MS);
+		const { call } = await slow(hang);
+		const result = await call("memory_search", { query: "anything" });
 		expect(result.isError).toBe(true);
-		expect(JSON.stringify(result.content)).toContain("did not answer within 15 s");
+		expect(result.elapsed).toBeGreaterThanOrEqual(250);
+		expect(result.elapsed).toBeLessThan(5_000);
+		expect(result.text).toContain("did not finish this request within");
+		expect(result.text).not.toContain("stopped responding");
+	});
+	it("covers a topic read's two requests together", async () => {
+		const fetcher = (async (url) => {
+			if (new URL(String(url)).pathname === "/retrieve/topic-sources") {
+				await new Promise(resolve => setTimeout(resolve, 200));
+				return Response.json({ ref: "tp:1", title: "t", episodes: 1, episodes_without_session: 0, sessions_truncated: false,
+					sessions: [{ session_id: "s", episodes: 1, first_ts: "", last_ts: "", first_ref: "ep:1" }] });
+			}
+			return new Promise<Response>(() => {});
+		}) as typeof fetch;
+		const { call } = await slow(fetcher);
+		const result = await call("read_session", { ref: "tp:1" });
+		expect(result.elapsed).toBeLessThan(5_000);
+		expect(result.text).toContain("did not finish this request within");
+	});
+	it("warns that a save which ran out of time may have completed", async () => {
+		const { call } = await slow(hang);
+		const result = await call("remember", { content: "a fact" });
+		expect(result.text).toContain("may still have completed: search for it before saving again");
+		expect(result.text).not.toContain("Retry later");
+	});
+	it("does not call a failed connection a slow server", async () => {
+		const { call } = await slow((async () => { throw new TypeError("fetch failed"); }) as typeof fetch);
+		const result = await call("memory_search", { query: "anything" });
+		expect(result.text).toContain("could not be reached");
+		expect(result.text).not.toMatch(/did not (answer|finish)/);
+	});
+	it("names an HTTP timeout, including one while the body is read", async () => {
+		const timeout = () => new DOMException("The operation was aborted due to timeout", "TimeoutError");
+		const headers = await slow((async () => { throw timeout(); }) as typeof fetch);
+		expect((await headers.call("memory_search", { query: "x" })).text).toContain("did not answer in time");
+		const body = await slow((async () => new Response(new ReadableStream({ start(c) { c.error(timeout()); } }))) as typeof fetch);
+		const result = await body.call("memory_search", { query: "x" });
+		expect(result.text).toContain("did not answer in time");
+		expect(result.text).not.toContain("aborted due to timeout");
+	});
+	it("keeps a topic's sources when its first session times out, with readable wording", async () => {
+		const fetcher = (async (url) => {
+			if (new URL(String(url)).pathname === "/retrieve/topic-sources") return Response.json({ ref: "tp:1", title: "t", episodes: 1, episodes_without_session: 0, sessions_truncated: false,
+				sessions: [{ session_id: "s", episodes: 1, first_ts: "", last_ts: "", first_ref: "ep:1" }] });
+			throw new DOMException("timeout", "TimeoutError");
+		}) as typeof fetch;
+		const { call } = await slow(fetcher, 5_000);
+		const result = await call("read_session", { ref: "tp:1" });
+		expect(result.text).toContain("did not answer in time");
+		expect(result.text).not.toContain("memory 503");
 	});
 });
