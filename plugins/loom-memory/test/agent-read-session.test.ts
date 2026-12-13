@@ -175,10 +175,17 @@ describe("transcript speakers from unexpected values", () => {
 	});
 	it("drops zero-width characters and prints every colon of a labelled speaker as a look-alike", () => {
 		const text = renderTranscript([
-			ep(1, "2026-12-12T10:00:00Z", "Kim:\u200b home\u200c\u200d\u2060\ufeff", "one"),
+			ep(1, "2026-12-12T10:00:00Z", "Kim:\u200b home\u2060\ufeff", "one"),
 			ep(2, "2026-12-12T10:00:01Z", null, "two", { actor_type: "a:b" }),
 		]);
 		expect(text.split("\n")).toEqual(["## 2026-12-12 (UTC)", "[10:00:00 ep:1] Kim： home [participant]: one", "[10:00:01 ep:2] a:b: two"]);
+	});
+	it("keeps joiners, so emoji sequences stay distinct speakers", () => {
+		const text = renderTranscript([
+			ep(1, "2026-12-12T10:00:00Z", "👩\u200d💻", "one"),
+			ep(2, "2026-12-12T10:00:01Z", "👩💻", "two"),
+		]);
+		expect(text.split("\n")).toEqual(["## 2026-12-12 (UTC)", "[10:00:00 ep:1] 👩\u200d💻 [participant]: one", "[10:00:01 ep:2] 👩💻 [participant]: two"]);
 	});
 	it("trims a label as the card does", () => {
 		expect(renderTranscript([ep(1, "2026-12-12T10:00:00Z", " Ann ", "hi")])).toBe("## 2026-12-12 (UTC)\n[10:00:00 ep:1] Ann [participant]: hi");
