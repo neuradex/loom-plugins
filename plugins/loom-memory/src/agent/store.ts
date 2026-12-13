@@ -19,6 +19,8 @@ export interface Source {
 	id: string; session: string; path: string; offset: number; identity: string;
 	segment: string; last_seen: number; ended: number; error: string | null; tail_hash: string; sealed: number;
 	client_context: string | null;
+	/** The session's declared agent and harness (session-identity.ts), as JSON. */
+	session_identity: string | null;
 }
 export interface QueueRow { id: string; body: string; bytes: number; segment: string }
 interface QueuedRow extends QueueRow { seq: number }
@@ -108,6 +110,7 @@ export class Store {
 		`);
 		this.addSourceColumn("sealed", "INTEGER NOT NULL DEFAULT 0");
 		this.addSourceColumn("client_context", "TEXT");
+		this.addSourceColumn("session_identity", "TEXT");
 		this.db.exec("CREATE TABLE IF NOT EXISTS project_graphs (graph TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS graph_switches (session TEXT PRIMARY KEY, value TEXT NOT NULL)");
 
 	}
@@ -138,18 +141,18 @@ export class Store {
 	 * another path for the same file: that path reuses the source and its cursor
 	 * instead of re-reading the file from byte 0. The id scheme is unchanged so that
 	 * existing sources keep their cursors. */
-	source(session: string, path: string, context?: string): Source {
+	source(session: string, path: string, context?: string, identity?: string | null): Source {
 		const id = digest(JSON.stringify([session, path]));
 		return this.transaction(() => {
 			const existing = this.db.prepare("SELECT * FROM sources WHERE id=?").get(id) as unknown as Source | undefined;
-			if (existing && !existing.sealed) return this.tag(existing, context);
+			if (existing && !existing.sealed) return this.identify(this.tag(existing, context), identity);
 			const alias = path ? this.alias(session, id, path) : undefined;
-			if (alias) return this.tag(alias, context);
+			if (alias) return this.identify(this.tag(alias, context), identity);
 			// A source sealed by a graph switch stays sealed.
 			if (existing) return existing;
 			const segment = `agent:${randomUUID()}`;
-			this.db.prepare("INSERT INTO sources(id,session,path,segment,last_seen,client_context) VALUES (?,?,?,?,?,?)")
-				.run(id, session, path, segment, Date.now(), context ?? null);
+			this.db.prepare("INSERT INTO sources(id,session,path,segment,last_seen,client_context,session_identity) VALUES (?,?,?,?,?,?,?)")
+				.run(id, session, path, segment, Date.now(), context ?? null, identity ?? null);
 			this.db.prepare("INSERT INTO segments(id,source) VALUES (?,?)").run(segment, id);
 			return this.db.prepare("SELECT * FROM sources WHERE id=?").get(id) as unknown as Source;
 		});
@@ -177,6 +180,13 @@ export class Store {
 		if (!context || source.client_context) return source;
 		this.db.prepare("UPDATE sources SET client_context=? WHERE id=?").run(context, source.id);
 		return { ...source, client_context: context };
+	}
+	/** The latest declared identity wins (a renamed bot is named anew); a hook that
+	 * declares none leaves the stored one. */
+	private identify(source: Source, identity?: string | null): Source {
+		if (!identity || source.session_identity === identity) return source;
+		this.db.prepare("UPDATE sources SET session_identity=? WHERE id=?").run(identity, source.id);
+		return { ...source, session_identity: identity };
 	}
 	/** Stores written before 0.4.1 can hold two live sources for one transcript file,
 	 * both polled forever and each uploading every line. Keep the furthest cursor that
