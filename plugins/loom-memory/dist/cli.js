@@ -15036,7 +15036,7 @@ var require_cross_spawn = __commonJS({
 import { lstat, mkdir as mkdir2, readFile as readFile2, rename as rename2, rm as rm2, writeFile as writeFile2 } from "node:fs/promises";
 import { chmodSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { join as join2 } from "node:path";
+import { dirname, join as join2 } from "node:path";
 import { randomBytes } from "node:crypto";
 
 // node_modules/jose/dist/webapi/lib/buffer_utils.js
@@ -31326,7 +31326,7 @@ var AuthLockFaultError = class extends Error {
 };
 var AuthLockReleaseError = class extends Error {
   constructor(marked, result = void 0, reason = "busy", guard = "auth.guard") {
-    super(`Loom's authentication lock could not be released (${reason === "busy" ? "another process held its guard busy" : reason === "guard" ? `its guard, ${guard}, could not be opened` : "it could not be checked or removed"})${marked ? "; it is marked released, so the next attempt takes it over at once. Retry shortly." : reason === "guard" ? `; sign-in and token refresh stay unavailable until ${guard} is a file the current user can open, or is removed.` : "; it is reclaimed after 30 s, so retry after that."}`);
+    super(`Loom's authentication lock could not be released (${reason === "busy" ? "another process held its guard busy" : reason === "guard" ? `its guard, ${guard}, could not be opened` : reason === "fault" ? `${lockPath(guard)} is not a lock directory, or could not be moved aside` : "it could not be checked"})${marked ? "; it is marked released, so the next attempt takes it over at once. Retry shortly." : reason === "guard" ? `; sign-in and token refresh stay unavailable until ${guard} is a file the current user can open, or is removed.` : reason === "fault" ? `; the next attempt has to move it aside too and fails the same way, so sign-in and token refresh stay unavailable until ${lockPath(guard)} is removed.` : "; it is reclaimed after 30 s, so retry after that."}`);
     this.marked = marked;
     this.result = result;
     this.reason = reason;
@@ -31338,6 +31338,7 @@ var AuthLockReleaseError = class extends Error {
   guard;
   name = "AuthLockReleaseError";
 };
+var lockPath = (guard) => join2(dirname(guard), "auth.lock");
 function alive(pid) {
   try {
     process.kill(pid, 0);
@@ -31459,7 +31460,7 @@ async function authLock(home, fn, waitMs = 1e4) {
   await release2(result);
   return result;
   async function release2(result2) {
-    let entered = false, settled = false, busy2 = false;
+    let entered = false, settled = false, busy2 = false, fault = false, foreign = false;
     try {
       const done = await guarded(home, async () => {
         entered = true;
@@ -31467,9 +31468,13 @@ async function authLock(home, fn, waitMs = 1e4) {
           if (code(error51) === "ENOENT") return void 0;
           throw error51;
         });
-        if (!info?.isDirectory() || mine !== void 0 && info.ino !== mine) {
+        if (!info || info.isDirectory() && mine !== void 0 && info.ino !== mine) {
           settled = true;
           return;
+        }
+        if (!info.isDirectory()) {
+          fault = foreign = true;
+          throw new AuthLockFaultError(path);
         }
         if (published) {
           const current = await readFile2(join2(path, "owner"), "utf8").catch((error51) => {
@@ -31499,7 +31504,16 @@ async function authLock(home, fn, waitMs = 1e4) {
           return;
         }
         const tomb = `${path}.${randomBytes(8).toString("hex")}.released`;
-        await rename2(path, tomb);
+        try {
+          await rename2(path, tomb);
+        } catch (error51) {
+          if (code(error51) === "ENOENT") {
+            settled = true;
+            return;
+          }
+          fault = true;
+          throw error51;
+        }
         settled = true;
         await rm2(tomb, { recursive: true, force: true }).catch(() => {
         });
@@ -31509,10 +31523,10 @@ async function authLock(home, fn, waitMs = 1e4) {
     } catch {
       if (settled) return;
     }
-    const reason = busy2 ? "busy" : entered ? "check" : "guard";
-    if (published) await writeFile2(marker(path, owner), "", { flag: "wx", mode: 384 }).catch(() => {
+    const reason = busy2 ? "busy" : fault ? "fault" : entered ? "check" : "guard";
+    if (published && !foreign) await writeFile2(marker(path, owner), "", { flag: "wx", mode: 384 }).catch(() => {
     });
-    throw new AuthLockReleaseError(reason !== "guard" && published && await takeover(), result2, reason, join2(home, "auth.guard"));
+    throw new AuthLockReleaseError(reason !== "guard" && !fault && published && await takeover(), result2, reason, join2(home, "auth.guard"));
   }
   async function takeover() {
     const info = await lstat(path).catch(() => void 0);
@@ -33405,7 +33419,7 @@ import { join as join5 } from "node:path";
 // plugins/loom-memory/src/agent/project.ts
 var import_yaml = __toESM(require_dist(), 1);
 import { chmodSync as chmodSync2, closeSync, existsSync, fstatSync, linkSync, lstatSync, openSync, readFileSync as readFileSync2, readlinkSync, statSync as statSync2, symlinkSync, writeFileSync, renameSync, rmSync } from "node:fs";
-import { dirname, isAbsolute, join as join4, resolve as resolve2 } from "node:path";
+import { dirname as dirname2, isAbsolute, join as join4, resolve as resolve2 } from "node:path";
 import { randomUUID as randomUUID3 } from "node:crypto";
 function readProjectFile(file2) {
   try {
@@ -33420,14 +33434,14 @@ function readProjectFile(file2) {
 function resolveProject(cwd) {
   if (!isAbsolute(cwd)) throw new Error("Loom needs an absolute project cwd.");
   const start = resolve2(cwd);
-  for (let dir = start; ; dir = dirname(dir)) {
+  for (let dir = start; ; dir = dirname2(dir)) {
     const file2 = join4(dir, ".loom.yml");
     if (existsSync(file2)) {
       const doc = readProjectFile(file2);
       if (doc.graph != null && typeof doc.graph !== "string") throw new Error("Loom .loom.yml graph must be a string. Capture is paused until it is repaired.");
       return { cwd: start, file: file2, graph: typeof doc.graph === "string" ? doc.graph.trim() || null : null };
     }
-    if (dirname(dir) === dir) return { cwd: start, file: null, graph: null };
+    if (dirname2(dir) === dir) return { cwd: start, file: null, graph: null };
   }
 }
 function writeProjectGraph(file2, graph) {
@@ -33462,6 +33476,40 @@ function holds(path, write) {
     return false;
   }
 }
+function moveAside(file2, aside) {
+  try {
+    writeFileSync(aside, "", { flag: "wx", mode: 384 });
+  } catch {
+    return false;
+  }
+  try {
+    renameSync(file2, aside);
+    return true;
+  } catch {
+    rmSync(aside, { force: true });
+    return false;
+  }
+}
+function putBack(aside, file2) {
+  try {
+    linkSync(aside, file2);
+    rmSync(aside, { force: true });
+    return true;
+  } catch (error51) {
+    if (error51.code === "EEXIST") return true;
+  }
+  try {
+    lstatSync(file2);
+    return true;
+  } catch {
+  }
+  try {
+    renameSync(aside, file2);
+    return true;
+  } catch {
+    return false;
+  }
+}
 function projectFileSnapshot(file2) {
   let before;
   try {
@@ -33478,43 +33526,44 @@ function projectFileSnapshot(file2) {
     },
     undo() {
       if (ours === void 0 || !holds(file2, ours)) return;
+      let previous;
+      if (before.kind === "file") {
+        previous = `${file2}.${randomUUID3()}.previous`;
+        try {
+          writeFileSync(previous, before.bytes, { flag: "wx", mode: before.mode });
+          chmodSync2(previous, before.mode);
+        } catch (error51) {
+          rmSync(previous, { force: true });
+          throw error51;
+        }
+      }
       const aside = `${file2}.${randomUUID3()}.undo`;
-      try {
-        renameSync(file2, aside);
-      } catch {
+      if (!moveAside(file2, aside)) {
+        if (previous) rmSync(previous, { force: true });
         return;
       }
       if (!holds(aside, ours)) {
-        try {
-          linkSync(aside, file2);
-          rmSync(aside, { force: true });
-        } catch {
-        }
+        putBack(aside, file2);
+        if (previous) rmSync(previous, { force: true });
         return;
       }
+      let failure;
       try {
         if (before.kind === "link") symlinkSync(before.target, file2);
-        else if (before.kind === "file") {
-          const temporary = `${file2}.${randomUUID3()}.tmp`;
-          try {
-            writeFileSync(temporary, before.bytes, { flag: "wx", mode: before.mode });
-            chmodSync2(temporary, before.mode);
-            linkSync(temporary, file2);
-          } finally {
-            rmSync(temporary, { force: true });
-          }
-        }
+        else if (previous) linkSync(previous, file2);
       } catch (error51) {
-        if (error51.code !== "EEXIST") {
-          try {
-            linkSync(aside, file2);
-          } catch {
-          }
-          throw error51;
-        }
-      } finally {
-        rmSync(aside, { force: true });
+        if (error51.code !== "EEXIST") failure = error51;
       }
+      if (failure === void 0) {
+        rmSync(aside, { force: true });
+        if (previous) rmSync(previous, { force: true });
+        return;
+      }
+      if (putBack(aside, file2)) {
+        if (previous) rmSync(previous, { force: true });
+        throw failure;
+      }
+      throw new Error(`.loom.yml could not be put back: the switch's write is kept at ${aside}${previous ? `, and the file it replaced at ${previous}` : ""}. Move one of them to ${file2}.`);
     }
   };
 }
@@ -34181,7 +34230,11 @@ async function collectWaiting(store, sourceId, waiting) {
   } catch (error51) {
     if (!read || error51 instanceof WriterBusy) throw error51;
     const message2 = error51 instanceof Error ? error51.message : "Capture failed; cursor retained.";
-    await store.writeTransaction(() => store.db.prepare("UPDATE sources SET error=? WHERE id=?").run(message2, sourceId), waiting).catch((recording) => {
+    waiting();
+    await store.writeTransaction(() => {
+      waiting();
+      store.db.prepare("UPDATE sources SET error=? WHERE id=?").run(message2, sourceId);
+    }, waiting).catch((recording) => {
       if (!(recording instanceof WriterBusy)) throw recording;
     });
     throw error51;

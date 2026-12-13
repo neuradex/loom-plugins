@@ -130,8 +130,10 @@ export function collect(store: Store, sourceId: string): number {
 
 /** As collect(), but no wait for another process's write lock blocks the event loop: the
  * lock is polled, and `waiting` runs before every retry, and inside the transaction before
- * the read and before the commit, and may throw (a deadline) to give up. A failure of the read itself is recorded on the source the same way; giving up while
- * waiting records nothing and surfaces as what `waiting` threw. */
+ * the read and before the commit, and may throw (a deadline) to give up. A failure of the
+ * read itself is recorded on the source the same way, after the same clock check; giving up
+ * while waiting, or a read that fails only after the deadline, records nothing and surfaces
+ * as what `waiting` threw. */
 export async function collectWaiting(store: Store, sourceId: string, waiting: () => void): Promise<number> {
 	let read = false;
 	try {
@@ -149,7 +151,11 @@ export async function collectWaiting(store: Store, sourceId: string, waiting: ()
 	catch (error) {
 		if (!read || error instanceof WriterBusy) throw error;
 		const message = error instanceof Error ? error.message : "Capture failed; cursor retained.";
-		await store.writeTransaction(() => store.db.prepare("UPDATE sources SET error=? WHERE id=?").run(message, sourceId), waiting)
+		// A read that failed only after the deadline records nothing: the clock is checked
+		// before the error is recorded, as before any commit, and what `waiting` threw is
+		// what surfaces.
+		waiting();
+		await store.writeTransaction(() => { waiting(); store.db.prepare("UPDATE sources SET error=? WHERE id=?").run(message, sourceId); }, waiting)
 			.catch((recording: unknown) => { if (!(recording instanceof WriterBusy)) throw recording; });
 		throw error;
 	}

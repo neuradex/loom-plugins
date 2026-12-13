@@ -329,6 +329,34 @@ describe("a release that cannot be completed", () => {
 		expect(await authLock(home, async () => "taken", 1_000)).toBe("taken");
 		expect(Date.now() - began).toBeLessThan(500);
 	});
+	it.skipIf(process.getuid?.() === 0)("does not promise a takeover when its lock cannot be moved aside, and says the next attempt fails the same way", async () => {
+		const home = scratch();
+		writeFileSync(join(home, "auth.guard"), "");
+		cleanup.push(() => chmodSync(home, 0o700));
+		// The data directory turns read-only under the holder: the lock cannot be renamed.
+		const refused = authLock(home, async () => { chmodSync(home, 0o500); return "done"; });
+		await expect(refused).rejects.toBeInstanceOf(AuthLockReleaseError);
+		await expect(refused).rejects.toMatchObject({ marked: false, reason: "fault", result: "done" });
+		await expect(refused).rejects.not.toThrow("at once");
+		await expect(refused).rejects.toThrow("fails the same way");
+		// The next waiter meets the same rename, at once.
+		const began = Date.now();
+		await expect(authLock(home, async () => "taken", 1_000)).rejects.toBeInstanceOf(AuthLockFaultError);
+		expect(Date.now() - began).toBeLessThan(500);
+	});
+	it("reports a file or a symlink found at auth.lock on release as a fault, not as released", async () => {
+		for (const make of [(path: string) => writeFileSync(path, ""), (path: string) => { mkdirSync(`${path}.elsewhere`); symlinkSync(`${path}.elsewhere`, path); }]) {
+			const home = scratch();
+			const lock = join(home, "auth.lock");
+			const refused = authLock(home, async () => { rmSync(lock, { recursive: true }); make(lock); return "done"; });
+			await expect(refused).rejects.toBeInstanceOf(AuthLockReleaseError);
+			await expect(refused).rejects.toMatchObject({ marked: false, reason: "fault", result: "done" });
+			await expect(refused).rejects.not.toThrow("at once");
+			// Nothing was written through a symlink, and the next caller faults on it.
+			if (existsSync(`${lock}.elsewhere`)) expect(readdirSync(`${lock}.elsewhere`)).toEqual([]);
+			await expect(authLock(home, async () => "taken", 200)).rejects.toBeInstanceOf(AuthLockFaultError);
+		}
+	});
 	it("does not call a lock marked when the marker path is taken by something the next waiter cannot use", async () => {
 		const home = scratch();
 		const other = new DatabaseSync(join(home, "auth.guard"));
