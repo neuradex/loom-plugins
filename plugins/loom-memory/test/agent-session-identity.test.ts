@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -283,32 +283,5 @@ describe("session identity delivery", () => {
 		await runtime.routing.switchGraph({ receipt }, "acme/b");
 		const b = (await runtime.routing.select({ session: "switch" })).store;
 		expect(decodeIdentity(b.sources().find((source) => source.session === "switch")?.session_identity)).toEqual(BOT_IDENTITY);
-	});
-	it("moves the session's subagent sources with it: caught up and ended in the old graph, cursor kept in the new one", async () => {
-		const home = scratch(); await saveConfig({ token: "fixture" }, home);
-		writeFileSync(join(home, ".loom.yml"), "graph: acme/a\n");
-		const transcript = join(home, "session.jsonl"); writeFileSync(transcript, '{"type":"user","content":"a"}\n');
-		const child = join(home, "agent.jsonl");
-		writeFileSync(child, Array.from({ length: 501 }, (_, i) => `{"type":"user","content":"sub ${i}"}`).join("\n") + "\n");
-		const recall = (async () => Response.json({ candidate_lines: [], candidates: [] })) as typeof fetch;
-		const runtime = createRuntime(home, recall); cleanup.push(() => runtime.close());
-		loomEnv({});
-		const a = (await runtime.routing.select({ session: "switch", cwd: home })).store;
-		const output = await handleHook(a, { session_id: "switch", cwd: home, transcript_path: transcript, hook_event_name: "UserPromptSubmit", prompt: "q" }, recall);
-		const receipt = ((output.hookSpecificOutput as any).additionalContext as string).match(/Receipt: ([\w-]+)/)![1]!;
-		const stop = { session_id: "switch", cwd: home, transcript_path: transcript, hook_event_name: "SubagentStop", agent_id: "x", agent_transcript_path: child };
-		captureHook(a, stop);
-		await runtime.routing.switchGraph({ receipt }, "acme/b");
-		const b = (await runtime.routing.select({ session: "switch" })).store;
-		const childIn = (store: Store) => store.sources().find((source) => source.session === "switch:agent:x");
-		// Old graph: every record in one segment, closed and ended there, also after a drain.
-		await drain(a, successful([]), true);
-		const segments = a.db.prepare("SELECT id, closed FROM segments WHERE source=?").all(childIn(a)!.id);
-		expect(segments.map((row) => row.closed)).toEqual([1]);
-		expect(childIn(a)!.ended).toBe(1);
-		// New graph: the cursor moved, so a repeated SubagentStop queues nothing old.
-		expect(childIn(b)?.offset).toBe(statSync(child).size);
-		captureHook(b, stop);
-		expect(b.batch().filter((row) => JSON.parse(row.body).metadata.source_session_id === "switch:agent:x")).toEqual([]);
 	});
 });

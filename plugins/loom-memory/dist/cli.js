@@ -34535,8 +34535,7 @@ var Routing = class {
         base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file2, session);
         return { switched: false, graph: graph ?? "personal", file: file2 };
       }
-      const child = (source) => source.session.startsWith(`${session}:agent:`) && !!source.path && existsSync3(source.path);
-      const sources = current.sources().filter((source) => !source.sealed && (source.session === session || child(source)));
+      const sources = current.sources().filter((source) => !source.sealed && source.session === session);
       for (const source of sources) {
         for (let i = 0; i < 100; i++) {
           collect(current, source.id);

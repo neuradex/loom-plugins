@@ -135,12 +135,8 @@ export class Routing {
 			const current = this.open({ ...base.config, graph: binding.graph ?? undefined });
 			const file = binding.file ?? join(binding.cwd, ".loom.yml");
 			if ((binding.graph ?? null) === graph) { writeProjectGraph(file, graph); base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file, session); return { switched: false, graph: graph ?? "personal", file }; }
-			// The session's subagent sources whose transcript is still there move with it:
-			// caught up and ended in the old graph like the parent, their cursors carried to
-			// the new one, so a later SubagentStop neither splits nor rereads them. One whose
-			// transcript is gone stays with the old graph and drains there.
-			const child = (source: Source) => source.session.startsWith(`${session}:agent:`) && !!source.path && existsSync(source.path);
-			const sources = current.sources().filter(source => !source.sealed && (source.session === session || child(source)));
+			// Completed subagent sources stay with their original graph and drain there.
+			const sources = current.sources().filter(source => !source.sealed && source.session === session);
 			for (const source of sources) {
 				// A bounded catch-up ensures we never skip old experience to switch quickly.
 				for (let i = 0; i < 100; i++) {
