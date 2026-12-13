@@ -5,7 +5,7 @@ import { captureLock } from "./capture-lock.js";
 import { registerGraphTools } from "./graphs.js";
 import { z } from "zod";
 import { dataHome, NotConnectedError } from "./config.js";
-import { AlreadyConnectedError, completeConnection, connectionRequest } from "./auth.js";
+import { AlreadyConnectedError, AuthBusyError, completeConnection, connectionRequest } from "./auth.js";
 import { Store } from "./store.js";
 import { Routing, RoutingError, type Scope } from "./routing.js";
 import { readSettings } from "./settings.js";
@@ -23,7 +23,12 @@ export interface RuntimeOptions {
 	/** For a hook: the moment (epoch ms) its output must be ready, well inside the host's
 	 * hook timeout. Waits for the listener and the auth lock are cut to fit. */
 	deadline?: number | undefined;
+	/** Tests only: a shorter per-call deadline than the supervisor-bound default. */
+	toolDeadlineMs?: number | undefined;
 }
+
+/** How long the supervisor's liveness probe waits for the auth lock (its budget is 15 s). */
+const HEARTBEAT_LOCK_WAIT_MS = 2_000;
 
 /** Every graph's delivery backoff is cleared once an enrollment is in place. */
 export async function adoptEnrollment(routing: Routing): Promise<void> {
@@ -38,16 +43,27 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 	const routing = new Routing(home);
 	let busy = false;
 	async function getStore(scope: Scope = {}): Promise<Store> { return (await routing.select(scope)).store; }
+	/** The host path's input. Only a lock held elsewhere (a refresh) is worth retrying soon;
+	 * a data directory that cannot be written, something else at connection.json or a key
+	 * that cannot be generated fails the same way every time, and is said to. */
+	async function prepareRequest(lockWaitMs?: number): Promise<{ request: unknown } | { request: null; request_error: string }> {
+		try { return { request: await connectionRequest(home, lockWaitMs) }; }
+		catch (error) {
+			if (error instanceof AuthBusyError) return { request: null, request_error: "The connect_collector request could not be prepared because Loom authentication is busy; read memory_status again shortly for it." };
+			return { request: null, request_error: `The connect_collector request could not be prepared: Loom's local data directory (${home}) could not be written, or a sign-in key could not be generated. Retrying will not help until that is fixed: check that the directory and its connection.json are writable files the current user owns.` };
+		}
+	}
 	/** Signing in, as memory_status reports it. `start` false only reads an existing link. */
-	async function signIn(start = true): Promise<{ login_url?: string; login?: string; request: unknown }> {
-		// The supervisor's liveness probe neither starts nor extends a login listener.
-		if (!start) return { request: await connectionRequest(home) };
+	async function signIn(start = true): Promise<{ login_url?: string; login?: string; request: unknown; request_error?: string }> {
+		// The supervisor's liveness probe neither starts nor extends a login listener, and
+		// waits for the auth lock only briefly: whatever it fails to get, the rows already
+		// collected still go back inside its health budget.
+		if (!start) return await prepareRequest(HEARTBEAT_LOCK_WAIT_MS);
 		const link = await loginLink(home, { launch: options.launch, waitMs: options.loginWaitMs }).catch(() => undefined);
-		// The request is only the host path's input: when the auth lock is busy (a refresh),
-		// the link and whatever status was already collected still go back to the caller.
-		const request = await connectionRequest(home).catch(() => undefined);
-		return { ...(link ? { login_url: link.url } : {}), login: loginGuidance(link, options.cliPath),
-			...(request ? { request } : { request: null, request_error: "The connect_collector request could not be prepared because Loom authentication is busy; read memory_status again shortly for it." }) };
+		// When the request cannot be prepared, the link and whatever status was already
+		// collected still go back to the caller, and the guidance does not name a request.
+		const prepared = await prepareRequest();
+		return { ...(link ? { login_url: link.url } : {}), login: loginGuidance(link, options.cliPath, prepared.request !== null), ...prepared };
 	}
 	async function notSignedIn(): Promise<string> {
 		const link = await loginLink(home, { launch: options.launch, waitMs: options.loginWaitMs }).catch(() => undefined);
@@ -96,8 +112,8 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 		return { ...readSettings(home, project?.file), ...common,
 			pendingSwitches: base.db.prepare("SELECT session FROM graph_switches").all(), connection: "connected" };
 	}
-	const server = createAgentServer(getStore, fetcher, status, notSignedIn);
-	registerGraphTools(server, routing, fetcher, notSignedIn);
+	const server = createAgentServer(getStore, fetcher, status, notSignedIn, { toolDeadlineMs: options.toolDeadlineMs });
+	registerGraphTools(server, routing, fetcher, notSignedIn, { toolDeadlineMs: options.toolDeadlineMs });
 	server.registerTool("complete_connection", {
 		description: "Finish Loom plugin sign-in when the login link cannot finish it by itself. Pass exactly one of: `encrypted`, the encrypted result of the remote `loom` server's connect_collector (called with memory_status's request); or `callback_url`, the full address of the page a browser on another machine ended on after signing in through a direct link from `cli.js login` (it starts with http://127.0.0.1:<login port>/callback?code= and failed to load; it works for 2 minutes after signing in). Credentials are verified against Loom and saved privately; capture and recall start automatically. Never pass a token, and never a URL or key from anywhere else.",
 		inputSchema: {

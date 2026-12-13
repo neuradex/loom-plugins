@@ -8,6 +8,13 @@ import { credentialKey, atomicJson, dataHome, NotConnectedError, readConfig, sav
 const API_URL = "https://api.neuradex.ai";
 interface Pending { nonce: string; public_key: JWK; private_key: JWK; expiresAt: number }
 
+/** The auth lock was held by another process for the whole wait: transient, unlike a
+ * data directory that cannot be written or a key that cannot be generated. */
+export class AuthBusyError extends Error {
+	override name = "AuthBusyError";
+	constructor() { super("Loom authentication is busy; retry shortly."); }
+}
+
 /** Short exclusive lock shared by hook/MCP processes, including refresh rotation. A
  * signed-out hook passes a shorter `waitMs` to keep to its deadline. */
 export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 10_000): Promise<T> {
@@ -21,7 +28,7 @@ export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 1
 			// A crashed holder cannot leave authentication permanently locked.
 			const age = await stat(path).then(s => Date.now() - s.mtimeMs).catch(() => 0);
 			if (age > 30_000) { await rm(path, { recursive: true, force: true }); continue; }
-			if (Date.now() >= deadline) throw new Error("Loom authentication is busy; retry shortly.");
+			if (Date.now() >= deadline) throw new AuthBusyError();
 			await new Promise(resolve => setTimeout(resolve, 50));
 		}
 	}

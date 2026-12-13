@@ -579,11 +579,13 @@ function shown(link: LoginLink | undefined): LoginLink | undefined {
 	return link && LINK_SHAPE.test(link.url) && link.url.match(LINK_SHAPE)![1] === String(link.port) ? link : undefined;
 }
 
-export function loginGuidance(given: LoginLink | undefined, cliPath?: string): string {
+export function loginGuidance(given: LoginLink | undefined, cliPath?: string, requestReady = true): string {
 	const link = shown(given);
 	if (!link) {
 		return "Loom memory is not signed in, so automatic capture and recall are off. A login link could not be prepared right now (read memory_status to try again). " +
-			"Meanwhile the person can sign in through the host: open /mcp, choose the remote Loom server (plugin:loom-memory:loom), Authenticate, then call its connect_collector with memory_status's request and pass the encrypted result to the local complete_connection.";
+			"Meanwhile the person can sign in through the host: open /mcp, choose the remote Loom server (plugin:loom-memory:loom), Authenticate, then " +
+			(requestReady ? "call its connect_collector with memory_status's request and pass the encrypted result to the local complete_connection."
+				: "call its connect_collector only once memory_status returns a request (none could be prepared now; request_error says why), and pass the encrypted result to the local complete_connection.");
 	}
 	const port = Math.trunc(link.port);
 	const cli = cliPath ? `node ${shellQuote(cliPath)} login` : "the plugin's `node dist/cli.js login`";

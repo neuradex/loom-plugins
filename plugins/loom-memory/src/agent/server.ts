@@ -39,7 +39,7 @@ interface Call { signal: AbortSignal; http: AbortSignal; httpDeadlineAt: number;
 
 export function createAgentServer(source: Store | ((scope?: Scope) => Promise<Store>), fetcher = fetch,
 	status?: (scope?: Scope, options?: { startLogin?: boolean }) => Promise<unknown>, notSignedIn?: () => Promise<string>,
-	options: { toolDeadlineMs?: number } = {}): McpServer {
+	options: { toolDeadlineMs?: number | undefined } = {}): McpServer {
 	const deadlineMs = options.toolDeadlineMs ?? TOOL_DEADLINE_MS;
 	const server = new McpServer({ name: "loom-memory", version: "0.4.6" }, { instructions: SERVER_INSTRUCTIONS });
 	const getStore = async (scope: Scope) => typeof source === "function" ? source(scope) : source;
@@ -92,8 +92,13 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 				const notConnected = error;
 				// A timer can be late while synchronous work holds the event loop: the clock decides.
 				if (controller.signal.aborted || Date.now() >= deadlineAt) error = new ToolDeadlineError(deadlineMs);
-				else try { return { ...json({ error: await Promise.race([notSignedIn().catch(() => notConnected.message), deadline]) }), isError: true }; }
-				catch (late) { error = late; }
+				else try {
+					const guidance = await Promise.race([notSignedIn().catch(() => notConnected.message), deadline]);
+					// Guidance that started in time can still hold the event loop past the
+					// deadline and win the race before the timer fires: the clock decides again.
+					if (controller.signal.aborted || Date.now() >= deadlineAt) throw new ToolDeadlineError(deadlineMs);
+					return { ...json({ error: guidance }), isError: true };
+				} catch (late) { error = late; }
 			}
 			const failure = memoryFailureMessage(error, write, call.sent);
 			if (failure) return { ...json({ error: failure }), isError: true };

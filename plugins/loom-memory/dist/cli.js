@@ -31310,6 +31310,12 @@ function credentialKey(config2) {
 
 // plugins/loom-memory/src/agent/auth.ts
 var API_URL = "https://api.neuradex.ai";
+var AuthBusyError = class extends Error {
+  name = "AuthBusyError";
+  constructor() {
+    super("Loom authentication is busy; retry shortly.");
+  }
+};
 async function authLock(home, fn, waitMs = 1e4) {
   await mkdir2(home, { recursive: true, mode: 448 });
   const path = join2(home, "auth.lock");
@@ -31325,7 +31331,7 @@ async function authLock(home, fn, waitMs = 1e4) {
         await rm2(path, { recursive: true, force: true });
         continue;
       }
-      if (Date.now() >= deadline) throw new Error("Loom authentication is busy; retry shortly.");
+      if (Date.now() >= deadline) throw new AuthBusyError();
       await new Promise((resolve3) => setTimeout(resolve3, 50));
     }
   }
@@ -34315,17 +34321,178 @@ import { createHash as createHash3 } from "node:crypto";
 import { mkdir as mkdir4, readdir, rm as rm5, stat as stat3, writeFile as writeFile3 } from "node:fs/promises";
 import { join as join10 } from "node:path";
 
+// plugins/loom-memory/src/memory.ts
+var MemoryApiError = class extends Error {
+  constructor(status2, code, detail) {
+    super(`memory ${status2} ${code}`);
+    this.status = status2;
+    this.code = code;
+    this.detail = detail;
+    this.name = "MemoryApiError";
+  }
+  status;
+  code;
+  detail;
+  /** 토큰이 죽었다 — 커넥터에게 다시 인가받으라고 말해야 하는 유일한 경우 */
+  get isAuth() {
+    return this.status === 401;
+  }
+};
+var DEFAULT_TIMEOUT_MS = 3e4;
+function createMemoryClient(baseUrl, options = {}) {
+  const doFetch = options.fetch ?? globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  async function call(auth, path, init = {}) {
+    const headers = new Headers(init.headers);
+    headers.set("authorization", `Bearer ${auth.token}`);
+    if (auth.graph) headers.set("x-loom-graph", auth.graph);
+    if (init.body !== void 0) headers.set("content-type", "application/json");
+    let res;
+    try {
+      res = await doFetch(`${baseUrl}${path}`, {
+        ...init,
+        headers,
+        signal: options.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), options.signal]) : AbortSignal.timeout(timeoutMs),
+        // A redirect means a response already came back; following it could turn a
+        // committed write into a "connection refused" on the next hop.
+        redirect: "error"
+      });
+    } catch (err) {
+      if (!isFetchFailure(err)) throw err;
+      throw transportError(err, "request");
+    }
+    let text;
+    try {
+      text = await res.text();
+    } catch (err) {
+      throw transportError(err, "body");
+    }
+    const parsed = text ? safeJson(text) : null;
+    if (!res.ok) {
+      const code = parsed && typeof parsed === "object" && typeof parsed.error === "string" ? parsed.error : `http_${res.status}`;
+      throw new MemoryApiError(res.status, code, parsed);
+    }
+    return parsed;
+  }
+  return {
+    query: (auth, body) => call(auth, "/retrieve/query", { method: "POST", body: JSON.stringify(body) }),
+    read: (auth, body) => call(auth, "/retrieve/read", { method: "POST", body: JSON.stringify(body) }),
+    remember: (auth, body) => call(auth, "/ingest/knowledge", { method: "POST", body: JSON.stringify(body) }),
+    counts: (auth) => call(auth, "/me/memory/counts"),
+    recent: (auth, n) => call(auth, `/me/memory/recent?n=${n}`),
+    graphs: (auth) => call(auth, "/me/graphs"),
+    session: (auth, body) => call(auth, "/retrieve/session", { method: "POST", body: JSON.stringify(body) }),
+    topicSources: (auth, body) => call(auth, "/retrieve/topic-sources", { method: "POST", body: JSON.stringify(body) })
+  };
+}
+var MemoryTransportError = class extends MemoryApiError {
+  constructor(kind, reason, message2) {
+    super(503, `memory_${kind}`, { reason, message: message2 });
+    this.kind = kind;
+    this.reason = reason;
+    this.name = "MemoryTransportError";
+  }
+  kind;
+  reason;
+};
+var NOT_SENT = {
+  ECONNREFUSED: "refused",
+  ENOTFOUND: "dns",
+  EAI_AGAIN: "dns",
+  UND_ERR_CONNECT_TIMEOUT: "connect_timeout",
+  EHOSTUNREACH: "network",
+  ENETUNREACH: "network",
+  ENETDOWN: "network"
+};
+function isFetchFailure(err) {
+  return err instanceof TypeError || err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
+}
+function transportError(err, phase) {
+  const message2 = err instanceof Error ? err.message : String(err);
+  const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+  if (timedOut) return new MemoryTransportError("timeout", void 0, message2);
+  const cause = err instanceof Error ? err.cause : void 0;
+  const reason = phase === "request" && typeof cause?.code === "string" ? NOT_SENT[cause.code] : void 0;
+  return reason ? new MemoryTransportError("unreachable", reason, message2) : new MemoryTransportError("connection_lost", void 0, message2);
+}
+function safeJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { error: "non_json_response", body: text.slice(0, 200) };
+  }
+}
+
+// plugins/loom-memory/src/agent/failure.ts
+var TOOL_DEADLINE_MS = 25e3;
+function httpMarginMs(deadlineMs) {
+  return Math.min(1e3, Math.floor(deadlineMs / 5));
+}
+var ToolDeadlineError = class extends Error {
+  constructor(deadlineMs) {
+    super(`Tool call deadline of ${deadlineMs} ms passed.`);
+    this.deadlineMs = deadlineMs;
+  }
+  deadlineMs;
+  name = "ToolDeadlineError";
+};
+var AuthRefreshError = class extends Error {
+  constructor(reason) {
+    super(`Loom sign-in refresh failed (${reason}).`);
+    this.reason = reason;
+  }
+  reason;
+  name = "AuthRefreshError";
+};
+var REASONS = {
+  refused: "the connection was refused",
+  dns: "the host name could not be resolved",
+  connect_timeout: "the connection timed out before it opened",
+  network: "the network is unreachable"
+};
+var MAYBE_SAVED = "The save may still complete on the server. Do not save it again now: search for it in a few minutes, and save again only if it is still missing.";
+var NOT_SAVED = "Nothing was sent, so nothing was saved; retry the save later.";
+var READ_RETRY = "Retry later; memory_status shows whether recall is failing too.";
+function memoryFailureMessage(error51, write = false, sent = true) {
+  let message2;
+  let delivered = sent;
+  if (error51 instanceof ToolDeadlineError) {
+    message2 = `Loom did not finish this request within ${error51.deadlineMs / 1e3} s (sign-in and the memory service included). The local worker is still running.`;
+  } else if (error51 instanceof AuthRefreshError) {
+    message2 = `Loom could not refresh its sign-in: ${{ timeout: "the token service did not answer in time", unreachable: "the token service could not be reached", invalid_response: "the token service returned an unexpected response" }[error51.reason]}.`;
+    delivered = false;
+  } else if (error51 instanceof MemoryTransportError && error51.kind === "unreachable") {
+    message2 = `The Loom memory service could not be reached: ${REASONS[error51.reason ?? ""] ?? "the connection failed"}.`;
+    delivered = false;
+  } else if (error51 instanceof MemoryTransportError && error51.kind === "timeout") {
+    message2 = "The Loom memory service did not answer in time.";
+  } else if (error51 instanceof MemoryTransportError) {
+    message2 = "The connection to the Loom memory service broke before it answered.";
+  } else if (error51 instanceof MemoryApiError && error51.status >= 500) {
+    message2 = `The Loom memory service returned an error (HTTP ${error51.status}).`;
+  }
+  if (!message2) return void 0;
+  if (!write) return `${message2} ${READ_RETRY}`;
+  return `${message2} ${delivered ? MAYBE_SAVED : NOT_SAVED}`;
+}
+
 // plugins/loom-memory/src/agent/graphs.ts
 var slug = external_exports.string().regex(/^[a-z0-9][a-z0-9-]{0,49}(\/[a-z0-9][a-z0-9-]{0,49})?$/);
-async function request(store, path, body, fetcher) {
+function checkDeadline(deadline) {
+  if (deadline && (deadline.signal.aborted || Date.now() >= deadline.at)) throw new ToolDeadlineError(deadline.ms);
+}
+async function request(store, path, body, fetcher, deadline) {
   const token = await accessToken(store.home, store.config, fetcher);
-  const send = (token2) => fetcher(`${store.config.url}${path}`, {
-    method: body === void 0 ? "GET" : "POST",
-    headers: { authorization: `Bearer ${token2}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
-    ...body === void 0 ? {} : { body: JSON.stringify(body) },
-    redirect: "error",
-    signal: AbortSignal.timeout(1e4)
-  });
+  const send = (token2) => {
+    checkDeadline(deadline);
+    return fetcher(`${store.config.url}${path}`, {
+      method: body === void 0 ? "GET" : "POST",
+      headers: { authorization: `Bearer ${token2}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      ...body === void 0 ? {} : { body: JSON.stringify(body) },
+      redirect: "error",
+      signal: deadline ? AbortSignal.any([deadline.signal, AbortSignal.timeout(1e4)]) : AbortSignal.timeout(1e4)
+    });
+  };
   let response = await send(token);
   if (response.status === 401 && store.config.oauth) response = await send(await accessToken(store.home, store.config, fetcher, token));
   if (!response.ok) {
@@ -34335,8 +34502,8 @@ async function request(store, path, body, fetcher) {
   }
   return response.json();
 }
-async function graphs(store, fetcher) {
-  const result = await request(store, "/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_graphs", arguments: {} } }, fetcher);
+async function graphs(store, fetcher, deadline) {
+  const result = await request(store, "/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_graphs", arguments: {} } }, fetcher, deadline);
   const text = result.result?.content?.find((item) => item.type === "text")?.text;
   if (result.result?.isError || !text) throw new Error("Could not verify accessible graphs. The current graph is unchanged.");
   const parsed = external_exports.object({ graphs: external_exports.array(external_exports.object({
@@ -34364,41 +34531,73 @@ function resolveGraphTarget(requested, available) {
   if (team.length > 1) throw new Error(`"${requested}" names more than one organization. Pass the team graph's slug instead: ${choices}. No configuration was changed.`);
   throw new Error(`"${requested}" is not an accessible graph slug or organization name. Accessible: ${choices}. No configuration was changed.`);
 }
-function registerGraphTools(server, routing, fetcher = fetch, notSignedIn) {
-  const run = async (fn) => {
+function registerGraphTools(server, routing, fetcher = fetch, notSignedIn, options = {}) {
+  const deadlineMs = options.toolDeadlineMs ?? TOOL_DEADLINE_MS;
+  const text = (value2) => ({ isError: true, content: [{ type: "text", text: value2 }] });
+  const run = async (fn, afterTimeout = "Retry shortly.") => {
+    const controller = new AbortController();
+    const deadline = { signal: controller.signal, at: Date.now() + deadlineMs, ms: deadlineMs };
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new ToolDeadlineError(deadlineMs));
+      }, deadlineMs);
+    });
+    const late2 = () => controller.signal.aborted || Date.now() >= deadline.at;
     try {
-      return { content: [{ type: "text", text: JSON.stringify(await fn()) }] };
-    } catch (error51) {
-      if (error51 instanceof NotConnectedError && notSignedIn) return { isError: true, content: [{ type: "text", text: await notSignedIn().catch(() => error51.message) }] };
-      return { isError: true, content: [{ type: "text", text: error51 instanceof Error && !["ZodError", "SyntaxError"].includes(error51.name) ? error51.message : "Invalid graph response. The pending data is retained." }] };
+      const value2 = await Promise.race([fn(deadline), timeout]);
+      if (late2()) throw new ToolDeadlineError(deadlineMs);
+      return { content: [{ type: "text", text: JSON.stringify(value2) }] };
+    } catch (caught) {
+      let error51 = caught;
+      if (error51 instanceof NotConnectedError && notSignedIn) {
+        const notConnected = error51;
+        if (late2()) error51 = new ToolDeadlineError(deadlineMs);
+        else try {
+          const guidance = await Promise.race([notSignedIn().catch(() => notConnected.message), timeout]);
+          if (late2()) throw new ToolDeadlineError(deadlineMs);
+          return text(guidance);
+        } catch (failed) {
+          error51 = failed;
+        }
+      }
+      if (error51 instanceof ToolDeadlineError || late2() && error51 instanceof Error && ["TimeoutError", "AbortError"].includes(error51.name)) {
+        return text(`Loom did not finish this request within ${deadlineMs / 1e3} s (sign-in included). The local worker is still running. ${afterTimeout}`);
+      }
+      return text(error51 instanceof Error && !["ZodError", "SyntaxError"].includes(error51.name) ? error51.message : "Invalid graph response. The pending data is retained.");
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
     }
   };
   server.registerTool(
     "list_graphs",
     { description: 'List accessible Loom graphs before switching. Each team organization has one team graph (isOrgDefault, label "<org> (team)") that every member can read and write without an owner creating anything \u2014 use it for work the team should share.', inputSchema: {}, annotations: { readOnlyHint: true } },
-    () => run(async () => graphs(await routing.base(), fetcher))
+    () => run(async (deadline) => graphs(await routing.base(), fetcher, deadline))
   );
   server.registerTool(
     "list_graph_organizations",
     { description: "List organizations, your role and each organization's team graph (defaultGraph). Members already have the team graph; only owners create additional graphs.", inputSchema: {}, annotations: { readOnlyHint: true } },
-    () => run(async () => request(await routing.base(), "/me/organizations", void 0, fetcher))
+    () => run(async (deadline) => request(await routing.base(), "/me/organizations", void 0, fetcher, deadline))
   );
   server.registerTool("create_graph", {
     description: "Create an additional graph when the user explicitly asks for a new one (organization owners only), using the same API as Loom CLI. To record work the team shares, switch to the organization's existing team graph instead. Creation does not switch sessions: call switch_graph next if requested. Check list_graphs after ambiguous failure before retrying.",
     inputSchema: { organization_id: external_exports.string().uuid(), slug, name: external_exports.string().trim().min(1).max(200) },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false }
-  }, ({ organization_id, ...input }) => run(async () => request(await routing.base(), `/me/organizations/${organization_id}/graphs`, input, fetcher)));
+  }, ({ organization_id, ...input }) => run(async (deadline) => request(await routing.base(), `/me/organizations/${organization_id}/graphs`, input, fetcher, deadline), "The graph may still be created: check list_graphs before retrying."));
   server.registerTool("switch_graph", {
     description: `Switch this running session and its .loom.yml to an accessible graph requested by the user. graph is a slug from list_graphs, an organization name (or "org:<name>") for that organization's team graph, or empty/"personal" for personal memory. Use its current receipt; if recall failed, pass the host session_id and absolute cwd. Old queued experience and receipts stay in their original graph; subsequent capture uses the selected graph. Other running sessions keep their graph.`,
     inputSchema: { graph: external_exports.string().max(205), receipt: external_exports.string().uuid().optional(), session_id: external_exports.string().min(1).optional(), cwd: external_exports.string().optional() },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true }
-  }, ({ graph, receipt, session_id, cwd }) => run(async () => {
+  }, ({ graph, receipt, session_id, cwd }) => run(async (deadline) => {
     const base = await routing.base();
-    const available = await graphs(base, fetcher);
+    const available = await graphs(base, fetcher, deadline);
     const target = resolveGraphTarget(graph, available.graphs);
     if (target !== null && !slug.safeParse(target).success) throw new Error("The requested graph has a slug .loom.yml cannot hold. No configuration was changed.");
+    checkDeadline(deadline);
     return routing.switchGraph({ receipt, session: session_id, cwd }, target);
-  }));
+  }, "The switch may still have been made: check memory_status before retrying."));
 }
 
 // plugins/loom-memory/src/agent/routing.ts
@@ -42530,161 +42729,6 @@ var EMPTY_COMPLETION_RESULT = {
   }
 };
 
-// plugins/loom-memory/src/memory.ts
-var MemoryApiError = class extends Error {
-  constructor(status2, code, detail) {
-    super(`memory ${status2} ${code}`);
-    this.status = status2;
-    this.code = code;
-    this.detail = detail;
-    this.name = "MemoryApiError";
-  }
-  status;
-  code;
-  detail;
-  /** 토큰이 죽었다 — 커넥터에게 다시 인가받으라고 말해야 하는 유일한 경우 */
-  get isAuth() {
-    return this.status === 401;
-  }
-};
-var DEFAULT_TIMEOUT_MS = 3e4;
-function createMemoryClient(baseUrl, options = {}) {
-  const doFetch = options.fetch ?? globalThis.fetch;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  async function call(auth, path, init = {}) {
-    const headers = new Headers(init.headers);
-    headers.set("authorization", `Bearer ${auth.token}`);
-    if (auth.graph) headers.set("x-loom-graph", auth.graph);
-    if (init.body !== void 0) headers.set("content-type", "application/json");
-    let res;
-    try {
-      res = await doFetch(`${baseUrl}${path}`, {
-        ...init,
-        headers,
-        signal: options.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), options.signal]) : AbortSignal.timeout(timeoutMs),
-        // A redirect means a response already came back; following it could turn a
-        // committed write into a "connection refused" on the next hop.
-        redirect: "error"
-      });
-    } catch (err) {
-      if (!isFetchFailure(err)) throw err;
-      throw transportError(err, "request");
-    }
-    let text;
-    try {
-      text = await res.text();
-    } catch (err) {
-      throw transportError(err, "body");
-    }
-    const parsed = text ? safeJson(text) : null;
-    if (!res.ok) {
-      const code = parsed && typeof parsed === "object" && typeof parsed.error === "string" ? parsed.error : `http_${res.status}`;
-      throw new MemoryApiError(res.status, code, parsed);
-    }
-    return parsed;
-  }
-  return {
-    query: (auth, body) => call(auth, "/retrieve/query", { method: "POST", body: JSON.stringify(body) }),
-    read: (auth, body) => call(auth, "/retrieve/read", { method: "POST", body: JSON.stringify(body) }),
-    remember: (auth, body) => call(auth, "/ingest/knowledge", { method: "POST", body: JSON.stringify(body) }),
-    counts: (auth) => call(auth, "/me/memory/counts"),
-    recent: (auth, n) => call(auth, `/me/memory/recent?n=${n}`),
-    graphs: (auth) => call(auth, "/me/graphs"),
-    session: (auth, body) => call(auth, "/retrieve/session", { method: "POST", body: JSON.stringify(body) }),
-    topicSources: (auth, body) => call(auth, "/retrieve/topic-sources", { method: "POST", body: JSON.stringify(body) })
-  };
-}
-var MemoryTransportError = class extends MemoryApiError {
-  constructor(kind, reason, message2) {
-    super(503, `memory_${kind}`, { reason, message: message2 });
-    this.kind = kind;
-    this.reason = reason;
-    this.name = "MemoryTransportError";
-  }
-  kind;
-  reason;
-};
-var NOT_SENT = {
-  ECONNREFUSED: "refused",
-  ENOTFOUND: "dns",
-  EAI_AGAIN: "dns",
-  UND_ERR_CONNECT_TIMEOUT: "connect_timeout",
-  EHOSTUNREACH: "network",
-  ENETUNREACH: "network",
-  ENETDOWN: "network"
-};
-function isFetchFailure(err) {
-  return err instanceof TypeError || err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
-}
-function transportError(err, phase) {
-  const message2 = err instanceof Error ? err.message : String(err);
-  const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
-  if (timedOut) return new MemoryTransportError("timeout", void 0, message2);
-  const cause = err instanceof Error ? err.cause : void 0;
-  const reason = phase === "request" && typeof cause?.code === "string" ? NOT_SENT[cause.code] : void 0;
-  return reason ? new MemoryTransportError("unreachable", reason, message2) : new MemoryTransportError("connection_lost", void 0, message2);
-}
-function safeJson(text) {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return { error: "non_json_response", body: text.slice(0, 200) };
-  }
-}
-
-// plugins/loom-memory/src/agent/failure.ts
-var TOOL_DEADLINE_MS = 25e3;
-function httpMarginMs(deadlineMs) {
-  return Math.min(1e3, Math.floor(deadlineMs / 5));
-}
-var ToolDeadlineError = class extends Error {
-  constructor(deadlineMs) {
-    super(`Tool call deadline of ${deadlineMs} ms passed.`);
-    this.deadlineMs = deadlineMs;
-  }
-  deadlineMs;
-  name = "ToolDeadlineError";
-};
-var AuthRefreshError = class extends Error {
-  constructor(reason) {
-    super(`Loom sign-in refresh failed (${reason}).`);
-    this.reason = reason;
-  }
-  reason;
-  name = "AuthRefreshError";
-};
-var REASONS = {
-  refused: "the connection was refused",
-  dns: "the host name could not be resolved",
-  connect_timeout: "the connection timed out before it opened",
-  network: "the network is unreachable"
-};
-var MAYBE_SAVED = "The save may still complete on the server. Do not save it again now: search for it in a few minutes, and save again only if it is still missing.";
-var NOT_SAVED = "Nothing was sent, so nothing was saved; retry the save later.";
-var READ_RETRY = "Retry later; memory_status shows whether recall is failing too.";
-function memoryFailureMessage(error51, write = false, sent = true) {
-  let message2;
-  let delivered = sent;
-  if (error51 instanceof ToolDeadlineError) {
-    message2 = `Loom did not finish this request within ${error51.deadlineMs / 1e3} s (sign-in and the memory service included). The local worker is still running.`;
-  } else if (error51 instanceof AuthRefreshError) {
-    message2 = `Loom could not refresh its sign-in: ${{ timeout: "the token service did not answer in time", unreachable: "the token service could not be reached", invalid_response: "the token service returned an unexpected response" }[error51.reason]}.`;
-    delivered = false;
-  } else if (error51 instanceof MemoryTransportError && error51.kind === "unreachable") {
-    message2 = `The Loom memory service could not be reached: ${REASONS[error51.reason ?? ""] ?? "the connection failed"}.`;
-    delivered = false;
-  } else if (error51 instanceof MemoryTransportError && error51.kind === "timeout") {
-    message2 = "The Loom memory service did not answer in time.";
-  } else if (error51 instanceof MemoryTransportError) {
-    message2 = "The connection to the Loom memory service broke before it answered.";
-  } else if (error51 instanceof MemoryApiError && error51.status >= 500) {
-    message2 = `The Loom memory service returned an error (HTTP ${error51.status}).`;
-  }
-  if (!message2) return void 0;
-  if (!write) return `${message2} ${READ_RETRY}`;
-  return `${message2} ${delivered ? MAYBE_SAVED : NOT_SAVED}`;
-}
-
 // plugins/loom-memory/src/agent/bug-report.ts
 import { randomUUID as randomUUID8 } from "node:crypto";
 import { open } from "node:fs/promises";
@@ -43092,7 +43136,9 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
         const notConnected = error51;
         if (controller.signal.aborted || Date.now() >= deadlineAt) error51 = new ToolDeadlineError(deadlineMs);
         else try {
-          return { ...json2({ error: await Promise.race([notSignedIn().catch(() => notConnected.message), deadline]) }), isError: true };
+          const guidance = await Promise.race([notSignedIn().catch(() => notConnected.message), deadline]);
+          if (controller.signal.aborted || Date.now() >= deadlineAt) throw new ToolDeadlineError(deadlineMs);
+          return { ...json2({ error: guidance }), isError: true };
         } catch (late2) {
           error51 = late2;
         }
@@ -43720,10 +43766,10 @@ var LINK_SHAPE = /^http:\/\/127\.0\.0\.1:(\d{4,5})\/login\/[A-Za-z0-9_-]{32,64}$
 function shown(link) {
   return link && LINK_SHAPE.test(link.url) && link.url.match(LINK_SHAPE)[1] === String(link.port) ? link : void 0;
 }
-function loginGuidance(given, cliPath) {
+function loginGuidance(given, cliPath, requestReady = true) {
   const link = shown(given);
   if (!link) {
-    return "Loom memory is not signed in, so automatic capture and recall are off. A login link could not be prepared right now (read memory_status to try again). Meanwhile the person can sign in through the host: open /mcp, choose the remote Loom server (plugin:loom-memory:loom), Authenticate, then call its connect_collector with memory_status's request and pass the encrypted result to the local complete_connection.";
+    return "Loom memory is not signed in, so automatic capture and recall are off. A login link could not be prepared right now (read memory_status to try again). Meanwhile the person can sign in through the host: open /mcp, choose the remote Loom server (plugin:loom-memory:loom), Authenticate, then " + (requestReady ? "call its connect_collector with memory_status's request and pass the encrypted result to the local complete_connection." : "call its connect_collector only once memory_status returns a request (none could be prepared now; request_error says why), and pass the encrypted result to the local complete_connection.");
   }
   const port = Math.trunc(link.port);
   const cli = cliPath ? `node ${shellQuote(cliPath)} login` : "the plugin's `node dist/cli.js login`";
@@ -43732,6 +43778,7 @@ function loginGuidance(given, cliPath) {
 var loginLine = (link) => shown(link) ? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent). If /mcp says the \`loom\` server needs authentication, that is a separate optional connection: this sign-in alone turns on capture and recall.` : "Loom memory is off until you sign in: ask the agent for a login link.";
 
 // plugins/loom-memory/src/agent/runtime.ts
+var HEARTBEAT_LOCK_WAIT_MS = 2e3;
 async function adoptEnrollment(routing) {
   for (const pending of await routing.all()) {
     pending.set("delivery", { retryAt: 0, failures: 0, lastSuccess: 0 });
@@ -43744,15 +43791,19 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
   async function getStore(scope = {}) {
     return (await routing.select(scope)).store;
   }
+  async function prepareRequest(lockWaitMs) {
+    try {
+      return { request: await connectionRequest(home, lockWaitMs) };
+    } catch (error51) {
+      if (error51 instanceof AuthBusyError) return { request: null, request_error: "The connect_collector request could not be prepared because Loom authentication is busy; read memory_status again shortly for it." };
+      return { request: null, request_error: `The connect_collector request could not be prepared: Loom's local data directory (${home}) could not be written, or a sign-in key could not be generated. Retrying will not help until that is fixed: check that the directory and its connection.json are writable files the current user owns.` };
+    }
+  }
   async function signIn(start = true) {
-    if (!start) return { request: await connectionRequest(home) };
+    if (!start) return await prepareRequest(HEARTBEAT_LOCK_WAIT_MS);
     const link = await loginLink(home, { launch: options.launch, waitMs: options.loginWaitMs }).catch(() => void 0);
-    const request2 = await connectionRequest(home).catch(() => void 0);
-    return {
-      ...link ? { login_url: link.url } : {},
-      login: loginGuidance(link, options.cliPath),
-      ...request2 ? { request: request2 } : { request: null, request_error: "The connect_collector request could not be prepared because Loom authentication is busy; read memory_status again shortly for it." }
-    };
+    const prepared = await prepareRequest();
+    return { ...link ? { login_url: link.url } : {}, login: loginGuidance(link, options.cliPath, prepared.request !== null), ...prepared };
   }
   async function notSignedIn() {
     const link = await loginLink(home, { launch: options.launch, waitMs: options.loginWaitMs }).catch(() => void 0);
@@ -43809,8 +43860,8 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
       connection: "connected"
     };
   }
-  const server = createAgentServer(getStore, fetcher, status2, notSignedIn);
-  registerGraphTools(server, routing, fetcher, notSignedIn);
+  const server = createAgentServer(getStore, fetcher, status2, notSignedIn, { toolDeadlineMs: options.toolDeadlineMs });
+  registerGraphTools(server, routing, fetcher, notSignedIn, { toolDeadlineMs: options.toolDeadlineMs });
   server.registerTool("complete_connection", {
     description: "Finish Loom plugin sign-in when the login link cannot finish it by itself. Pass exactly one of: `encrypted`, the encrypted result of the remote `loom` server's connect_collector (called with memory_status's request); or `callback_url`, the full address of the page a browser on another machine ended on after signing in through a direct link from `cli.js login` (it starts with http://127.0.0.1:<login port>/callback?code= and failed to load; it works for 2 minutes after signing in). Credentials are verified against Loom and saved privately; capture and recall start automatically. Never pass a token, and never a URL or key from anywhere else.",
     inputSchema: {
