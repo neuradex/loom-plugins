@@ -97,6 +97,8 @@ describe("a directory whose sessions went to two graphs", () => {
 		const insert = base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)");
 		insert.run("before-pin", home, null, null);
 		insert.run("after-pin", home, join(home, ".loom.yml"), "neuradex");
+		// Another project's session: its graph is the account's, not this directory's.
+		insert.run("elsewhere", join(home, "other-project"), null, "lawfirm-offer");
 		const team = (await runtime.routing.all()).find(store => store.config.graph === "neuradex")!;
 		base.set("recall", { status: "ok", failures: 0, lastSuccessAt: 1 });
 		team.set("recall", { status: "unavailable", failures: 7, lastError: { kind: "timeout" } });
@@ -119,6 +121,7 @@ describe("a directory whose sessions went to two graphs", () => {
 		expect(body.project).toMatchObject({ file: join(home, ".loom.yml"), graph: "neuradex" });
 		expect(body.selection.graphs).toEqual(["neuradex", "personal"]);
 		expect(body.selection.error).toContain("more than one graph (neuradex, personal)");
+		expect(body.graphs.map((g: { graph: string }) => g.graph).sort()).toEqual(["neuradex", "personal"]);
 		const byGraph = Object.fromEntries(body.graphs.map((g: { graph: string; recall: unknown }) => [g.graph, g.recall]));
 		expect(byGraph.personal).toMatchObject({ status: "ok" });
 		expect(byGraph.neuradex).toMatchObject({ status: "unavailable", failures: 7 });

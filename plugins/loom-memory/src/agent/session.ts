@@ -65,11 +65,11 @@ export const SERVER_TOO_OLD = "This Loom server is too old for read_session: it 
  * `fetch` tool ("Read it on its own with fetch."), which is memory_read here. */
 function explain(error: unknown): Error {
 	if (!(error instanceof MemoryApiError)) return error instanceof Error ? error : new Error(String(error));
-	const failure = memoryFailureMessage(error);
-	if (failure) return new Error(failure);
 	if (error.status === 404 && !SESSION_NOT_FOUND_CODES.has(error.code)) return new Error(SERVER_TOO_OLD);
 	const detail = (error.detail as { detail?: unknown } | null)?.detail;
 	if (error.code === "read_timeout") return new Error("The session read hit the memory service's deadline (read_timeout). Retry, or ask for a smaller limit.");
+	const failure = memoryFailureMessage(error);
+	if (failure) return new Error(failure);
 	if (typeof detail === "string" && [400, 404].includes(error.status)) return new Error(`${error.code}: ${detail.replace(/\bwith fetch\b/g, "with memory_read")}`);
 	return error;
 }

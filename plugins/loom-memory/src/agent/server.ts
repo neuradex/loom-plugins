@@ -7,7 +7,7 @@ import type { Scope } from "./routing.js";
 import { accessToken } from "./auth.js";
 import { SERVER_INSTRUCTIONS } from "./hooks.js";
 import { createMemoryClient } from "../memory.js";
-import { memoryFailureMessage, TOOL_DEADLINE_MS, ToolDeadlineError } from "./failure.js";
+import { AuthRefreshError, httpMarginMs, memoryFailureMessage, TOOL_DEADLINE_MS, ToolDeadlineError } from "./failure.js";
 import { RoutingError } from "./routing.js";
 import { registerBugReportTools } from "./bug-report.js";
 import { readSession, SESSION_DEFAULT_CHARS, SESSION_DEFAULT_LIMIT, SESSION_MAX_CHARS, SESSION_MAX_LIMIT, SESSION_MIN_CHARS, SESSION_REF } from "./session.js";
@@ -35,6 +35,8 @@ function expose(store: Store, id: string | undefined, refs: string[]): void {
 /** Marks the supervisor's liveness probe, which must not start a login listener. */
 export const HEARTBEAT_META = "loom-memory/heartbeat";
 
+interface Call { signal: AbortSignal; http: AbortSignal; sent: boolean }
+
 export function createAgentServer(source: Store | ((scope?: Scope) => Promise<Store>), fetcher = fetch,
 	status?: (scope?: Scope, options?: { startLogin?: boolean }) => Promise<unknown>, notSignedIn?: () => Promise<string>,
 	options: { toolDeadlineMs?: number } = {}): McpServer {
@@ -42,25 +44,43 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	const server = new McpServer({ name: "loom-memory", version: "0.4.6" }, { instructions: SERVER_INSTRUCTIONS });
 	const getStore = async (scope: Scope) => typeof source === "function" ? source(scope) : source;
 	registerBugReportTools(server, getStore, fetcher);
-	const memoryFor = (store: Store) => createMemoryClient(store.config.url, { fetch: fetcher });
-	const authFor = async (store: Store) => ({ token: await accessToken(store.home, store.config, fetcher), graph: store.config.graph });
+	// Requests carry the call's HTTP deadline, so one the agent was told failed cannot
+	// commit afterwards. `sent` records that a request may have left this machine.
+	const memoryFor = (store: Store, call: Call) => createMemoryClient(store.config.url, { signal: call.http, fetch: (async (url, init) => {
+		init?.signal?.throwIfAborted();
+		call.sent = true;
+		return fetcher(url, init);
+	}) as typeof fetch });
+	// A refresh that stalls or cannot connect fails before memory is asked anything.
+	const authFor = async (store: Store) => {
+		try { return { token: await accessToken(store.home, store.config, fetcher), graph: store.config.graph }; }
+		catch (error) {
+			if (!(error instanceof Error)) throw error;
+			if (["TimeoutError", "AbortError"].includes(error.name)) throw new AuthRefreshError("timeout");
+			if (error.name === "TypeError") throw new AuthRefreshError("unreachable");
+			if (["ZodError", "SyntaxError"].includes(error.name)) throw new AuthRefreshError("invalid_response");
+			throw error;
+		}
+	};
 	const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value) }] });
-	// The whole call, auth included, races one deadline below the supervisor's. A call
-	// that loses keeps running in the background; `signal` tells it not to record
-	// exposure the agent never saw. `write` marks calls whose outcome is then ambiguous.
-	const run = async (fn: (store: Store, signal: AbortSignal) => Promise<unknown> | unknown, scope: Scope = {}, write = false) => {
+	// The whole call, auth included, races one deadline below the supervisor's; its HTTP
+	// requests end a little earlier (httpMarginMs) so a partial answer can still return.
+	// A call that loses keeps no request open, and `signal` stops it recording exposure
+	// the agent never saw. `write` marks calls whose outcome is unknown once sent.
+	const run = async (fn: (store: Store, call: Call) => Promise<unknown> | unknown, scope: Scope = {}, write = false) => {
 		const controller = new AbortController();
+		const call: Call = { signal: controller.signal, http: AbortSignal.any([controller.signal, AbortSignal.timeout(deadlineMs - httpMarginMs(deadlineMs))]), sent: false };
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const deadline = new Promise<never>((_, reject) => {
-			timer = setTimeout(() => { controller.abort(); reject(new ToolDeadlineError()); }, deadlineMs);
+			timer = setTimeout(() => { controller.abort(); reject(new ToolDeadlineError(deadlineMs)); }, deadlineMs);
 		});
-		try { return json(await Promise.race([(async () => fn(await getStore(scope), controller.signal))(), deadline])); }
+		try { return json(await Promise.race([(async () => fn(await getStore(scope), call))(), deadline])); }
 		catch (error) {
 			if (error instanceof NotConnectedError && notSignedIn) return { ...json({ error: await notSignedIn().catch(() => error.message) }), isError: true };
-			const failure = memoryFailureMessage(error, write);
+			const failure = memoryFailureMessage(error, write, call.sent);
 			if (failure) return { ...json({ error: failure }), isError: true };
 			return { ...json({ error: error instanceof Error && !["ZodError", "SyntaxError"].includes(error.name) ? error.message : "Invalid Loom configuration or response." }), isError: true };
-		} finally { clearTimeout(timer); }
+		} finally { clearTimeout(timer); controller.abort(); }
 	};
 	server.registerTool("memory_search", {
 		description: "Search past experiences, decisions and knowledge in Loom. A result being read is not proof it was used. " +
@@ -71,10 +91,10 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 			types: z.array(z.enum(["knowledge", "topic", "episode"])).min(1).optional().describe("Restrict result kinds. Default: all three."),
 		},
 		annotations: { readOnlyHint: true },
-	}, async ({ query, receipt, cwd, limit, types }) => run(async (store, signal) => {
+	}, async ({ query, receipt, cwd, limit, types }) => run(async (store, call) => {
 		if (receipt) active(store, receipt);
-		const result = await memoryFor(store).query(await authFor(store), { text: query, limit, types });
-		signal.throwIfAborted();
+		const result = await memoryFor(store, call).query(await authFor(store), { text: query, limit, types });
+		call.signal.throwIfAborted();
 		expose(store, receipt, result.results.map((hit) => hit.ref));
 		return result.results.some((hit) => hit.type === "episode" || hit.ref.startsWith("ep:"))
 			? { ...result, next: "ep: results are single utterances. read_session with ref: <ep ref> reads the meeting or conversation around one in order." }
@@ -83,10 +103,10 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	server.registerTool("memory_read", {
 		description: "Read exact stored evidence using refs returned by recall or memory_search. An episode carries its session_id when it has one; read_session reads that session in order.",
 		inputSchema: { refs: z.array(ref).min(1).max(5), receipt: receiptArg, cwd: cwdArg }, annotations: { readOnlyHint: true },
-	}, async ({ refs, receipt, cwd }) => run(async (store, signal) => {
+	}, async ({ refs, receipt, cwd }) => run(async (store, call) => {
 		if (receipt) active(store, receipt);
-		const result = await memoryFor(store).read(await authFor(store), { refs, max_chars_per_item: 8000 });
-		signal.throwIfAborted();
+		const result = await memoryFor(store, call).read(await authFor(store), { refs, max_chars_per_item: 8000 });
+		call.signal.throwIfAborted();
 		expose(store, receipt, result.results.map((hit) => hit.ref)); return result;
 	}, { receipt, cwd }));
 	server.registerTool("read_session", {
@@ -109,10 +129,10 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 			receipt: receiptArg, cwd: cwdArg,
 		},
 		annotations: { readOnlyHint: true },
-	}, async ({ receipt, cwd, ...args }) => run(async (store, signal) => {
+	}, async ({ receipt, cwd, ...args }) => run(async (store, call) => {
 		if (receipt) active(store, receipt);
-		const result = await readSession(memoryFor(store), await authFor(store), args);
-		signal.throwIfAborted();
+		const result = await readSession(memoryFor(store, call), await authFor(store), args);
+		call.signal.throwIfAborted();
 		// Only the ref the agent asked for joins the offered set: a page holds up to 200
 		// utterances, and a transcript line is not a recall candidate.
 		if (args.ref) expose(store, receipt, [args.ref]);
@@ -121,7 +141,7 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	server.registerTool("remember", {
 		description: "Save a durable fact the user explicitly wants remembered. Search first. This writes user-sourced knowledge; do not use it for your own guesses. Experiences are captured automatically.",
 		inputSchema: { content: z.string().min(1), title: z.string().optional(), receipt: receiptArg, cwd: cwdArg }, annotations: { readOnlyHint: false, destructiveHint: false },
-	}, async ({ content, title, receipt, cwd }) => run(async (store) => memoryFor(store).remember(await authFor(store), { content, title }), { receipt, cwd }, true));
+	}, async ({ content, title, receipt, cwd }) => run(async (store, call) => memoryFor(store, call).remember(await authFor(store), { content, title }), { receipt, cwd }, true));
 	server.registerTool("report_memory_use", {
 		description: "Report the complete set of offered memories actually used on this turn, just before finishing. Empty means explicitly none. Only a completed turn sends feedback; a missing report stays unknown.",
 		inputSchema: { receipt: z.string().uuid(), picked: z.array(ref).max(64) }, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },

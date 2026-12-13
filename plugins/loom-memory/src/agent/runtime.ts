@@ -78,9 +78,11 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 	 * `selection` names the graphs this directory's sessions use and why none was chosen. */
 	async function ambiguous(base: Store, error: RoutingError, start: boolean): Promise<unknown> {
 		const graphs = error.detail.graphs ?? [];
-		const selection = { graphs, error: `Sessions in this directory were captured to more than one graph (${graphs.join(", ")}), so status cannot choose one without the current turn's receipt. Each graph's recall and queue are listed under graphs.` };
+		const selection = { graphs, error: `Sessions in this directory were captured to more than one graph (${graphs.join(", ")}), so status cannot choose one without the current turn's receipt. The recall and queue of each of these graphs are listed under graphs.` };
 		const project = error.detail.project;
-		const all = (await routing.all()).map(store => ({ graph: store.config.graph ?? "personal", ...store.status() }));
+		// Only the graphs this directory's sessions use: other projects' graphs are not its state.
+		const all = (await routing.all()).map(store => ({ graph: store.config.graph ?? "personal", ...store.status() }))
+			.filter(entry => graphs.includes(entry.graph));
 		const common = { graph: null, selection, project, graphs: all, account: base.config.userId };
 		if (base.config.oauth?.needsReconnect) return { ...common, connection: "authentication_required", ...await signIn(start) };
 		return { ...readSettings(home, project?.file), ...common,

@@ -6,22 +6,52 @@ import { MemoryApiError } from "../memory.js";
  * and answers "The Loom worker stopped responding". */
 export const TOOL_DEADLINE_MS = 25_000;
 
-export class ToolDeadlineError extends Error { override name = "ToolDeadlineError"; }
+/** HTTP requests end this much before the tool deadline, so a tool that already holds
+ * part of an answer (a topic's sessions) can still return it. */
+export function httpMarginMs(deadlineMs: number): number { return Math.min(1_000, Math.floor(deadlineMs / 5)); }
 
-const WRITE_AMBIGUOUS = "The save may still have completed: search for it before saving again.";
+export class ToolDeadlineError extends Error {
+	override name = "ToolDeadlineError";
+	constructor(readonly deadlineMs: number) { super(`Tool call deadline of ${deadlineMs} ms passed.`); }
+}
+
+/** Refreshing the sign-in failed before anything was sent to the memory service. */
+export class AuthRefreshError extends Error {
+	override name = "AuthRefreshError";
+	constructor(readonly reason: "timeout" | "unreachable" | "invalid_response") { super(`Loom sign-in refresh failed (${reason}).`); }
+}
+
+const REASONS: Record<string, string> = {
+	refused: "the connection was refused", dns: "the host name could not be resolved",
+	connect_timeout: "the connection timed out before it opened", network: "the network is unreachable",
+};
+const MAYBE_SAVED = "The save may still complete on the server. Do not save it again now: search for it in a few minutes, and save again only if it is still missing.";
+const NOT_SAVED = "Nothing was sent, so nothing was saved; retry the save later.";
+const READ_RETRY = "Retry later; memory_status shows whether recall is failing too.";
 
 /** Wording for a failure to get an answer from Loom, or undefined when the error is
- * something else. It claims only what the error shows: a deadline is not a refused
- * connection, and neither one says where the delay was. */
-export function memoryFailureMessage(error: unknown, write = false): string | undefined {
+ * something else. It claims only what the error shows. For a write, `sent` says
+ * whether its request may have left this machine; only then is the outcome unknown. */
+export function memoryFailureMessage(error: unknown, write = false, sent = true): string | undefined {
 	let message: string | undefined;
+	let delivered = sent;
 	if (error instanceof ToolDeadlineError) {
-		message = `Loom did not finish this request within ${TOOL_DEADLINE_MS / 1000} s (sign-in and the memory service included). The local worker is still running.`;
+		message = `Loom did not finish this request within ${error.deadlineMs / 1000} s (sign-in and the memory service included). The local worker is still running.`;
+	} else if (error instanceof AuthRefreshError) {
+		message = `Loom could not refresh its sign-in: ${{ timeout: "the token service did not answer in time", unreachable: "the token service could not be reached", invalid_response: "the token service returned an unexpected response" }[error.reason]}.`;
+		delivered = false;
+	} else if (error instanceof MemoryApiError && error.code === "memory_unreachable") {
+		const reason = (error.detail as { reason?: string } | null)?.reason;
+		message = `The Loom memory service could not be reached: ${REASONS[reason ?? ""] ?? "the connection failed"}.`;
+		delivered = false;
 	} else if (error instanceof MemoryApiError && error.code === "memory_timeout") {
 		message = "The Loom memory service did not answer in time.";
-	} else if (error instanceof MemoryApiError && error.code === "memory_unreachable") {
-		message = "The Loom memory service could not be reached (the connection failed: network, DNS or refused).";
+	} else if (error instanceof MemoryApiError && error.code === "memory_connection_lost") {
+		message = "The connection to the Loom memory service broke before it answered.";
+	} else if (error instanceof MemoryApiError && error.status >= 500) {
+		message = `The Loom memory service returned an error (HTTP ${error.status}).`;
 	}
 	if (!message) return undefined;
-	return write ? `${message} ${WRITE_AMBIGUOUS}` : `${message} Retry later; memory_status shows whether recall is failing too.`;
+	if (!write) return `${message} ${READ_RETRY}`;
+	return `${message} ${delivered ? MAYBE_SAVED : NOT_SAVED}`;
 }

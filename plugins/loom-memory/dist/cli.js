@@ -42540,7 +42540,7 @@ function createMemoryClient(baseUrl, options = {}) {
       res = await doFetch(`${baseUrl}${path}`, {
         ...init,
         headers,
-        signal: AbortSignal.timeout(timeoutMs)
+        signal: options.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), options.signal]) : AbortSignal.timeout(timeoutMs)
       });
     } catch (err) {
       throw transportError(err);
@@ -42569,10 +42569,22 @@ function createMemoryClient(baseUrl, options = {}) {
     topicSources: (auth, body) => call(auth, "/retrieve/topic-sources", { method: "POST", body: JSON.stringify(body) })
   };
 }
+var NOT_SENT = {
+  ECONNREFUSED: "refused",
+  ENOTFOUND: "dns",
+  EAI_AGAIN: "dns",
+  UND_ERR_CONNECT_TIMEOUT: "connect_timeout",
+  EHOSTUNREACH: "network",
+  ENETUNREACH: "network",
+  ENETDOWN: "network"
+};
 function transportError(err) {
   const message2 = err instanceof Error ? err.message : String(err);
+  const cause = err instanceof Error ? err.cause : void 0;
+  const reason = typeof cause?.code === "string" ? NOT_SENT[cause.code] : void 0;
+  if (reason) return new MemoryApiError(503, "memory_unreachable", { reason, message: message2 });
   const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
-  return new MemoryApiError(503, timedOut ? "memory_timeout" : "memory_unreachable", message2);
+  return new MemoryApiError(503, timedOut ? "memory_timeout" : "memory_connection_lost", { message: message2 });
 }
 function safeJson(text) {
   try {
@@ -42584,21 +42596,56 @@ function safeJson(text) {
 
 // plugins/loom-memory/src/agent/failure.ts
 var TOOL_DEADLINE_MS = 25e3;
+function httpMarginMs(deadlineMs) {
+  return Math.min(1e3, Math.floor(deadlineMs / 5));
+}
 var ToolDeadlineError = class extends Error {
+  constructor(deadlineMs) {
+    super(`Tool call deadline of ${deadlineMs} ms passed.`);
+    this.deadlineMs = deadlineMs;
+  }
+  deadlineMs;
   name = "ToolDeadlineError";
 };
-var WRITE_AMBIGUOUS = "The save may still have completed: search for it before saving again.";
-function memoryFailureMessage(error51, write = false) {
+var AuthRefreshError = class extends Error {
+  constructor(reason) {
+    super(`Loom sign-in refresh failed (${reason}).`);
+    this.reason = reason;
+  }
+  reason;
+  name = "AuthRefreshError";
+};
+var REASONS = {
+  refused: "the connection was refused",
+  dns: "the host name could not be resolved",
+  connect_timeout: "the connection timed out before it opened",
+  network: "the network is unreachable"
+};
+var MAYBE_SAVED = "The save may still complete on the server. Do not save it again now: search for it in a few minutes, and save again only if it is still missing.";
+var NOT_SAVED = "Nothing was sent, so nothing was saved; retry the save later.";
+var READ_RETRY = "Retry later; memory_status shows whether recall is failing too.";
+function memoryFailureMessage(error51, write = false, sent = true) {
   let message2;
+  let delivered = sent;
   if (error51 instanceof ToolDeadlineError) {
-    message2 = `Loom did not finish this request within ${TOOL_DEADLINE_MS / 1e3} s (sign-in and the memory service included). The local worker is still running.`;
+    message2 = `Loom did not finish this request within ${error51.deadlineMs / 1e3} s (sign-in and the memory service included). The local worker is still running.`;
+  } else if (error51 instanceof AuthRefreshError) {
+    message2 = `Loom could not refresh its sign-in: ${{ timeout: "the token service did not answer in time", unreachable: "the token service could not be reached", invalid_response: "the token service returned an unexpected response" }[error51.reason]}.`;
+    delivered = false;
+  } else if (error51 instanceof MemoryApiError && error51.code === "memory_unreachable") {
+    const reason = error51.detail?.reason;
+    message2 = `The Loom memory service could not be reached: ${REASONS[reason ?? ""] ?? "the connection failed"}.`;
+    delivered = false;
   } else if (error51 instanceof MemoryApiError && error51.code === "memory_timeout") {
     message2 = "The Loom memory service did not answer in time.";
-  } else if (error51 instanceof MemoryApiError && error51.code === "memory_unreachable") {
-    message2 = "The Loom memory service could not be reached (the connection failed: network, DNS or refused).";
+  } else if (error51 instanceof MemoryApiError && error51.code === "memory_connection_lost") {
+    message2 = "The connection to the Loom memory service broke before it answered.";
+  } else if (error51 instanceof MemoryApiError && error51.status >= 500) {
+    message2 = `The Loom memory service returned an error (HTTP ${error51.status}).`;
   }
   if (!message2) return void 0;
-  return write ? `${message2} ${WRITE_AMBIGUOUS}` : `${message2} Retry later; memory_status shows whether recall is failing too.`;
+  if (!write) return `${message2} ${READ_RETRY}`;
+  return `${message2} ${delivered ? MAYBE_SAVED : NOT_SAVED}`;
 }
 
 // plugins/loom-memory/src/agent/bug-report.ts
@@ -42877,11 +42924,11 @@ var SESSION_NOT_FOUND_CODES = /* @__PURE__ */ new Set(["ref_not_found", "ref_has
 var SERVER_TOO_OLD = "This Loom server is too old for read_session: it has no /retrieve/session or /retrieve/topic-sources endpoint (added in nd-cloud #608). Read single utterances with memory_read instead.";
 function explain(error51) {
   if (!(error51 instanceof MemoryApiError)) return error51 instanceof Error ? error51 : new Error(String(error51));
-  const failure = memoryFailureMessage(error51);
-  if (failure) return new Error(failure);
   if (error51.status === 404 && !SESSION_NOT_FOUND_CODES.has(error51.code)) return new Error(SERVER_TOO_OLD);
   const detail = error51.detail?.detail;
   if (error51.code === "read_timeout") return new Error("The session read hit the memory service's deadline (read_timeout). Retry, or ask for a smaller limit.");
+  const failure = memoryFailureMessage(error51);
+  if (failure) return new Error(failure);
   if (typeof detail === "string" && [400, 404].includes(error51.status)) return new Error(`${error51.code}: ${detail.replace(/\bwith fetch\b/g, "with memory_read")}`);
   return error51;
 }
@@ -42965,27 +43012,43 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
   const server = new McpServer({ name: "loom-memory", version: "0.4.6" }, { instructions: SERVER_INSTRUCTIONS });
   const getStore = async (scope) => typeof source === "function" ? source(scope) : source;
   registerBugReportTools(server, getStore, fetcher);
-  const memoryFor = (store) => createMemoryClient(store.config.url, { fetch: fetcher });
-  const authFor = async (store) => ({ token: await accessToken(store.home, store.config, fetcher), graph: store.config.graph });
+  const memoryFor = (store, call) => createMemoryClient(store.config.url, { signal: call.http, fetch: (async (url2, init) => {
+    init?.signal?.throwIfAborted();
+    call.sent = true;
+    return fetcher(url2, init);
+  }) });
+  const authFor = async (store) => {
+    try {
+      return { token: await accessToken(store.home, store.config, fetcher), graph: store.config.graph };
+    } catch (error51) {
+      if (!(error51 instanceof Error)) throw error51;
+      if (["TimeoutError", "AbortError"].includes(error51.name)) throw new AuthRefreshError("timeout");
+      if (error51.name === "TypeError") throw new AuthRefreshError("unreachable");
+      if (["ZodError", "SyntaxError"].includes(error51.name)) throw new AuthRefreshError("invalid_response");
+      throw error51;
+    }
+  };
   const json2 = (value2) => ({ content: [{ type: "text", text: JSON.stringify(value2) }] });
   const run = async (fn, scope = {}, write = false) => {
     const controller = new AbortController();
+    const call = { signal: controller.signal, http: AbortSignal.any([controller.signal, AbortSignal.timeout(deadlineMs - httpMarginMs(deadlineMs))]), sent: false };
     let timer;
     const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
-        reject(new ToolDeadlineError());
+        reject(new ToolDeadlineError(deadlineMs));
       }, deadlineMs);
     });
     try {
-      return json2(await Promise.race([(async () => fn(await getStore(scope), controller.signal))(), deadline]));
+      return json2(await Promise.race([(async () => fn(await getStore(scope), call))(), deadline]));
     } catch (error51) {
       if (error51 instanceof NotConnectedError && notSignedIn) return { ...json2({ error: await notSignedIn().catch(() => error51.message) }), isError: true };
-      const failure = memoryFailureMessage(error51, write);
+      const failure = memoryFailureMessage(error51, write, call.sent);
       if (failure) return { ...json2({ error: failure }), isError: true };
       return { ...json2({ error: error51 instanceof Error && !["ZodError", "SyntaxError"].includes(error51.name) ? error51.message : "Invalid Loom configuration or response." }), isError: true };
     } finally {
       clearTimeout(timer);
+      controller.abort();
     }
   };
   server.registerTool("memory_search", {
@@ -42998,10 +43061,10 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
       types: external_exports.array(external_exports.enum(["knowledge", "topic", "episode"])).min(1).optional().describe("Restrict result kinds. Default: all three.")
     },
     annotations: { readOnlyHint: true }
-  }, async ({ query, receipt, cwd, limit, types }) => run(async (store, signal) => {
+  }, async ({ query, receipt, cwd, limit, types }) => run(async (store, call) => {
     if (receipt) active(store, receipt);
-    const result = await memoryFor(store).query(await authFor(store), { text: query, limit, types });
-    signal.throwIfAborted();
+    const result = await memoryFor(store, call).query(await authFor(store), { text: query, limit, types });
+    call.signal.throwIfAborted();
     expose(store, receipt, result.results.map((hit) => hit.ref));
     return result.results.some((hit) => hit.type === "episode" || hit.ref.startsWith("ep:")) ? { ...result, next: "ep: results are single utterances. read_session with ref: <ep ref> reads the meeting or conversation around one in order." } : result;
   }, { receipt, cwd }));
@@ -43009,10 +43072,10 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
     description: "Read exact stored evidence using refs returned by recall or memory_search. An episode carries its session_id when it has one; read_session reads that session in order.",
     inputSchema: { refs: external_exports.array(ref).min(1).max(5), receipt: receiptArg, cwd: cwdArg },
     annotations: { readOnlyHint: true }
-  }, async ({ refs, receipt, cwd }) => run(async (store, signal) => {
+  }, async ({ refs, receipt, cwd }) => run(async (store, call) => {
     if (receipt) active(store, receipt);
-    const result = await memoryFor(store).read(await authFor(store), { refs, max_chars_per_item: 8e3 });
-    signal.throwIfAborted();
+    const result = await memoryFor(store, call).read(await authFor(store), { refs, max_chars_per_item: 8e3 });
+    call.signal.throwIfAborted();
     expose(store, receipt, result.results.map((hit) => hit.ref));
     return result;
   }, { receipt, cwd }));
@@ -43030,10 +43093,10 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
       cwd: cwdArg
     },
     annotations: { readOnlyHint: true }
-  }, async ({ receipt, cwd, ...args }) => run(async (store, signal) => {
+  }, async ({ receipt, cwd, ...args }) => run(async (store, call) => {
     if (receipt) active(store, receipt);
-    const result = await readSession(memoryFor(store), await authFor(store), args);
-    signal.throwIfAborted();
+    const result = await readSession(memoryFor(store, call), await authFor(store), args);
+    call.signal.throwIfAborted();
     if (args.ref) expose(store, receipt, [args.ref]);
     return result;
   }, { receipt, cwd }));
@@ -43041,7 +43104,7 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
     description: "Save a durable fact the user explicitly wants remembered. Search first. This writes user-sourced knowledge; do not use it for your own guesses. Experiences are captured automatically.",
     inputSchema: { content: external_exports.string().min(1), title: external_exports.string().optional(), receipt: receiptArg, cwd: cwdArg },
     annotations: { readOnlyHint: false, destructiveHint: false }
-  }, async ({ content, title, receipt, cwd }) => run(async (store) => memoryFor(store).remember(await authFor(store), { content, title }), { receipt, cwd }, true));
+  }, async ({ content, title, receipt, cwd }) => run(async (store, call) => memoryFor(store, call).remember(await authFor(store), { content, title }), { receipt, cwd }, true));
   server.registerTool("report_memory_use", {
     description: "Report the complete set of offered memories actually used on this turn, just before finishing. Empty means explicitly none. Only a completed turn sends feedback; a missing report stays unknown.",
     inputSchema: { receipt: external_exports.string().uuid(), picked: external_exports.array(ref).max(64) },
@@ -43668,9 +43731,9 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
   }
   async function ambiguous(base, error51, start) {
     const graphs2 = error51.detail.graphs ?? [];
-    const selection = { graphs: graphs2, error: `Sessions in this directory were captured to more than one graph (${graphs2.join(", ")}), so status cannot choose one without the current turn's receipt. Each graph's recall and queue are listed under graphs.` };
+    const selection = { graphs: graphs2, error: `Sessions in this directory were captured to more than one graph (${graphs2.join(", ")}), so status cannot choose one without the current turn's receipt. The recall and queue of each of these graphs are listed under graphs.` };
     const project = error51.detail.project;
-    const all = (await routing.all()).map((store) => ({ graph: store.config.graph ?? "personal", ...store.status() }));
+    const all = (await routing.all()).map((store) => ({ graph: store.config.graph ?? "personal", ...store.status() })).filter((entry) => graphs2.includes(entry.graph));
     const common = { graph: null, selection, project, graphs: all, account: base.config.userId };
     if (base.config.oauth?.needsReconnect) return { ...common, connection: "authentication_required", ...await signIn(start) };
     return {
