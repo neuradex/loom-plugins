@@ -121,6 +121,40 @@ describe("transcript speakers from unexpected values", () => {
 				"## 2026-12-12 (UTC)\n[10:00:00 ep:1] assistant: hello\n[10:00:01 ep:2] 42 [participant]: numbered");
 		}
 	});
+	it("never calls into a label or role that is not a string or number, withheld or not", () => {
+		const hostile = { toString: 0, valueOf: () => { throw new Error("called"); } } as unknown as string;
+		const text = renderTranscript([
+			ep(1, "2026-12-12T10:00:00Z", hostile, "", { withheld: true }),
+			ep(2, "2026-12-12T10:00:01Z", hostile, "readable"),
+			ep(3, "2026-12-12T10:00:02Z", null, "odd role", { actor_type: hostile }),
+		]);
+		expect(text.split("\n")).toEqual([
+			"## 2026-12-12 (UTC)",
+			`[10:00:00 ep:1] ${WITHHELD_SPEAKER}: ${WITHHELD_TEXT}`,
+			"[10:00:01 ep:2] participant: readable",
+			"[10:00:02 ep:3] unknown: odd role",
+		]);
+	});
+	it("prints an empty role as it always did", () => {
+		expect(renderTranscript([ep(1, "2026-12-12T10:00:00Z", null, "x", { actor_type: "" })])).toBe("## 2026-12-12 (UTC)\n[10:00:00 ep:1] : x");
+	});
+	it("merges a turn whose labels are null and empty, as it always did", () => {
+		expect(renderTranscript([
+			ep(1, "2026-12-12T10:00:00Z", null, "one", { actor_type: "assistant" }),
+			ep(2, "2026-12-12T10:00:01Z", "", "two", { actor_type: "assistant" }),
+		])).toBe("## 2026-12-12 (UTC)\n[10:00:00 ep:1 +1] assistant: one two");
+	});
+	it("does not merge different role and label pairs that would join to the same string", () => {
+		const text = renderTranscript([
+			ep(1, "2026-12-12T10:00:00Z", null, "one", { actor_type: "p|string:q" }),
+			ep(2, "2026-12-12T10:00:01Z", "q|-", "two", { actor_type: "p" }),
+			ep(3, "2026-12-12T10:00:02Z", 7 as unknown as string, "three"),
+			ep(4, "2026-12-12T10:00:03Z", "7", "four"),
+		]);
+		expect(text.split("\n").map((l) => l.slice(0, 18))).toEqual([
+			"## 2026-12-12 (UTC", "[10:00:00 ep:1] p|", "[10:00:01 ep:2] q|", "[10:00:02 ep:3] 7 ", "[10:00:03 ep:4] 7 ",
+		]);
+	});
 	it("merges only lines whose speaker values are exactly equal, even when they print alike", () => {
 		const text = renderTranscript([
 			ep(1, "2026-12-12T10:00:00Z", "Ann  Lee", "one"),

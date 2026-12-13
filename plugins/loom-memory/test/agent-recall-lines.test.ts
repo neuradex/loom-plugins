@@ -69,6 +69,24 @@ describe("compact recall cards", () => {
 		// A reference that names no character is left as written.
 		expect(compactCandidateLine(line('label="A&#xD800;B&#99999999;"'))!.line).toBe("ep:8 episode A&#xD800;B&#99999999; [participant] 2026-12-12 · hi");
 	});
+	it("takes the label only from the tag's own attributes, never from inside another attribute's value", () => {
+		const line = (attrs: string) => `<episode id="8" role="participant"${attrs} date="2026-12-12">\nhi\n</episode>`;
+		expect(compactCandidateLine(line(` note='label="Other"'`))!.line).toBe("ep:8 episode participant 2026-12-12 · hi");
+		expect(compactCandidateLine(line(` note='label="Other"' label='Ann'`))!.line).toBe("ep:8 episode Ann [participant] 2026-12-12 · hi");
+		expect(compactCandidateLine(line(` note="x label='Other'"`))!.line).toBe("ep:8 episode participant 2026-12-12 · hi");
+		// An attribute list that does not parse names no speaker.
+		expect(compactCandidateLine(line(` label="Ann" junk`))!.line).toBe("ep:8 episode participant 2026-12-12 · hi");
+	});
+	it("drops control characters from a label, NUL included, whether written or referenced", () => {
+		const line = `<episode id="8" role="participant" label="A&#0;B&#x1F;C\u0007D" date="2026-12-12">\nhi\n</episode>`;
+		expect(compactCandidateLine(line)!.line).toBe("ep:8 episode A B C D [participant] 2026-12-12 · hi");
+		expect(compactCandidateLine(line.replace(/label="[^"]*"/, 'label="&#0;"'))!.line).toBe("ep:8 episode participant 2026-12-12 · hi");
+	});
+	it("leaves the text of a card exactly as before: only the label's references are decoded", () => {
+		const line = `<episode id="8" role="user" label="&#x41;nn" date="2026-12-12">\nA &amp;#x26; B &amp;#0; &amp;amp;\n</episode>`;
+		expect(compactCandidateLine(line)!.line).toBe("ep:8 episode Ann [user] 2026-12-12 · A &#x26; B &#0; &amp;");
+		expect(compactCandidateLine(line.replace(' label="&#x41;nn"', ""))!.line).toBe("ep:8 episode user 2026-12-12 · A &#x26; B &#0; &amp;");
+	});
 	it("keeps markup and the card's delimiters out of a speaker label", () => {
 		const line = `<episode id="9" role="participant" label="&lt;note&gt; Memo: pending [x] · y" date="2026-12-12">\nhi\n</episode>`;
 		expect(compactCandidateLine(line)!.line).toBe("ep:9 episode ‹note› Memo： pending (x) ・ y [participant] 2026-12-12 · hi");

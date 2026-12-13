@@ -36,9 +36,10 @@ interface Line {
 	ref: string;
 	extra: number;
 	speaker: string;
-	/** The raw values the speaker was printed from: lines merge only when these match
-	 * exactly, so two labels that print alike ("Ann  Lee", "Ann Lee") stay apart. */
-	key: string;
+	/** The raw values the speaker was printed from: lines merge only when both match
+	 * exactly (===), so two labels that print alike ("Ann  Lee", "Ann Lee") stay apart. */
+	keyRole: Primitive;
+	keyLabel: Primitive;
 	texts: string[];
 	mergeable: boolean;
 }
@@ -48,11 +49,28 @@ export interface TranscriptOptions {
 	agentName?: string | null | undefined;
 }
 
-/** An episode's own label. The API sends a string or null; any other truthy value
- * is printed as text, as the renderer always did, rather than failing the page. */
+type Primitive = string | number | null;
+
+/** A value from the API as a string or number, or null for anything else. Nothing
+ * is called on it: an object's toString could be missing or throw. An empty string
+ * counts as absent, as it always printed. */
+function primitive(value: unknown): Primitive {
+	if (typeof value === "string") return value === "" ? null : value;
+	if (typeof value === "number") return value;
+	return null;
+}
+
+/** A role as the API sent it: text (empty included, printed as it always was) or a
+ * number; anything else is null and prints as "unknown". */
+function rolePrimitive(value: unknown): Primitive {
+	return typeof value === "string" || typeof value === "number" ? value : null;
+}
+
+/** An episode's own label: text, or a number printed as text as the renderer always
+ * did. Any other value is treated as no label. */
 function ownLabel(label: unknown): string | null {
-	if (!label) return null;
-	return speakerName(typeof label === "string" ? label : String(label));
+	const value = primitive(label);
+	return value === null ? null : speakerName(String(value));
 }
 
 /** The session's agent name counts only when it is a string. */
@@ -62,14 +80,10 @@ function agentLabel(name: unknown): string | null {
 
 function speakerOf(ep: MemorySessionEpisode, options: TranscriptOptions): string {
 	if (ep.withheld) return WITHHELD_SPEAKER;
-	const role = ep.actor_type ?? "unknown";
+	const raw = rolePrimitive(ep.actor_type);
+	const role = raw === null ? "unknown" : String(raw);
 	const label = ownLabel(ep.actor_label) ?? (role === "assistant" ? agentLabel(options.agentName) : null);
 	return label ? `${label} [${role}]` : role;
-}
-
-function speakerKey(ep: MemorySessionEpisode): string {
-	const value = (v: unknown) => v === null || v === undefined ? "-" : `${typeof v}:${String(v)}`;
-	return `${value(ep.actor_type)}|${value(ep.actor_label)}`;
 }
 
 function splitTs(ts: string): { date: string; time: string } {
@@ -88,15 +102,16 @@ export function mergeTurns(episodes: readonly MemorySessionEpisode[], options: T
 	for (const ep of episodes) {
 		const { date, time } = splitTs(ep.ts);
 		const speaker = speakerOf(ep, options);
-		const key = speakerKey(ep);
+		const keyRole = rolePrimitive(ep.actor_type);
+		const keyLabel = primitive(ep.actor_label);
 		const mergeable = !ep.withheld;
 		const text = ep.withheld ? WITHHELD_TEXT : oneLine(ep.content);
 		const prev = lines.at(-1);
-		if (prev && prev.mergeable && mergeable && prev.key === key && prev.date === date) {
+		if (prev && prev.mergeable && mergeable && prev.keyRole === keyRole && prev.keyLabel === keyLabel && prev.date === date) {
 			lines[lines.length - 1] = { ...prev, extra: prev.extra + 1, texts: [...prev.texts, text] };
 			continue;
 		}
-		lines.push({ date, time, ref: ep.ref, extra: 0, speaker, key, texts: [text], mergeable });
+		lines.push({ date, time, ref: ep.ref, extra: 0, speaker, keyRole, keyLabel, texts: [text], mergeable });
 	}
 	return lines;
 }

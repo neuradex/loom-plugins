@@ -33917,7 +33917,7 @@ async function drain(store, fetcher = fetch, force = false) {
 // plugins/loom-memory/src/agent/speaker.ts
 var NEUTRAL = { "[": "(", "]": ")", "<": "\u2039", ">": "\u203A", ":": "\uFF1A", "\xB7": "\u30FB" };
 function speakerName(value) {
-  const text = value.replace(/\s+/g, " ").trim().replace(/[[\]<>:·]/g, (c) => NEUTRAL[c]);
+  const text = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim().replace(/[[\]<>:·]/g, (c) => NEUTRAL[c]);
   return text || null;
 }
 
@@ -33926,17 +33926,33 @@ var RECALL_BLOCK_CHARS = 8e3;
 var RECALL_SNIPPET_CHARS = 300;
 var PREFIX = { knowledge: "kn", topic: "tp", episode: "ep" };
 var SPOKEN_TYPES = /* @__PURE__ */ new Set(["text", "input_text", "output_text"]);
-var NAMED = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
 function unescapeXml(s) {
-  return s.replace(/&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-fA-F]+);/g, (whole, ref2) => {
+  return s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+}
+function attr(attrs, name) {
+  return new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1];
+}
+var NAMED = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
+function decodeAttr(value) {
+  return value.replace(/&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-fA-F]+);/g, (whole, ref2) => {
     if (!ref2.startsWith("#")) return NAMED[ref2];
     const code = ref2[1] === "x" ? Number.parseInt(ref2.slice(2), 16) : Number.parseInt(ref2.slice(1), 10);
     const valid = code <= 1114111 && !(code >= 55296 && code <= 57343);
     return valid ? String.fromCodePoint(code) : whole;
   });
 }
-function attr(attrs, name) {
-  return new RegExp(`(?:^|\\s)${name}="([^"]*)"`).exec(attrs)?.[1];
+function labelAttr(attrs) {
+  const re = /\s+([A-Za-z_:][-\w:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
+  let label;
+  let at = 0;
+  for (; ; ) {
+    re.lastIndex = at;
+    const m = re.exec(attrs);
+    if (!m) break;
+    if (m[1] === "label" && label === void 0) label = m[2] ?? m[3];
+    at = re.lastIndex;
+  }
+  return /^\s*\/?\s*$/.test(attrs.slice(at)) ? label : void 0;
 }
 function squash(s) {
   return s.replace(/\s+/g, " ").trim();
@@ -33993,7 +34009,7 @@ function compactCandidateLine(line, snippetChars = RECALL_SNIPPET_CHARS) {
   }
   if (!text) return null;
   const role = attr(attrs, "role");
-  const label = speakerName(unescapeXml(attr(attrs, "label") ?? ""));
+  const label = speakerName(decodeAttr(labelAttr(attrs) ?? ""));
   const speaker = label ? `${label} [${role ?? "unknown"}]` : role;
   return { ref: ref2, line: `${[ref2, kind, speaker, date5].filter(Boolean).join(" ")} \xB7 ${snippet(text, snippetChars)}` };
 }
@@ -42619,22 +42635,27 @@ function registerBugReportTools(server, getStore, fetcher = fetch) {
 // plugins/loom-memory/src/agent/transcript.ts
 var WITHHELD_TEXT = "(text not visible to you)";
 var WITHHELD_SPEAKER = "(another member)";
+function primitive(value) {
+  if (typeof value === "string") return value === "" ? null : value;
+  if (typeof value === "number") return value;
+  return null;
+}
+function rolePrimitive(value) {
+  return typeof value === "string" || typeof value === "number" ? value : null;
+}
 function ownLabel(label) {
-  if (!label) return null;
-  return speakerName(typeof label === "string" ? label : String(label));
+  const value = primitive(label);
+  return value === null ? null : speakerName(String(value));
 }
 function agentLabel(name) {
   return typeof name === "string" ? speakerName(name) : null;
 }
 function speakerOf(ep, options) {
   if (ep.withheld) return WITHHELD_SPEAKER;
-  const role = ep.actor_type ?? "unknown";
+  const raw = rolePrimitive(ep.actor_type);
+  const role = raw === null ? "unknown" : String(raw);
   const label = ownLabel(ep.actor_label) ?? (role === "assistant" ? agentLabel(options.agentName) : null);
   return label ? `${label} [${role}]` : role;
-}
-function speakerKey(ep) {
-  const value = (v) => v === null || v === void 0 ? "-" : `${typeof v}:${String(v)}`;
-  return `${value(ep.actor_type)}|${value(ep.actor_label)}`;
 }
 function splitTs(ts) {
   const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})/.exec(ts);
@@ -42648,15 +42669,16 @@ function mergeTurns(episodes, options = {}) {
   for (const ep of episodes) {
     const { date: date5, time: time3 } = splitTs(ep.ts);
     const speaker = speakerOf(ep, options);
-    const key = speakerKey(ep);
+    const keyRole = rolePrimitive(ep.actor_type);
+    const keyLabel = primitive(ep.actor_label);
     const mergeable = !ep.withheld;
     const text = ep.withheld ? WITHHELD_TEXT : oneLine(ep.content);
     const prev = lines.at(-1);
-    if (prev && prev.mergeable && mergeable && prev.key === key && prev.date === date5) {
+    if (prev && prev.mergeable && mergeable && prev.keyRole === keyRole && prev.keyLabel === keyLabel && prev.date === date5) {
       lines[lines.length - 1] = { ...prev, extra: prev.extra + 1, texts: [...prev.texts, text] };
       continue;
     }
-    lines.push({ date: date5, time: time3, ref: ep.ref, extra: 0, speaker, key, texts: [text], mergeable });
+    lines.push({ date: date5, time: time3, ref: ep.ref, extra: 0, speaker, keyRole, keyLabel, texts: [text], mergeable });
   }
   return lines;
 }
