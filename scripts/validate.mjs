@@ -18,11 +18,7 @@ const mcp = await json(`${base}/.mcp.json`);
 assert.equal(mcp.mcpServers.loom.url, 'https://api.neuradex.ai/mcp');
 assert.equal(mcp.mcpServers.loom.type, 'http');
 assert.equal(mcp.mcpServers['loom-memory'].args[0], '${CLAUDE_PLUGIN_ROOT}/dist/cli.js');
-// Claude Code's remote `loom` connection takes the plugin's own sign-in through its
-// headersHelper; Codex has no such field and keeps its own login.
-assert.equal(mcp.mcpServers.loom.headersHelper, 'node "${CLAUDE_PLUGIN_ROOT}/dist/cli.js" mcp-headers');
-const { headersHelper: _claudeOnly, ...portable } = mcp.mcpServers.loom;
-assert.deepEqual(codex.mcpServers.loom, portable);
+assert.deepEqual(codex.mcpServers.loom, mcp.mcpServers.loom);
 assert.equal(codex.mcpServers['loom-memory'].cwd, '.');
 assert.deepEqual(codex.mcpServers['loom-memory'].args, ['dist/cli.js', 'mcp']);
 assert.equal((await json(`${base}/hooks/hooks.json`)).hooks.SessionEnd[0].hooks[0].timeout, 3);

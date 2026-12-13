@@ -8,7 +8,7 @@ import { sessionOrientation } from "./orientation.js";
 import { readSettings } from "./settings.js";
 import { adoptEnrollment, connectionHook, createRuntime, mergeHookOutput } from "./runtime.js";
 import { ALREADY_CONNECTED, CODE_TTL_TEXT, detachedListener, directLoginLink, finishLoginFromUrl, LoginError, loginLink, runLoginListener, shellQuote } from "./login.js";
-import { currentEnrollment, mcpHeaders } from "./auth.js";
+import { currentEnrollment } from "./auth.js";
 import { Routing } from "./routing.js";
 import { createSupervisedServer } from "./supervisor.js";
 
@@ -83,12 +83,6 @@ async function main(): Promise<void> {
 			`then copy the address of the page that fails to load (it starts with http://127.0.0.1:${direct.port}/callback?) and, within ${CODE_TTL_TEXT}, run:`,
 			`  node ${shellQuote(CLI_PATH)} login --callback '<address>'`,
 		].join("\n"));
-		return;
-	}
-	if (command === "mcp-headers") {
-		// The host's headersHelper for the remote `loom` server: the plugin's own sign-in,
-		// so that server needs no second login. Prints only a JSON object.
-		process.stdout.write(JSON.stringify(await mcpHeaders(dataHome(), process.env.CLAUDE_CODE_MCP_SERVER_URL)));
 		return;
 	}
 	if (!["hook", "mcp", "mcp-worker", "flush", "status"].includes(command ?? "")) {

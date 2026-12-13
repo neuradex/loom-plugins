@@ -109,21 +109,13 @@ per session, never the link). The sign-in part of a hook keeps to a deadline 10 
 the hook process started, within the hooks' 12. The listener wait and the auth-lock wait are cut
 to fit, and if the lock is busy the request is left to `memory_status`.
 
-That host notice is about the remote `loom` server, which Claude Code connects to by itself.
-Its `.mcp.json` entry now has a `headersHelper` (`cli.js mcp-headers`) that gives Claude Code the
-plugin's own credential, a token Loom issued for its MCP endpoint. It gives it only for exactly
-the enrolled Loom's `/mcp` URL (`CLAUDE_CODE_MCP_SERVER_URL`, one trailing slash at most), and
-never on any error. It first checks the token with one request to that endpoint.
-- A token Loom rejects before its expiry is refreshed once.
-- If the fresh token is rejected too, or the refresh is refused, the sign-in is marked to need
-  reconnecting. The helper then gives no header, so Claude Code falls back to its own OAuth, the
-  login link is offered again, and a new browser sign-in may replace the credential.
-- The helper ends within 7 seconds, well inside Claude Code's 10-second limit: a 1-second
-  auth-lock wait, a 3-second refresh timeout and 1.5-second checks. A busy lock or a slow Loom
-  gives `{}`, never a helper killed after Loom rotated the refresh token. Once the
-plugin is signed in, `loom` connects with no second login: from the next session, or right away
-after Reconnect in `/mcp`. Before sign-in the notice remains, and the login line says the plugin
-sign-in clears it. Codex, which has no `headersHelper`, keeps its own login for `loom`.
+That host notice is about the remote `loom` server, which Claude Code connects to by itself
+with its own MCP login. It may keep saying the server needs authentication after the plugin is
+signed in: the plugin login alone is enough for capture and recall, and the remote server only
+adds its own tools (search, fetch, remember) once authenticated in `/mcp`. The login line says
+so. A token refresh waits at most 8 seconds for Loom to answer; once Loom has answered, the
+rotated refresh token is read and saved with no timeout in between, so a slow answer never
+leaves the installation with a refresh token Loom has already replaced.
 
 The plugin runs the OAuth itself, as a public client of Loom's existing authorization server
 (Dynamic Client Registration, authorization code with S256 PKCE, `resource` set to the MCP

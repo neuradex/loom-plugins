@@ -31449,7 +31449,8 @@ async function completeConnection(encrypted, home = dataHome(), fetcher = fetch)
   if (payload.expires_at < Date.now() || payload.expires_at > Date.now() + 18e4) throw new Error("Loom connection response expired.");
   await enroll(home, payload, payload.user_id, fetcher);
 }
-async function accessToken(home, current, fetcher = fetch, rejectedToken, limits = {}) {
+var refreshLimits = { timeoutMs: 8e3 };
+async function accessToken(home, current, fetcher = fetch, rejectedToken) {
   if (!current.oauth) return current.token;
   return authLock(home, async () => {
     const latest = await readConfig(home);
@@ -31459,13 +31460,20 @@ async function accessToken(home, current, fetcher = fetch, rejectedToken, limits
       Object.assign(current, { ...latest, graph: current.graph });
       return latest.token;
     }
-    const response = await fetcher(`${latest.url}/oauth/token`, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: latest.oauth.refreshToken }),
-      redirect: "error",
-      signal: AbortSignal.timeout(limits.timeoutMs ?? 8e3)
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), refreshLimits.timeoutMs);
+    let response;
+    try {
+      response = await fetcher(`${latest.url}/oauth/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: latest.oauth.refreshToken }),
+        redirect: "error",
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timer);
+    }
     if (!response.ok) {
       if (response.status === 400 || response.status === 401) {
         latest.oauth.needsReconnect = true;
@@ -31484,59 +31492,7 @@ async function accessToken(home, current, fetcher = fetch, rejectedToken, limits
     await saveConfig(updated, home);
     Object.assign(current, { ...updated, graph: current.graph });
     return updated.token;
-  }, limits.lockWaitMs);
-}
-var MCP_HEADERS_BUDGET_MS = 7e3;
-var HELPER_LOCK_WAIT_MS = 1e3;
-var HELPER_REFRESH_TIMEOUT_MS = 3e3;
-var HELPER_PROBE_TIMEOUT_MS = 1500;
-async function tokenVerdict(endpoint, token, fetcher, timeoutMs) {
-  if (timeoutMs < 200) return "unknown";
-  try {
-    const response = await fetcher(endpoint, {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "loom-memory-headers", version: "1" } } })
-    });
-    await response.body?.cancel();
-    return response.status === 401 ? "rejected" : response.ok ? "ok" : "unknown";
-  } catch {
-    return "unknown";
-  }
-}
-async function markRejected(home, token) {
-  await authLock(home, async () => {
-    const latest = await readConfig(home);
-    if (latest.oauth && latest.token === token && !latest.oauth.needsReconnect) {
-      await saveConfig({ ...latest, oauth: { ...latest.oauth, needsReconnect: true } }, home);
-    }
-  }, HELPER_LOCK_WAIT_MS);
-}
-async function mcpHeaders(home, serverUrl, fetcher = fetch) {
-  const started = Date.now();
-  const left = () => MCP_HEADERS_BUDGET_MS - (Date.now() - started);
-  try {
-    const config2 = await readConfig(home);
-    if (!config2.oauth || config2.oauth.needsReconnect || !serverUrl) return {};
-    const endpoint = `${config2.url.replace(/\/+$/, "")}/mcp`;
-    if (serverUrl !== endpoint && serverUrl !== `${endpoint}/`) return {};
-    const limits = { lockWaitMs: HELPER_LOCK_WAIT_MS, timeoutMs: HELPER_REFRESH_TIMEOUT_MS };
-    const before = config2.token;
-    let token = await accessToken(home, config2, fetcher, void 0, limits);
-    if (await tokenVerdict(endpoint, token, fetcher, Math.min(HELPER_PROBE_TIMEOUT_MS, left())) !== "rejected") return { Authorization: `Bearer ${token}` };
-    if (token === before) {
-      if (left() < HELPER_LOCK_WAIT_MS + HELPER_REFRESH_TIMEOUT_MS + HELPER_PROBE_TIMEOUT_MS) return {};
-      token = await accessToken(home, config2, fetcher, token, limits);
-      const verdict = await tokenVerdict(endpoint, token, fetcher, Math.min(HELPER_PROBE_TIMEOUT_MS, left()));
-      if (verdict !== "rejected") return { Authorization: `Bearer ${token}` };
-    }
-    await markRejected(home, token);
-    return {};
-  } catch {
-    return {};
-  }
+  });
 }
 
 // plugins/loom-memory/src/agent/capture-lock.ts
@@ -43444,7 +43400,7 @@ function loginGuidance(given, cliPath) {
   const cli = cliPath ? `node ${shellQuote(cliPath)} login` : "the plugin's `node dist/cli.js login`";
   return `Loom memory is not signed in, so automatic capture and recall are off. Give the person this link to open in a browser on this machine: ${link.url} \u2014 after they sign in, capture and recall start by themselves; there is no /mcp step, restart or tool call to make. Do not open or fetch the link yourself: it only works as the person's own browser visit. If their browser is on another machine, they forward the port first (ssh -L ${port}:127.0.0.1:${port} <this host>) and open the same link there. Without port forwarding, the person runs ${cli} in a terminal on this host: it prints a direct link and the port its sign-in returns to (usually ${port}, but the command's own output is what counts). After signing in through that link, the page at http://127.0.0.1:<that port>${CALLBACK_PATH}?\u2026 fails to load; its full address, pasted within ${CODE_TTL_TEXT}, goes unchanged to the local complete_connection as callback_url (or to the command it printed).`;
 }
-var loginLine = (link) => shown(link) ? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent). This also signs in the \`loom\` server that /mcp lists as needing authentication, from the next session or after Reconnect in /mcp.` : "Loom memory is off until you sign in: ask the agent for a login link.";
+var loginLine = (link) => shown(link) ? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent). If /mcp says the \`loom\` server needs authentication, that is a separate optional connection: this sign-in alone turns on capture and recall.` : "Loom memory is off until you sign in: ask the agent for a login link.";
 
 // plugins/loom-memory/src/agent/runtime.ts
 async function adoptEnrollment(routing) {
@@ -44663,10 +44619,6 @@ async function main() {
       `then copy the address of the page that fails to load (it starts with http://127.0.0.1:${direct.port}/callback?) and, within ${CODE_TTL_TEXT}, run:`,
       `  node ${shellQuote(CLI_PATH)} login --callback '<address>'`
     ].join("\n"));
-    return;
-  }
-  if (command === "mcp-headers") {
-    process.stdout.write(JSON.stringify(await mcpHeaders(dataHome(), process.env.CLAUDE_CODE_MCP_SERVER_URL)));
     return;
   }
   if (!["hook", "mcp", "mcp-worker", "flush", "status"].includes(command ?? "")) {
