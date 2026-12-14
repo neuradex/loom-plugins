@@ -39,7 +39,7 @@ Details:
 - The same file reached through another path, such as a symlink, keeps its saved position. A file that was truncated and rewritten is read from the start.
 - A record's id is a hash of the line as read, so reading a line again does not store it twice.
 - Large records are split into parts and can be rebuilt from their metadata. A single line over 16 MiB, invalid JSON or a full queue stops that transcript at its position and is reported in the status. Nothing is dropped.
-- Records are grouped into segments. A segment closes after 60 seconds without activity, at the end of a session, or at the end of a turn once it is 5 minutes old. It stays open while its transcript has a reading error. When all its records are uploaded, the plugin asks Loom to process it.
+- Records are grouped into segments. A segment closes after 60 seconds without activity, at the end of a session, or at the end of a turn once it is 5 minutes old. It stays open while its transcript has a reading error. When all its records are uploaded, the plugin asks Loom to process it. The queue is indexed by segment, so this check does not read the whole queue; the database adds the index when it is opened.
 
 ## Delivery
 
