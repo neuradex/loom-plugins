@@ -4002,10 +4002,10 @@ var require_resolve_block_map = __commonJS({
       let offset = bm.offset;
       let commentEnd = null;
       for (const collItem of bm.items) {
-        const { start, key, sep, value: value2 } = collItem;
+        const { start, key, sep: sep2, value: value2 } = collItem;
         const keyProps = resolveProps.resolveProps(start, {
           indicator: "explicit-key-ind",
-          next: key ?? sep?.[0],
+          next: key ?? sep2?.[0],
           offset,
           onError,
           parentIndent: bm.indent,
@@ -4019,7 +4019,7 @@ var require_resolve_block_map = __commonJS({
             else if ("indent" in key && key.indent !== bm.indent)
               onError(offset, "BAD_INDENT", startColMsg);
           }
-          if (!keyProps.anchor && !keyProps.tag && !sep) {
+          if (!keyProps.anchor && !keyProps.tag && !sep2) {
             commentEnd = keyProps.end;
             if (keyProps.comment) {
               if (map2.comment)
@@ -4043,7 +4043,7 @@ var require_resolve_block_map = __commonJS({
         ctx.atKey = false;
         if (utilMapIncludes.mapIncludes(ctx, map2.items, keyNode))
           onError(keyStart, "DUPLICATE_KEY", "Map keys must be unique");
-        const valueProps = resolveProps.resolveProps(sep ?? [], {
+        const valueProps = resolveProps.resolveProps(sep2 ?? [], {
           indicator: "map-value-ind",
           next: value2,
           offset: keyNode.range[2],
@@ -4059,7 +4059,7 @@ var require_resolve_block_map = __commonJS({
             if (ctx.options.strict && keyProps.start < valueProps.found.offset - 1024)
               onError(keyNode.range, "KEY_OVER_1024_CHARS", "The : indicator must be at most 1024 chars after the start of an implicit block mapping key");
           }
-          const valueNode = value2 ? composeNode(ctx, value2, valueProps, onError) : composeEmptyNode(ctx, offset, sep, null, valueProps, onError);
+          const valueNode = value2 ? composeNode(ctx, value2, valueProps, onError) : composeEmptyNode(ctx, offset, sep2, null, valueProps, onError);
           if (ctx.schema.compat)
             utilFlowIndentCheck.flowIndentCheck(bm.indent, value2, onError);
           offset = valueNode.range[2];
@@ -4150,7 +4150,7 @@ var require_resolve_end = __commonJS({
       let comment = "";
       if (end) {
         let hasSpace = false;
-        let sep = "";
+        let sep2 = "";
         for (const token of end) {
           const { source, type } = token;
           switch (type) {
@@ -4164,13 +4164,13 @@ var require_resolve_end = __commonJS({
               if (!comment)
                 comment = cb;
               else
-                comment += sep + cb;
-              sep = "";
+                comment += sep2 + cb;
+              sep2 = "";
               break;
             }
             case "newline":
               if (comment)
-                sep += source;
+                sep2 += source;
               hasSpace = true;
               break;
             default:
@@ -4213,18 +4213,18 @@ var require_resolve_flow_collection = __commonJS({
       let offset = fc.offset + fc.start.source.length;
       for (let i = 0; i < fc.items.length; ++i) {
         const collItem = fc.items[i];
-        const { start, key, sep, value: value2 } = collItem;
+        const { start, key, sep: sep2, value: value2 } = collItem;
         const props = resolveProps.resolveProps(start, {
           flow: fcName,
           indicator: "explicit-key-ind",
-          next: key ?? sep?.[0],
+          next: key ?? sep2?.[0],
           offset,
           onError,
           parentIndent: fc.indent,
           startOnNewline: false
         });
         if (!props.found) {
-          if (!props.anchor && !props.tag && !sep && !value2) {
+          if (!props.anchor && !props.tag && !sep2 && !value2) {
             if (i === 0 && props.comma)
               onError(props.comma, "UNEXPECTED_TOKEN", `Unexpected , in ${fcName}`);
             else if (i < fc.items.length - 1)
@@ -4278,8 +4278,8 @@ var require_resolve_flow_collection = __commonJS({
             }
           }
         }
-        if (!isMap && !sep && !props.found) {
-          const valueNode = value2 ? composeNode(ctx, value2, props, onError) : composeEmptyNode(ctx, props.end, sep, null, props, onError);
+        if (!isMap && !sep2 && !props.found) {
+          const valueNode = value2 ? composeNode(ctx, value2, props, onError) : composeEmptyNode(ctx, props.end, sep2, null, props, onError);
           coll.items.push(valueNode);
           offset = valueNode.range[2];
           if (isBlock(value2))
@@ -4291,7 +4291,7 @@ var require_resolve_flow_collection = __commonJS({
           if (isBlock(key))
             onError(keyNode.range, "BLOCK_IN_FLOW", blockMsg);
           ctx.atKey = false;
-          const valueProps = resolveProps.resolveProps(sep ?? [], {
+          const valueProps = resolveProps.resolveProps(sep2 ?? [], {
             flow: fcName,
             indicator: "map-value-ind",
             next: value2,
@@ -4302,8 +4302,8 @@ var require_resolve_flow_collection = __commonJS({
           });
           if (valueProps.found) {
             if (!isMap && !props.found && ctx.options.strict) {
-              if (sep)
-                for (const st of sep) {
+              if (sep2)
+                for (const st of sep2) {
                   if (st === valueProps.found)
                     break;
                   if (st.type === "newline") {
@@ -4320,7 +4320,7 @@ var require_resolve_flow_collection = __commonJS({
             else
               onError(valueProps.start, "MISSING_CHAR", `Missing , or : between ${fcName} items`);
           }
-          const valueNode = value2 ? composeNode(ctx, value2, valueProps, onError) : valueProps.found ? composeEmptyNode(ctx, valueProps.end, sep, null, valueProps, onError) : null;
+          const valueNode = value2 ? composeNode(ctx, value2, valueProps, onError) : valueProps.found ? composeEmptyNode(ctx, valueProps.end, sep2, null, valueProps, onError) : null;
           if (valueNode) {
             if (isBlock(value2))
               onError(valueNode.range, "BLOCK_IN_FLOW", blockMsg);
@@ -4500,7 +4500,7 @@ var require_resolve_block_scalar = __commonJS({
           chompStart = i + 1;
       }
       let value2 = "";
-      let sep = "";
+      let sep2 = "";
       let prevMoreIndented = false;
       for (let i = 0; i < contentStart; ++i)
         value2 += lines[i][0].slice(trimIndent) + "\n";
@@ -4517,24 +4517,24 @@ var require_resolve_block_scalar = __commonJS({
           indent = "";
         }
         if (type === Scalar.Scalar.BLOCK_LITERAL) {
-          value2 += sep + indent.slice(trimIndent) + content;
-          sep = "\n";
+          value2 += sep2 + indent.slice(trimIndent) + content;
+          sep2 = "\n";
         } else if (indent.length > trimIndent || content[0] === "	") {
-          if (sep === " ")
-            sep = "\n";
-          else if (!prevMoreIndented && sep === "\n")
-            sep = "\n\n";
-          value2 += sep + indent.slice(trimIndent) + content;
-          sep = "\n";
+          if (sep2 === " ")
+            sep2 = "\n";
+          else if (!prevMoreIndented && sep2 === "\n")
+            sep2 = "\n\n";
+          value2 += sep2 + indent.slice(trimIndent) + content;
+          sep2 = "\n";
           prevMoreIndented = true;
         } else if (content === "") {
-          if (sep === "\n")
+          if (sep2 === "\n")
             value2 += "\n";
           else
-            sep = "\n";
+            sep2 = "\n";
         } else {
-          value2 += sep + content;
-          sep = " ";
+          value2 += sep2 + content;
+          sep2 = " ";
           prevMoreIndented = false;
         }
       }
@@ -4717,25 +4717,25 @@ var require_resolve_flow_scalar = __commonJS({
         trimBoth = /^[ \t]+|[ \t]+$/g;
       }
       let res = match[1].replace(trimEnd, "");
-      let sep = " ";
+      let sep2 = " ";
       let pos = line.lastIndex;
       while (match = line.exec(source)) {
         const lm = match[1].replace(trimBoth, "");
         if (lm === "") {
-          if (sep === "\n")
-            res += sep;
+          if (sep2 === "\n")
+            res += sep2;
           else
-            sep = "\n";
+            sep2 = "\n";
         } else {
-          res += sep + lm;
-          sep = " ";
+          res += sep2 + lm;
+          sep2 = " ";
         }
         pos = line.lastIndex;
       }
       const last = /[ \t]*(.*)/sy;
       last.lastIndex = pos;
       match = last.exec(source);
-      return res + sep + (match?.[1] ?? "");
+      return res + sep2 + (match?.[1] ?? "");
     }
     function doubleQuotedValue(source, onError) {
       let res = "";
@@ -5545,14 +5545,14 @@ var require_cst_stringify = __commonJS({
         }
       }
     }
-    function stringifyItem({ start, key, sep, value: value2 }) {
+    function stringifyItem({ start, key, sep: sep2, value: value2 }) {
       let res = "";
       for (const st of start)
         res += st.source;
       if (key)
         res += stringifyToken(key);
-      if (sep)
-        for (const st of sep)
+      if (sep2)
+        for (const st of sep2)
           res += st.source;
       if (value2)
         res += stringifyToken(value2);
@@ -6719,18 +6719,18 @@ var require_parser = __commonJS({
         if (this.type === "map-value-ind") {
           const prev = getPrevProps(this.peek(2));
           const start = getFirstKeyStartProps(prev);
-          let sep;
+          let sep2;
           if (scalar.end) {
-            sep = scalar.end;
-            sep.push(this.sourceToken);
+            sep2 = scalar.end;
+            sep2.push(this.sourceToken);
             delete scalar.end;
           } else
-            sep = [this.sourceToken];
+            sep2 = [this.sourceToken];
           const map2 = {
             type: "block-map",
             offset: scalar.offset,
             indent: scalar.indent,
-            items: [{ start, key: scalar, sep }]
+            items: [{ start, key: scalar, sep: sep2 }]
           };
           this.onKeyLine = true;
           this.stack[this.stack.length - 1] = map2;
@@ -6883,15 +6883,15 @@ var require_parser = __commonJS({
                 } else if (isFlowToken(it.key) && !includesToken(it.sep, "newline")) {
                   const start2 = getFirstKeyStartProps(it.start);
                   const key = it.key;
-                  const sep = it.sep;
-                  sep.push(this.sourceToken);
+                  const sep2 = it.sep;
+                  sep2.push(this.sourceToken);
                   delete it.key;
                   delete it.sep;
                   this.stack.push({
                     type: "block-map",
                     offset: this.offset,
                     indent: this.indent,
-                    items: [{ start: start2, key, sep }]
+                    items: [{ start: start2, key, sep: sep2 }]
                   });
                 } else if (start.length > 0) {
                   it.sep = it.sep.concat(start, this.sourceToken);
@@ -7085,13 +7085,13 @@ var require_parser = __commonJS({
             const prev = getPrevProps(parent);
             const start = getFirstKeyStartProps(prev);
             fixFlowSeqItems(fc);
-            const sep = fc.end.splice(1, fc.end.length);
-            sep.push(this.sourceToken);
+            const sep2 = fc.end.splice(1, fc.end.length);
+            sep2.push(this.sourceToken);
             const map2 = {
               type: "block-map",
               offset: fc.offset,
               indent: fc.indent,
-              items: [{ start, key: fc, sep }]
+              items: [{ start, key: fc, sep: sep2 }]
             };
             this.onKeyLine = true;
             this.stack[this.stack.length - 1] = map2;
@@ -10320,7 +10320,7 @@ var require_compile = __commonJS({
       const schOrFunc = root.refs[ref2];
       if (schOrFunc)
         return schOrFunc;
-      let _sch = resolve3.call(this, root, ref2);
+      let _sch = resolve4.call(this, root, ref2);
       if (_sch === void 0) {
         const schema2 = (_a3 = root.localRefs) === null || _a3 === void 0 ? void 0 : _a3[ref2];
         const { schemaId } = this.opts;
@@ -10347,7 +10347,7 @@ var require_compile = __commonJS({
     function sameSchemaEnv(s1, s2) {
       return s1.schema === s2.schema && s1.root === s2.root && s1.baseId === s2.baseId;
     }
-    function resolve3(root, ref2) {
+    function resolve4(root, ref2) {
       let sch;
       while (typeof (sch = this.refs[ref2]) == "string")
         ref2 = sch;
@@ -11177,7 +11177,7 @@ var require_fast_uri = __commonJS({
       }
       return uri;
     }
-    function resolve3(baseURI, relativeURI, options) {
+    function resolve4(baseURI, relativeURI, options) {
       const schemelessOptions = options ? Object.assign({ scheme: "null" }, options) : { scheme: "null" };
       const {
         parsed: baseParsed,
@@ -11210,49 +11210,49 @@ var require_fast_uri = __commonJS({
       schemelessOptions.skipEscape = true;
       return serialize(resolved, schemelessOptions);
     }
-    function resolveComponent(base, relative2, options, skipNormalization) {
+    function resolveComponent(base, relative3, options, skipNormalization) {
       const target = {};
       if (!skipNormalization) {
         base = parse5(serialize(base, options), options);
-        relative2 = parse5(serialize(relative2, options), options);
+        relative3 = parse5(serialize(relative3, options), options);
       }
       options = options || {};
-      if (!options.tolerant && relative2.scheme) {
-        target.scheme = relative2.scheme;
-        target.userinfo = relative2.userinfo;
-        target.host = relative2.host;
-        target.port = relative2.port;
-        target.path = removeDotSegments(relative2.path || "");
-        target.query = relative2.query;
+      if (!options.tolerant && relative3.scheme) {
+        target.scheme = relative3.scheme;
+        target.userinfo = relative3.userinfo;
+        target.host = relative3.host;
+        target.port = relative3.port;
+        target.path = removeDotSegments(relative3.path || "");
+        target.query = relative3.query;
       } else {
-        if (relative2.userinfo !== void 0 || relative2.host !== void 0 || relative2.port !== void 0) {
-          target.userinfo = relative2.userinfo;
-          target.host = relative2.host;
-          target.port = relative2.port;
-          target.path = removeDotSegments(relative2.path || "");
-          target.query = relative2.query;
+        if (relative3.userinfo !== void 0 || relative3.host !== void 0 || relative3.port !== void 0) {
+          target.userinfo = relative3.userinfo;
+          target.host = relative3.host;
+          target.port = relative3.port;
+          target.path = removeDotSegments(relative3.path || "");
+          target.query = relative3.query;
         } else {
-          if (!relative2.path) {
+          if (!relative3.path) {
             target.path = base.path;
-            if (relative2.query !== void 0) {
-              target.query = relative2.query;
+            if (relative3.query !== void 0) {
+              target.query = relative3.query;
             } else {
               target.query = base.query;
             }
           } else {
-            if (relative2.path[0] === "/") {
-              target.path = removeDotSegments(relative2.path);
+            if (relative3.path[0] === "/") {
+              target.path = removeDotSegments(relative3.path);
             } else {
               if ((base.userinfo !== void 0 || base.host !== void 0 || base.port !== void 0) && !base.path) {
-                target.path = "/" + relative2.path;
+                target.path = "/" + relative3.path;
               } else if (!base.path) {
-                target.path = relative2.path;
+                target.path = relative3.path;
               } else {
-                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative2.path;
+                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative3.path;
               }
               target.path = removeDotSegments(target.path);
             }
-            target.query = relative2.query;
+            target.query = relative3.query;
           }
           target.userinfo = base.userinfo;
           target.host = base.host;
@@ -11260,7 +11260,7 @@ var require_fast_uri = __commonJS({
         }
         target.scheme = base.scheme;
       }
-      target.fragment = relative2.fragment;
+      target.fragment = relative3.fragment;
       return target;
     }
     function equal(uriA, uriB, options) {
@@ -11546,7 +11546,7 @@ var require_fast_uri = __commonJS({
     var fastUri = {
       SCHEMES,
       normalize,
-      resolve: resolve3,
+      resolve: resolve4,
       resolveComponent,
       equal,
       serialize,
@@ -14629,12 +14629,12 @@ var require_isexe = __commonJS({
         if (typeof Promise !== "function") {
           throw new TypeError("callback not provided");
         }
-        return new Promise(function(resolve3, reject) {
+        return new Promise(function(resolve4, reject) {
           isexe(path, options || {}, function(er, is) {
             if (er) {
               reject(er);
             } else {
-              resolve3(is);
+              resolve4(is);
             }
           });
         });
@@ -14700,27 +14700,27 @@ var require_which = __commonJS({
         opt = {};
       const { pathEnv, pathExt, pathExtExe } = getPathInfo(cmd, opt);
       const found = [];
-      const step = (i) => new Promise((resolve3, reject) => {
+      const step = (i) => new Promise((resolve4, reject) => {
         if (i === pathEnv.length)
-          return opt.all && found.length ? resolve3(found) : reject(getNotFoundError(cmd));
+          return opt.all && found.length ? resolve4(found) : reject(getNotFoundError(cmd));
         const ppRaw = pathEnv[i];
         const pathPart = /^".*"$/.test(ppRaw) ? ppRaw.slice(1, -1) : ppRaw;
         const pCmd = path.join(pathPart, cmd);
         const p = !pathPart && /^\.[\\\/]/.test(cmd) ? cmd.slice(0, 2) + pCmd : pCmd;
-        resolve3(subStep(p, i, 0));
+        resolve4(subStep(p, i, 0));
       });
-      const subStep = (p, i, ii) => new Promise((resolve3, reject) => {
+      const subStep = (p, i, ii) => new Promise((resolve4, reject) => {
         if (ii === pathExt.length)
-          return resolve3(step(i + 1));
+          return resolve4(step(i + 1));
         const ext = pathExt[ii];
         isexe(p + ext, { pathExt: pathExtExe }, (er, is) => {
           if (!er && is) {
             if (opt.all)
               found.push(p + ext);
             else
-              return resolve3(p + ext);
+              return resolve4(p + ext);
           }
-          return resolve3(subStep(p, i, ii + 1));
+          return resolve4(subStep(p, i, ii + 1));
         });
       });
       return cb ? step(0).then((res) => cb(null, res), cb) : step(0);
@@ -31389,7 +31389,7 @@ async function guarded(home, fn, waitMs) {
       } catch (error51) {
         if ((error51.errcode ?? 0) % 256 !== 5) throw new AuthLockFaultError(file2);
         if (Date.now() >= until) return GUARD_BUSY;
-        await new Promise((resolve3) => setTimeout(resolve3, 5));
+        await new Promise((resolve4) => setTimeout(resolve4, 5));
       }
     }
     try {
@@ -31460,7 +31460,7 @@ async function authLock(home, fn, waitMs = 1e4) {
       if (await evictIfStale(home, path)) continue;
       const left = deadline - Date.now() - LOCK_SLACK_MS;
       if (left <= 0) throw new AuthBusyError();
-      await new Promise((resolve3) => setTimeout(resolve3, Math.min(50, left)));
+      await new Promise((resolve4) => setTimeout(resolve4, Math.min(50, left)));
     }
   }
   const mine = await lstat(path).then((info) => info.ino, () => void 0);
@@ -31634,9 +31634,9 @@ async function authLock(home, fn, waitMs = 1e4) {
 async function mountPoint(path) {
   if (process.platform !== "linux") return false;
   const text = (error51) => error51 instanceof Error ? error51.message : String(error51);
-  let real, table;
+  let real2, table;
   try {
-    real = await realpath(path);
+    real2 = await realpath(path);
   } catch (error51) {
     return `${path} could not be resolved to check whether it is a mount point: ${text(error51)}`;
   }
@@ -31648,7 +31648,7 @@ async function mountPoint(path) {
   const unescape2 = (field) => field.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
   return table.split("\n").some((line) => {
     const field = line.split(" ")[4];
-    return field !== void 0 && unescape2(field) === real;
+    return field !== void 0 && unescape2(field) === real2;
   });
 }
 async function connectionRequest(home = dataHome(), lockWaitMs) {
@@ -33503,12 +33503,12 @@ var StdioServerTransport = class {
     this.onclose?.();
   }
   send(message2) {
-    return new Promise((resolve3) => {
+    return new Promise((resolve4) => {
       const json2 = serializeMessage(message2);
       if (this._stdout.write(json2)) {
-        resolve3();
+        resolve4();
       } else {
-        this._stdout.once("drain", resolve3);
+        this._stdout.once("drain", resolve4);
       }
     });
   }
@@ -33549,6 +33549,10 @@ function readProjectFile(file2) {
   }
 }
 function resolveProject(cwd) {
+  const { pinned: _, ...project } = findProject(cwd);
+  return project;
+}
+function findProject(cwd) {
   if (!isAbsolute(cwd)) throw new Error("Loom needs an absolute project cwd.");
   const start = resolve2(cwd);
   for (let dir = start; ; dir = dirname2(dir)) {
@@ -33556,9 +33560,9 @@ function resolveProject(cwd) {
     if (existsSync(file2)) {
       const doc = readProjectFile(file2);
       if (doc.graph != null && typeof doc.graph !== "string") throw new Error("Loom .loom.yml graph must be a string. Capture is paused until it is repaired.");
-      return { cwd: start, file: file2, graph: typeof doc.graph === "string" ? doc.graph.trim() || null : null };
+      return { cwd: start, file: file2, graph: typeof doc.graph === "string" ? doc.graph.trim() || null : null, pinned: Object.hasOwn(doc, "graph") };
     }
-    if (dirname2(dir) === dir) return { cwd: start, file: null, graph: null };
+    if (dirname2(dir) === dir) return { cwd: start, file: null, graph: null, pinned: false };
   }
 }
 function writeProjectGraph(file2, graph) {
@@ -34082,7 +34086,7 @@ function cursorHolds(source, file2) {
 }
 var WRITER_WAIT_MS = 3e3;
 var busy = (error51) => (error51.errcode ?? 0) % 256 === 5;
-var pause = () => new Promise((resolve3) => setTimeout(resolve3, 5));
+var pause = () => new Promise((resolve4) => setTimeout(resolve4, 5));
 var WriterBusy = class extends Error {
   name = "WriterBusy";
   constructor() {
@@ -34153,6 +34157,7 @@ var Store = class _Store {
     this.addSourceColumn("client_context", "TEXT");
     this.addSourceColumn("session_identity", "TEXT");
     this.addColumn("segments", "session_identity", "TEXT");
+    this.addColumn("project_sessions", "source", "TEXT");
     this.db.exec("CREATE TABLE IF NOT EXISTS project_graphs (graph TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS graph_switches (session TEXT PRIMARY KEY, value TEXT NOT NULL)");
     this.db.exec(`PRAGMA busy_timeout=${WRITER_WAIT_MS}`);
   }
@@ -35816,6 +35821,9 @@ function ago(ms) {
 function sessionOrientation(store, project, settings, now = Date.now()) {
   const graph = store.config.graph ?? "personal";
   const file2 = project?.file ?? null;
+  const env = project?.source === "env";
+  const pin = env ? " (LOOM_MEMORY_GRAPH)" : file2 ? " (.loom.yml)" : "";
+  const pinned = env ? ", chosen by the LOOM_MEMORY_GRAPH environment variable of this workspace (it outranks .loom.yml here)" : file2 ? `, pinned by ${file2}` : " (no .loom.yml; the person's personal memory)";
   const sessions = store.db.prepare("SELECT count(DISTINCT session) n FROM sources WHERE last_seen > ? AND session NOT LIKE '%:agent:%'").get(now - DAY).n;
   const queued = store.db.prepare("SELECT count(*) n FROM outbox").get().n;
   const delivery = store.get("delivery", { lastSuccess: 0 });
@@ -35823,9 +35831,9 @@ function sessionOrientation(store, project, settings, now = Date.now()) {
   const recall = store.get("recall", { status: "not_attempted" });
   const recallLine = recall.status === "ok" ? `ok (${ago(now - (recall.lastSuccessAt ?? now))})` : recall.status === "unavailable" ? `unavailable since ${ago(now - (recall.lastFailureAt ?? now))}${recall.lastError ? ` (${recall.lastError.kind})` : ""}` : "not attempted yet";
   const captured = `${sessions} session${sessions === 1 ? "" : "s"} captured`;
-  const systemMessage = `Loom \u2192 ${graph}${file2 ? " (.loom.yml)" : ""} \xB7 last 24h: ${captured} \xB7 ${upload} \xB7 queue ${queued} \xB7 recall ${recallLine}`;
+  const systemMessage = `Loom \u2192 ${graph}${pin} \xB7 last 24h: ${captured} \xB7 ${upload} \xB7 queue ${queued} \xB7 recall ${recallLine}`;
   const additionalContext = [
-    `Loom memory for this session \u2014 graph: ${graph}${file2 ? `, pinned by ${file2}` : " (no .loom.yml; the person's personal memory)"}.`,
+    `Loom memory for this session \u2014 graph: ${graph}${pinned}.`,
     `Capture is automatic through hooks: ${captured} in the last 24 h, ${upload}, ${queued} queued; nothing needs to be saved by hand.`,
     "Recall arrives with each prompt as cards (ref, kind, date, snippet) under a receipt; read a card's full text with memory_read (read_session reads a whole meeting or conversation in order) and call report_memory_use before finishing.",
     "Graph tools on this server: memory_status, list_graphs, switch_graph, create_graph \u2014 or /loom-memory:graph, /loom-memory:switch, /loom-memory:create. The remote `loom` server searches the same memory directly (search, fetch, remember).",
@@ -36122,6 +36130,47 @@ function registerGraphTools(server, routing, fetcher = fetch, notSignedIn, optio
 import { join as join9 } from "node:path";
 import { randomUUID as randomUUID8 } from "node:crypto";
 import { existsSync as existsSync3, statSync as statSync6 } from "node:fs";
+
+// plugins/loom-memory/src/agent/graph-source.ts
+import { realpathSync } from "node:fs";
+import { isAbsolute as isAbsolute3, relative as relative2, resolve as resolve3, sep } from "node:path";
+var GRAPH_SLUG = /^[a-z0-9][a-z0-9-]{0,49}(\/[a-z0-9][a-z0-9-]{0,49})?$/;
+function real(path) {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return resolve3(path);
+  }
+}
+function inside2(cwd, root) {
+  const rel = relative2(real(root), real(cwd));
+  return rel === "" || rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute3(rel);
+}
+function decideGraph(cwd, env = process.env) {
+  const { pinned, ...project } = findProject(cwd);
+  const fromFile = (note) => ({ ...project, source: project.file ? ".loom.yml" : "default", ...note ? { note } : {} });
+  const value2 = env.LOOM_MEMORY_GRAPH;
+  if (value2 === void 0) return fromFile();
+  const root = env.LOOM_MEMORY_GRAPH_ROOT;
+  if (root) {
+    if (!isAbsolute3(root)) return fromFile("LOOM_MEMORY_GRAPH is set but not used: LOOM_MEMORY_GRAPH_ROOT is not an absolute path.");
+    if (!inside2(project.cwd, root)) return fromFile(`LOOM_MEMORY_GRAPH is set but not used: this directory is outside LOOM_MEMORY_GRAPH_ROOT (${root}).`);
+  } else if (pinned) {
+    return fromFile(`LOOM_MEMORY_GRAPH is set but not used: ${project.file} sets graph, and without LOOM_MEMORY_GRAPH_ROOT the variable never overrides a .loom.yml.`);
+  }
+  const graph = value2.trim();
+  if (graph && !GRAPH_SLUG.test(graph)) {
+    throw new Error("LOOM_MEMORY_GRAPH is not a valid Loom graph slug (lowercase letters, digits and hyphens, optionally owner/name). Capture is paused until the launcher sets a valid slug, or an empty value for personal memory.");
+  }
+  return {
+    ...project,
+    graph: graph || null,
+    source: "env",
+    note: root ? `Set by LOOM_MEMORY_GRAPH for the workspace ${root}.` : "Set by LOOM_MEMORY_GRAPH (no LOOM_MEMORY_GRAPH_ROOT; no .loom.yml here sets a graph)."
+  };
+}
+
+// plugins/loom-memory/src/agent/routing.ts
 var RoutingError = class extends Error {
   /** ambiguous_cwd: the cwd's sessions went to more than one graph (`graphs`, `project`). */
   constructor(message2, kind, detail = {}) {
@@ -36147,14 +36196,20 @@ function ambiguity(project, graphs2) {
   });
   return { project, graphs: bindings.map((graph) => graph ?? "personal"), bindings };
 }
+function sourceOf(binding) {
+  return binding.source ?? (binding.file ? ".loom.yml" : "default");
+}
 function bind(base, binding) {
-  base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(binding.session, binding.cwd, binding.file, binding.graph);
+  base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph,source) VALUES (?,?,?,?,?)").run(binding.session, binding.cwd, binding.file, binding.graph, binding.source ?? null);
 }
 var Routing = class {
-  constructor(home) {
+  /** `env` holds LOOM_MEMORY_GRAPH and LOOM_MEMORY_GRAPH_ROOT (see graph-source.ts). */
+  constructor(home, env = process.env) {
     this.home = home;
+    this.env = env;
   }
   home;
+  env;
   stores = /* @__PURE__ */ new Map();
   identity;
   open(config2) {
@@ -36235,7 +36290,8 @@ var Routing = class {
       return { store: this.open({ ...base.config, graph: project.graph ?? void 0 }), project };
     }
     if (scope.cwd) {
-      const project = resolveProject(scope.cwd);
+      const decided = decideGraph(scope.cwd, this.env);
+      const { source: _source, note: _note, ...project } = decided;
       const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=?").all(project.cwd);
       const graphs2 = new Set(bindings.map((binding) => binding.graph));
       if (graphs2.size > 1) throw new RoutingError(
@@ -36243,9 +36299,10 @@ var Routing = class {
         "ambiguous_cwd",
         ambiguity(project, [...graphs2])
       );
-      if (bindings[0]) project.graph = bindings[0].graph;
-      const config2 = { ...base.config, graph: bindings[0] || project.file ? project.graph ?? void 0 : base.config.graph };
-      return { store: waiting ? await this.opening(config2, waiting) : this.open(config2), project };
+      const recorded = bindings[0] && { ...project, graph: bindings[0].graph, source: sourceOf(bindings[0]) };
+      const routed = recorded ? recorded.source === decided.source && decided.note ? { ...recorded, note: decided.note } : recorded : decided;
+      const config2 = { ...base.config, graph: routed.source === "default" ? base.config.graph : routed.graph ?? void 0 };
+      return { store: waiting ? await this.opening(config2, waiting) : this.open(config2), project: routed };
     }
     if ((await this.all(waiting)).some((store) => store !== base)) {
       throw new RoutingError("Pass the current Loom receipt or an absolute project cwd so the tool uses the correct .loom.yml graph.", "scope_required");
@@ -36258,12 +36315,14 @@ var Routing = class {
     const existing = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session);
     if (existing) return { binding: existing, existing: true };
     const legacy = base.db.prepare("SELECT 1 FROM sources WHERE session=? UNION SELECT 1 FROM receipts WHERE session=? LIMIT 1").get(session, session);
-    const selected = cwd ? resolveProject(cwd) : void 0;
+    const selected = !cwd ? void 0 : legacy ? { ...resolveProject(cwd), source: "default" } : decideGraph(cwd, this.env);
+    const source = legacy || !selected ? "default" : selected.source;
     return { existing: false, binding: {
       session,
       cwd: cwd ?? "",
       file: selected?.file ?? null,
-      graph: legacy || !selected?.file ? base.config.graph ?? null : selected.graph
+      source,
+      graph: source === "default" ? base.config.graph ?? null : selected.graph
     } };
   }
   /** Caller holds capture.lock. The journal makes partial cross-database progress
@@ -36300,7 +36359,7 @@ var Routing = class {
         }, waiting);
         writeProjectGraph(change2.file, change2.graph);
         await base.writeTransaction(() => {
-          base.db.prepare("INSERT OR REPLACE INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(change2.session, change2.cwd, change2.file, change2.graph);
+          base.db.prepare("INSERT OR REPLACE INTO project_sessions(session,cwd,file,graph,source) VALUES (?,?,?,?,'.loom.yml')").run(change2.session, change2.cwd, change2.file, change2.graph);
           change2.phase = "applied";
           base.db.prepare("UPDATE graph_switches SET value=? WHERE session=?").run(JSON.stringify(change2), change2.session);
         }, waiting);
@@ -36353,7 +36412,7 @@ var Routing = class {
           await base.writeTransaction(() => {
             snapshot = void 0;
             if (!unchanged()) bind(base, binding);
-            base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file2, session);
+            base.db.prepare("UPDATE project_sessions SET file=?,source='.loom.yml' WHERE session=?").run(file2, session);
             snapshot = projectFileSnapshot(file2);
             snapshot.written(writeProjectGraph(file2, graph));
           }, proceed);
@@ -36361,7 +36420,7 @@ var Routing = class {
           snapshot?.undo();
           throw error51;
         }
-        return { switched: false, graph: graph ?? "personal", file: file2 };
+        return { switched: false, graph: graph ?? "personal", file: file2, ...this.envNote(binding.cwd) };
       }
       const sources = current.sources().filter((source) => !source.sealed && source.session === session);
       let bound = existing;
@@ -36373,7 +36432,7 @@ var Routing = class {
       }
       for (const source of sources) {
         for (let i = 0; ; i++) {
-          await new Promise((resolve3) => setImmediate(resolve3));
+          await new Promise((resolve4) => setImmediate(resolve4));
           proceed();
           await collectWaiting(current, source.id, proceed);
           if (caughtUp(current, source, i)) break;
@@ -36387,8 +36446,19 @@ var Routing = class {
         base.db.prepare("INSERT INTO graph_switches VALUES (?,?)").run(session, JSON.stringify(change2));
       }, proceed);
       await this.recover(proceed);
-      return { switched: true, graph: graph ?? "personal", file: file2, effective: "subsequent_capture", feedback: "existing_receipts_keep_original_graph" };
+      return { switched: true, graph: graph ?? "personal", file: file2, effective: "subsequent_capture", feedback: "existing_receipts_keep_original_graph", ...this.envNote(binding.cwd) };
     });
+  }
+  /** A switch writes .loom.yml, which LOOM_MEMORY_GRAPH outranks for new sessions here. */
+  envNote(cwd) {
+    let decided;
+    try {
+      decided = decideGraph(cwd, this.env);
+    } catch {
+      return { note: "LOOM_MEMORY_GRAPH is set to a value that is not a graph slug; new sessions here pause capture until it is fixed." };
+    }
+    if (decided.source !== "env") return {};
+    return { note: `This session switched, but LOOM_MEMORY_GRAPH (${decided.graph ?? "personal"}) still decides the graph of new sessions started in this directory; change the workspace's graph where the variable is set (the Orca Loom panel) to change those.` };
   }
   close() {
     for (const store of this.stores.values()) store.close();
@@ -42309,7 +42379,7 @@ var Protocol = class {
           return;
         }
         const pollInterval = task2.pollInterval ?? this._options?.defaultTaskPollInterval ?? 1e3;
-        await new Promise((resolve3) => setTimeout(resolve3, pollInterval));
+        await new Promise((resolve4) => setTimeout(resolve4, pollInterval));
         options?.signal?.throwIfAborted();
       }
     } catch (error51) {
@@ -42326,7 +42396,7 @@ var Protocol = class {
    */
   request(request2, resultSchema, options) {
     const { relatedRequestId, resumptionToken, onresumptiontoken, task, relatedTask } = options ?? {};
-    return new Promise((resolve3, reject) => {
+    return new Promise((resolve4, reject) => {
       const earlyReject = (error51) => {
         reject(error51);
       };
@@ -42404,7 +42474,7 @@ var Protocol = class {
           if (!parseResult.success) {
             reject(parseResult.error);
           } else {
-            resolve3(parseResult.data);
+            resolve4(parseResult.data);
           }
         } catch (error51) {
           reject(error51);
@@ -42665,12 +42735,12 @@ var Protocol = class {
       }
     } catch {
     }
-    return new Promise((resolve3, reject) => {
+    return new Promise((resolve4, reject) => {
       if (signal.aborted) {
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
         return;
       }
-      const timeoutId = setTimeout(resolve3, interval);
+      const timeoutId = setTimeout(resolve4, interval);
       signal.addEventListener("abort", () => {
         clearTimeout(timeoutId);
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
@@ -43761,7 +43831,7 @@ var McpServer = class {
     let task = createTaskResult.task;
     const pollInterval = task.pollInterval ?? 5e3;
     while (task.status !== "completed" && task.status !== "failed" && task.status !== "cancelled") {
-      await new Promise((resolve3) => setTimeout(resolve3, pollInterval));
+      await new Promise((resolve4) => setTimeout(resolve4, pollInterval));
       const updatedTask = await extra.taskStore.getTask(taskId);
       if (!updatedTask) {
         throw new McpError(ErrorCode.InternalError, `Task ${taskId} not found during polling`);
@@ -45006,7 +45076,7 @@ async function loginLink(home = dataHome(), options = {}) {
   const started = Date.now();
   const deadline = started + (options.waitMs ?? 5e3);
   while (Date.now() < deadline) {
-    await new Promise((resolve3) => setTimeout(resolve3, 100));
+    await new Promise((resolve4) => setTimeout(resolve4, 100));
     const login = await readLogin(home);
     const ready = login && await probe(login, true);
     if (ready) return linkOf(ready);
@@ -45015,14 +45085,14 @@ async function loginLink(home = dataHome(), options = {}) {
   return void 0;
 }
 async function listen(server, port) {
-  await new Promise((resolve3, reject) => {
+  await new Promise((resolve4, reject) => {
     const fail = (error51) => {
       server.off("listening", ok);
       reject(error51);
     };
     const ok = () => {
       server.off("error", fail);
-      resolve3();
+      resolve4();
     };
     server.once("error", fail);
     server.once("listening", ok);
@@ -45122,8 +45192,8 @@ async function runLoginListener(home = dataHome(), options = {}) {
   let unretired;
   const record2 = () => ({ pid: process.pid, port, id, key, cliKey, expiresAt, ...retiring && { retiring }, ...unretired && { unretired } });
   let resolveEnd;
-  const ended = new Promise((resolve3) => {
-    resolveEnd = resolve3;
+  const ended = new Promise((resolve4) => {
+    resolveEnd = resolve4;
   });
   const ours = async () => (await readLogin(home, null))?.id === id;
   const publish = () => authLock(home, async () => {
@@ -45347,7 +45417,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
       try {
         port = await listen(server, saved.port);
       } catch {
-        await new Promise((resolve3) => setTimeout(resolve3, 500));
+        await new Promise((resolve4) => setTimeout(resolve4, 500));
       }
     }
     if (!port) port = await listen(server, 0);
@@ -45387,13 +45457,13 @@ async function runLoginListener(home = dataHome(), options = {}) {
     return await ended;
   } finally {
     clearInterval(watch);
-    const closed = new Promise((resolve3) => server.close(() => resolve3()));
+    const closed = new Promise((resolve4) => server.close(() => resolve4()));
     while (exchanging) {
       await callbacks;
-      await new Promise((resolve3) => setImmediate(resolve3));
+      await new Promise((resolve4) => setImmediate(resolve4));
     }
     server.closeIdleConnections?.();
-    await Promise.race([closed, new Promise((resolve3) => setTimeout(resolve3, 2e3))]);
+    await Promise.race([closed, new Promise((resolve4) => setTimeout(resolve4, 2e3))]);
     server.closeAllConnections?.();
     await closed;
     await authLock(home, async () => {
@@ -45440,8 +45510,13 @@ async function adoptEnrollment(routing) {
     pending.set("usageRetryAt", 0);
   }
 }
+function graphSource(project) {
+  const source = project ? sourceOf(project) : "default";
+  const base = source === "env" ? "Chosen by the LOOM_MEMORY_GRAPH environment variable (set by the Orca workspace) when the session started; inside LOOM_MEMORY_GRAPH_ROOT it outranks .loom.yml." : source === ".loom.yml" ? `Pinned by ${project.file}.` : "No .loom.yml or LOOM_MEMORY_GRAPH chose a graph: the account default (personal memory unless config.json names a graph).";
+  return { graph_source: source, graph_source_detail: project?.note ? `${base} ${project.note}` : base };
+}
 function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
-  const routing = new Routing(home);
+  const routing = new Routing(home, options.env ?? process.env);
   let busy2 = false;
   async function getStore(scope = {}) {
     return (await routing.select(scope)).store;
@@ -45487,6 +45562,7 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
         ...current.status(),
         ...readSettings(home, selected.project?.file),
         project: selected.project,
+        ...graphSource(selected.project),
         pendingSwitches: base.db.prepare("SELECT session FROM graph_switches").all(),
         graphs: (await routing.all()).map((store) => ({ graph: store.config.graph ?? "personal", ...store.status() })),
         connection: "connected",
@@ -46368,7 +46444,7 @@ var StdioClientTransport = class {
     if (this._process) {
       throw new Error("StdioClientTransport already started! If using Client class, note that connect() calls start() automatically.");
     }
-    return new Promise((resolve3, reject) => {
+    return new Promise((resolve4, reject) => {
       this._process = (0, import_cross_spawn.default)(this._serverParams.command, this._serverParams.args ?? [], {
         // merge default env with server env because mcp server needs some env vars
         env: {
@@ -46385,7 +46461,7 @@ var StdioClientTransport = class {
         this.onerror?.(error51);
       });
       this._process.on("spawn", () => {
-        resolve3();
+        resolve4();
       });
       this._process.on("close", (_code) => {
         this._process = void 0;
@@ -46450,22 +46526,22 @@ var StdioClientTransport = class {
     if (this._process) {
       const processToClose = this._process;
       this._process = void 0;
-      const closePromise = new Promise((resolve3) => {
+      const closePromise = new Promise((resolve4) => {
         processToClose.once("close", () => {
-          resolve3();
+          resolve4();
         });
       });
       try {
         processToClose.stdin?.end();
       } catch {
       }
-      await Promise.race([closePromise, new Promise((resolve3) => setTimeout(resolve3, 2e3).unref())]);
+      await Promise.race([closePromise, new Promise((resolve4) => setTimeout(resolve4, 2e3).unref())]);
       if (processToClose.exitCode === null) {
         try {
           processToClose.kill("SIGTERM");
         } catch {
         }
-        await Promise.race([closePromise, new Promise((resolve3) => setTimeout(resolve3, 2e3).unref())]);
+        await Promise.race([closePromise, new Promise((resolve4) => setTimeout(resolve4, 2e3).unref())]);
       }
       if (processToClose.exitCode === null) {
         try {
@@ -46477,15 +46553,15 @@ var StdioClientTransport = class {
     this._readBuffer.clear();
   }
   send(message2) {
-    return new Promise((resolve3) => {
+    return new Promise((resolve4) => {
       if (!this._process?.stdin) {
         throw new Error("Not connected");
       }
       const json2 = serializeMessage(message2);
       if (this._process.stdin.write(json2)) {
-        resolve3();
+        resolve4();
       } else {
-        this._process.stdin.once("drain", resolve3);
+        this._process.stdin.once("drain", resolve4);
       }
     });
   }
@@ -46548,8 +46624,8 @@ function createSupervisedServer(workerPath, options = {}) {
       const current = {
         client: new Client({ name: "loom-supervisor", version: "0.5.0" }),
         transport,
-        exited: new Promise((resolve3) => {
-          finish = resolve3;
+        exited: new Promise((resolve4) => {
+          finish = resolve4;
         }),
         ended: false
       };

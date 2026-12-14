@@ -1,0 +1,224 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { saveConfig } from "../src/agent/config.js";
+import { createRuntime } from "../src/agent/runtime.js";
+import { handleHook } from "../src/agent/hooks.js";
+import { decideGraph } from "../src/agent/graph-source.js";
+import { sessionOrientation } from "../src/agent/orientation.js";
+
+const cleanup: Array<() => unknown> = [];
+afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
+function scratch() {
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "loom-env-graph-")));
+	cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+	return home;
+}
+/** A data home with credentials, a workspace (the Orca root) and a sibling directory outside it. */
+async function layout(configGraph?: string) {
+	const home = scratch();
+	await saveConfig({ token: "fixture", ...(configGraph ? { graph: configGraph } : {}) }, home);
+	const workspace = join(home, "workspace"); const outside = join(home, "elsewhere");
+	mkdirSync(workspace); mkdirSync(outside);
+	return { home, workspace, outside };
+}
+function runtimeWith(home: string, env: NodeJS.ProcessEnv, fetcher: typeof fetch = (async () => Response.json({})) as typeof fetch) {
+	const runtime = createRuntime(home, fetcher, { env });
+	cleanup.push(() => runtime.close());
+	return runtime;
+}
+const binding = async (runtime: ReturnType<typeof createRuntime>, session: string) =>
+	(await runtime.routing.base()).db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session) as Record<string, unknown> | undefined;
+
+describe("decideGraph", () => {
+	it("is exactly today's routing without LOOM_MEMORY_GRAPH", async () => {
+		const { workspace, outside } = await layout();
+		writeFileSync(join(workspace, ".loom.yml"), "graph: acme/team\n");
+		expect(decideGraph(workspace, {})).toEqual({ cwd: workspace, file: join(workspace, ".loom.yml"), graph: "acme/team", source: ".loom.yml" });
+		expect(decideGraph(outside, {})).toMatchObject({ file: null, graph: null, source: "default" });
+		// LOOM_MEMORY_GRAPH_ROOT alone does nothing.
+		expect(decideGraph(workspace, { LOOM_MEMORY_GRAPH_ROOT: workspace })).toMatchObject({ graph: "acme/team", source: ".loom.yml" });
+	});
+
+	it("applies the env pick inside LOOM_MEMORY_GRAPH_ROOT, over any .loom.yml there, and never outside it", async () => {
+		const { home, workspace, outside } = await layout();
+		const nested = join(workspace, "packages", "private"); mkdirSync(nested, { recursive: true });
+		writeFileSync(join(workspace, ".loom.yml"), "graph: acme/other\n");
+		writeFileSync(join(nested, ".loom.yml"), 'graph: ""\n');
+		writeFileSync(join(outside, ".loom.yml"), 'graph: ""\n');
+		const env = { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace };
+		expect(decideGraph(workspace, env)).toMatchObject({ graph: "acme/team", source: "env", file: join(workspace, ".loom.yml") });
+		expect(decideGraph(nested, env)).toMatchObject({ graph: "acme/team", source: "env" });
+		// A privacy file outside the root keeps personal memory.
+		expect(decideGraph(outside, env)).toMatchObject({ graph: null, source: ".loom.yml" });
+		// No file outside the root: the account default, not the env pick.
+		const bare = join(home, "bare"); mkdirSync(bare);
+		expect(decideGraph(bare, env)).toMatchObject({ graph: null, source: "default" });
+		// A sibling whose name starts with the root's is not inside it.
+		const sibling = `${workspace}-copy`; mkdirSync(sibling);
+		expect(decideGraph(sibling, env)).toMatchObject({ source: "default" });
+		expect(decideGraph(outside, env).note).toContain("LOOM_MEMORY_GRAPH_ROOT");
+	});
+
+	it("reads an empty value as personal memory, like graph: \"\"", async () => {
+		const { workspace } = await layout();
+		writeFileSync(join(workspace, ".loom.yml"), "graph: acme/team\n");
+		expect(decideGraph(workspace, { LOOM_MEMORY_GRAPH: "", LOOM_MEMORY_GRAPH_ROOT: workspace })).toMatchObject({ graph: null, source: "env" });
+		expect(decideGraph(workspace, { LOOM_MEMORY_GRAPH: "  ", LOOM_MEMORY_GRAPH_ROOT: workspace })).toMatchObject({ graph: null, source: "env" });
+	});
+
+	it("refuses a malformed slug where it applies, and ignores it where it does not", async () => {
+		const { workspace, outside } = await layout();
+		for (const bad of ["Acme/Team", "acme/team/extra", "../x", "acme team", "-acme", "a".repeat(51)]) {
+			expect(() => decideGraph(workspace, { LOOM_MEMORY_GRAPH: bad, LOOM_MEMORY_GRAPH_ROOT: workspace })).toThrow("LOOM_MEMORY_GRAPH");
+			expect(decideGraph(outside, { LOOM_MEMORY_GRAPH: bad, LOOM_MEMORY_GRAPH_ROOT: workspace })).toMatchObject({ source: "default" });
+		}
+		expect(decideGraph(workspace, { LOOM_MEMORY_GRAPH: " acme/team ", LOOM_MEMORY_GRAPH_ROOT: workspace }).graph).toBe("acme/team");
+	});
+
+	it("without LOOM_MEMORY_GRAPH_ROOT applies only where no .loom.yml sets a graph", async () => {
+		const { home, workspace, outside } = await layout();
+		const settingsOnly = join(home, "settings-only"); mkdirSync(settingsOnly);
+		writeFileSync(join(settingsOnly, ".loom.yml"), "notifications:\n  recall_errors: true\n");
+		writeFileSync(join(outside, ".loom.yml"), 'graph: ""\n');
+		writeFileSync(join(workspace, ".loom.yml"), "graph: acme/other\n");
+		const bare = join(home, "bare"); mkdirSync(bare);
+		for (const env of [{ LOOM_MEMORY_GRAPH: "acme/team" }, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: "" }]) {
+			expect(decideGraph(bare, env)).toMatchObject({ graph: "acme/team", source: "env" });
+			expect(decideGraph(settingsOnly, env)).toMatchObject({ graph: "acme/team", source: "env", file: join(settingsOnly, ".loom.yml") });
+			expect(decideGraph(outside, env)).toMatchObject({ graph: null, source: ".loom.yml" });
+			expect(decideGraph(workspace, env)).toMatchObject({ graph: "acme/other", source: ".loom.yml" });
+		}
+	});
+
+	it("does not apply with a relative LOOM_MEMORY_GRAPH_ROOT", async () => {
+		const { workspace } = await layout();
+		const decided = decideGraph(workspace, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: "workspace" });
+		expect(decided).toMatchObject({ source: "default" });
+		expect(decided.note).toContain("absolute");
+	});
+
+	it("compares real paths: a symlinked root still matches, a symlink out of the root does not", async () => {
+		const { home, workspace, outside } = await layout();
+		writeFileSync(join(outside, ".loom.yml"), 'graph: ""\n');
+		const linkedRoot = join(home, "linked-root"); symlinkSync(workspace, linkedRoot);
+		expect(decideGraph(workspace, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: linkedRoot })).toMatchObject({ source: "env" });
+		expect(decideGraph(linkedRoot, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace })).toMatchObject({ source: "env" });
+		const escape = join(workspace, "escape"); symlinkSync(outside, escape);
+		expect(decideGraph(escape, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace })).toMatchObject({ source: ".loom.yml", graph: null });
+	});
+});
+
+describe("session routing with LOOM_MEMORY_GRAPH", () => {
+	it("binds a new session to the env graph and records where it came from", async () => {
+		const { home, workspace } = await layout();
+		writeFileSync(join(workspace, ".loom.yml"), "graph: acme/other\n");
+		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace });
+		const selected = await runtime.routing.select({ session: "s1", cwd: workspace });
+		expect(selected.store.config.graph).toBe("acme/team");
+		expect(selected.project).toMatchObject({ graph: "acme/team", source: "env", file: join(workspace, ".loom.yml") });
+		expect(await binding(runtime, "s1")).toMatchObject({ graph: "acme/team", source: "env" });
+		const status = await runtime.status({ cwd: workspace }) as Record<string, unknown>;
+		expect(status).toMatchObject({ graph: "acme/team", graph_source: "env" });
+		expect(String(status.graph_source_detail)).toContain("LOOM_MEMORY_GRAPH");
+	});
+
+	it("keeps a running session's graph when the variable changes (child processes, restarts)", async () => {
+		const { home, workspace } = await layout();
+		const first = runtimeWith(home, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace });
+		await first.routing.select({ session: "pinned", cwd: workspace });
+		first.close();
+		const later = runtimeWith(home, { LOOM_MEMORY_GRAPH: "acme/else", LOOM_MEMORY_GRAPH_ROOT: workspace });
+		expect((await later.routing.select({ session: "pinned", cwd: workspace })).store.config.graph).toBe("acme/team");
+		expect((await later.routing.select({ session: "fresh", cwd: workspace })).store.config.graph).toBe("acme/else");
+	});
+
+	it("does not re-route an inherited variable into a privacy-pinned directory outside the root", async () => {
+		const { home, workspace, outside } = await layout("acme/config-default");
+		writeFileSync(join(outside, ".loom.yml"), 'graph: ""\n');
+		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace });
+		const selected = await runtime.routing.select({ session: "child", cwd: outside });
+		expect(selected.store.config.graph).toBeUndefined();
+		expect(await binding(runtime, "child")).toMatchObject({ graph: null, source: ".loom.yml" });
+		const status = await runtime.status({ cwd: outside }) as Record<string, unknown>;
+		expect(status).toMatchObject({ graph: "personal", graph_source: ".loom.yml" });
+		expect(String(status.graph_source_detail)).toContain("outside");
+	});
+
+	it("routes an empty value to personal memory even when config.json names a graph", async () => {
+		const { home, workspace } = await layout("acme/config-default");
+		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "", LOOM_MEMORY_GRAPH_ROOT: workspace });
+		const selected = await runtime.routing.select({ session: "personal", cwd: workspace });
+		expect(selected.store.config.graph).toBeUndefined();
+		expect(await binding(runtime, "personal")).toMatchObject({ graph: null, source: "env" });
+	});
+
+	it("pauses capture on a malformed slug without writing a binding", async () => {
+		const { home, workspace } = await layout();
+		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "Not A Slug", LOOM_MEMORY_GRAPH_ROOT: workspace });
+		await expect(runtime.routing.select({ session: "bad", cwd: workspace })).rejects.toThrow("LOOM_MEMORY_GRAPH");
+		expect(await binding(runtime, "bad")).toBeUndefined();
+	});
+
+	it("keeps a pre-upgrade session in its original graph whatever the variable says", async () => {
+		const { home, workspace } = await layout();
+		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "Not A Slug", LOOM_MEMORY_GRAPH_ROOT: workspace });
+		(await runtime.getStore()).source("existing", "");
+		expect((await runtime.routing.select({ session: "existing", cwd: workspace })).store.config.graph).toBeUndefined();
+		expect(await binding(runtime, "existing")).toMatchObject({ graph: null, source: "default" });
+	});
+
+	it("routes a cwd-only tool call the way the session would be routed", async () => {
+		const { home, workspace } = await layout("acme/config-default");
+		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace });
+		expect((await runtime.routing.select({ cwd: workspace })).store.config.graph).toBe("acme/team");
+		expect((await runtime.status({ cwd: workspace }) as Record<string, unknown>).graph_source).toBe("env");
+	});
+
+	it("reports today's sources without the variable", async () => {
+		const { home, workspace, outside } = await layout();
+		writeFileSync(join(workspace, ".loom.yml"), "graph: acme/team\n");
+		const runtime = runtimeWith(home, {});
+		await runtime.routing.select({ session: "a", cwd: workspace });
+		await runtime.routing.select({ session: "b", cwd: outside });
+		expect(await binding(runtime, "a")).toMatchObject({ graph: "acme/team", source: ".loom.yml" });
+		expect(await binding(runtime, "b")).toMatchObject({ graph: null, source: "default" });
+		expect(await runtime.status({ cwd: workspace })).toMatchObject({ graph: "acme/team", graph_source: ".loom.yml" });
+		expect(await runtime.status({ cwd: outside })).toMatchObject({ graph: "personal", graph_source: "default" });
+	});
+
+	it("retains a non-member's forbidden uploads in the env graph, as for .loom.yml", async () => {
+		const { home, workspace } = await layout();
+		const graphs: Array<string | null> = [];
+		const fetcher = (async (_url, init) => { graphs.push(new Headers(init?.headers).get("x-loom-graph")); return new Response("denied", { status: 403 }); }) as typeof fetch;
+		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "acme/forbidden", LOOM_MEMORY_GRAPH_ROOT: workspace }, fetcher);
+		const { store } = await runtime.routing.select({ session: "denied", cwd: workspace });
+		await handleHook(store, { session_id: "denied", hook_event_name: "Stop" }, fetcher);
+		await runtime.pump(true);
+		expect(graphs).toEqual(["acme/forbidden"]);
+		expect(store.status()).toMatchObject({ queue: { events: 1 }, delivery: { failures: 1 } });
+		expect((await runtime.routing.base()).status()).toMatchObject({ queue: { events: 0 } });
+	});
+
+	it("says the env pinned the graph in the session orientation", async () => {
+		const { home, workspace } = await layout();
+		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace });
+		const { store, project } = await runtime.routing.select({ session: "o", cwd: workspace });
+		const orientation = sessionOrientation(store, project, { notifications: { session_start: true } });
+		expect(orientation.additionalContext).toContain("LOOM_MEMORY_GRAPH");
+		expect(orientation.systemMessage).toContain("LOOM_MEMORY_GRAPH");
+	});
+
+	it("records a switch of an env-routed session as pinned by .loom.yml, and says new sessions still follow the variable", async () => {
+		const { home, workspace } = await layout();
+		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace });
+		await runtime.routing.select({ session: "sw", cwd: workspace });
+		const result = await runtime.routing.switchGraph({ session: "sw", cwd: workspace }, "acme/b") as Record<string, unknown>;
+		expect(await binding(runtime, "sw")).toMatchObject({ graph: "acme/b", source: ".loom.yml" });
+		expect(String(result.note)).toContain("LOOM_MEMORY_GRAPH");
+		const same = await runtime.routing.switchGraph({ session: "sw", cwd: workspace }, "acme/b") as Record<string, unknown>;
+		expect(same).toMatchObject({ switched: false });
+		expect((await runtime.routing.select({ session: "next", cwd: workspace })).store.config.graph).toBe("acme/team");
+	});
+});

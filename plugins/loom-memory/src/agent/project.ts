@@ -15,6 +15,12 @@ export function readProjectFile(file: string): Record<string, unknown> {
 /** Same filename, nearest-parent lookup and empty-graph meaning as loom-cli's
  * src/loom-config.ts. Credentials and API URLs never come from this file. */
 export function resolveProject(cwd: string): Project {
+	const { pinned: _, ...project } = findProject(cwd);
+	return project;
+}
+/** As resolveProject, and `pinned`: whether that .loom.yml has a `graph` key at all (`graph: ""`
+ * and a bare `graph:` included), as opposed to holding only other settings. */
+export function findProject(cwd: string): Project & { pinned: boolean } {
 	if (!isAbsolute(cwd)) throw new Error("Loom needs an absolute project cwd.");
 	const start = resolve(cwd);
 	for (let dir = start; ; dir = dirname(dir)) {
@@ -22,9 +28,9 @@ export function resolveProject(cwd: string): Project {
 		if (existsSync(file)) {
 			const doc = readProjectFile(file);
 			if (doc.graph != null && typeof doc.graph !== "string") throw new Error("Loom .loom.yml graph must be a string. Capture is paused until it is repaired.");
-			return { cwd: start, file, graph: typeof doc.graph === "string" ? doc.graph.trim() || null : null };
+			return { cwd: start, file, graph: typeof doc.graph === "string" ? doc.graph.trim() || null : null, pinned: Object.hasOwn(doc, "graph") };
 		}
-		if (dirname(dir) === dir) return { cwd: start, file: null, graph: null };
+		if (dirname(dir) === dir) return { cwd: start, file: null, graph: null, pinned: false };
 	}
 }
 

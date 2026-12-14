@@ -6,6 +6,7 @@ import { collectWaiting } from "./collector.js";
 import { captureLock } from "./capture-lock.js";
 import { Store, type Source } from "./store.js";
 import { projectFileSnapshot, resolveProject, writeProjectGraph, type Project } from "./project.js";
+import { decideGraph, type GraphSource } from "./graph-source.js";
 
 /** A tool could not tell which graph it is for. The message tells the agent what to pass;
  * it holds no credentials or content, so callers may show it as it is. */
@@ -35,12 +36,19 @@ function ambiguity(project: Project, graphs: Array<string | null>): { project: P
 	return { project, graphs: bindings.map(graph => graph ?? "personal"), bindings };
 }
 
+/** Where a recorded binding's graph came from; one made before sources were recorded is
+ * read as before: the .loom.yml it found, or else the account default. */
+export function sourceOf(binding: { file: string | null; source?: GraphSource | null }): GraphSource {
+	return binding.source ?? (binding.file ? ".loom.yml" : "default");
+}
+
 function bind(base: Store, binding: Binding): void {
-	base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(binding.session, binding.cwd, binding.file, binding.graph);
+	base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph,source) VALUES (?,?,?,?,?)").run(binding.session, binding.cwd, binding.file, binding.graph, binding.source ?? null);
 }
 
 export interface Scope { receipt?: string | undefined; cwd?: string | undefined; session?: string | undefined }
-interface Binding extends Project { session: string }
+/** `source` is null on a binding made before sources were recorded. */
+export interface Binding extends Project { session: string; source?: GraphSource | null }
 interface Switch { id: string; session: string; from: string | null; graph: string | null; file: string; cwd: string; sources: Source[]; phase: "prepared" | "applied" }
 
 /** The enrollment store owns the routing ledger. Each graph still has its own
@@ -49,7 +57,8 @@ interface Switch { id: string; session: string; from: string | null; graph: stri
 export class Routing {
 	private stores = new Map<string, Store>();
 	private identity?: string;
-	constructor(readonly home: string) {}
+	/** `env` holds LOOM_MEMORY_GRAPH and LOOM_MEMORY_GRAPH_ROOT (see graph-source.ts). */
+	constructor(readonly home: string, readonly env: NodeJS.ProcessEnv = process.env) {}
 	private open(config: Config): Store {
 		const key = accountKey(config);
 		let store = this.stores.get(key);
@@ -99,7 +108,7 @@ export class Routing {
 			catch { return { graph, error: "This graph's local database could not be opened." }; }
 		});
 	}
-	async select(scope: Scope = {}, waiting?: () => void): Promise<{ store: Store; project?: Project | undefined }> {
+	async select(scope: Scope = {}, waiting?: () => void): Promise<{ store: Store; project?: (Project & { source?: GraphSource | null; note?: string }) | undefined }> {
 		const base = await this.base(waiting);
 		if (scope.receipt) {
 			for (const store of await this.all(waiting)) {
@@ -120,15 +129,20 @@ export class Routing {
 			return { store: this.open({ ...base.config, graph: project.graph ?? undefined }), project };
 		}
 		if (scope.cwd) {
-			const project = resolveProject(scope.cwd);
+			// A new session here would be routed this way (the MCP worker inherits the same
+			// environment as the hooks).
+			const decided = decideGraph(scope.cwd, this.env);
+			const { source: _source, note: _note, ...project } = decided;
 			// A cwd alone must not silently select a new graph for an existing session.
 			const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=?").all(project.cwd) as unknown as Binding[];
 			const graphs = new Set(bindings.map(binding => binding.graph));
 			if (graphs.size > 1) throw new RoutingError("Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.", "ambiguous_cwd",
 				ambiguity(project, [...graphs]));
-			if (bindings[0]) project.graph = bindings[0].graph;
-			const config = { ...base.config, graph: bindings[0] || project.file ? project.graph ?? undefined : base.config.graph };
-			return { store: waiting ? await this.opening(config, waiting) : this.open(config), project };
+			// The recorded binding wins; the decision's note describes it only when they agree.
+			const recorded = bindings[0] && { ...project, graph: bindings[0].graph, source: sourceOf(bindings[0]) };
+			const routed = recorded ? (recorded.source === decided.source && decided.note ? { ...recorded, note: decided.note } : recorded) : decided;
+			const config = { ...base.config, graph: routed.source === "default" ? base.config.graph : routed.graph ?? undefined };
+			return { store: waiting ? await this.opening(config, waiting) : this.open(config), project: routed };
 		}
 		if ((await this.all(waiting)).some(store => store !== base)) {
 			throw new RoutingError("Pass the current Loom receipt or an absolute project cwd so the tool uses the correct .loom.yml graph.", "scope_required");
@@ -141,9 +155,11 @@ export class Routing {
 		const existing = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session) as unknown as Binding | undefined;
 		if (existing) return { binding: existing, existing: true };
 		const legacy = base.db.prepare("SELECT 1 FROM sources WHERE session=? UNION SELECT 1 FROM receipts WHERE session=? LIMIT 1").get(session, session);
-		const selected = cwd ? resolveProject(cwd) : undefined;
-		return { existing: false, binding: { session, cwd: cwd ?? "", file: selected?.file ?? null,
-			graph: legacy || !selected?.file ? base.config.graph ?? null : selected.graph } };
+		// A legacy session keeps the account default whatever the environment says.
+		const selected = !cwd ? undefined : legacy ? { ...resolveProject(cwd), source: "default" as const } : decideGraph(cwd, this.env);
+		const source: GraphSource = legacy || !selected ? "default" : selected.source;
+		return { existing: false, binding: { session, cwd: cwd ?? "", file: selected?.file ?? null, source,
+			graph: source === "default" ? base.config.graph ?? null : selected!.graph } };
 	}
 	/** Caller holds capture.lock. The journal makes partial cross-database progress
 	 * restartable: target cursors are installed once, before their sources activate. No
@@ -181,7 +197,7 @@ export class Routing {
 				}, waiting);
 				writeProjectGraph(change.file, change.graph);
 				await base.writeTransaction(() => {
-					base.db.prepare("INSERT OR REPLACE INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(change.session, change.cwd, change.file, change.graph);
+					base.db.prepare("INSERT OR REPLACE INTO project_sessions(session,cwd,file,graph,source) VALUES (?,?,?,?,'.loom.yml')").run(change.session, change.cwd, change.file, change.graph);
 					change.phase = "applied";
 					base.db.prepare("UPDATE graph_switches SET value=? WHERE session=?").run(JSON.stringify(change), change.session);
 				}, waiting);
@@ -240,7 +256,7 @@ export class Routing {
 					await base.writeTransaction(() => {
 						snapshot = undefined;
 						if (!unchanged()) bind(base, binding);
-						base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file, session);
+						base.db.prepare("UPDATE project_sessions SET file=?,source='.loom.yml' WHERE session=?").run(file, session);
 						snapshot = projectFileSnapshot(file);
 						snapshot.written(writeProjectGraph(file, graph));
 					}, proceed);
@@ -248,7 +264,7 @@ export class Routing {
 					snapshot?.undo();
 					throw error;
 				}
-				return { switched: false, graph: graph ?? "personal", file };
+				return { switched: false, graph: graph ?? "personal", file, ...this.envNote(binding.cwd) };
 			}
 			// Completed subagent sources stay with their original graph and drain there.
 			const sources = current.sources().filter(source => !source.sealed && source.session === session);
@@ -285,8 +301,15 @@ export class Routing {
 				base.db.prepare("INSERT INTO graph_switches VALUES (?,?)").run(session, JSON.stringify(change));
 			}, proceed);
 			await this.recover(proceed);
-			return { switched: true, graph: graph ?? "personal", file, effective: "subsequent_capture", feedback: "existing_receipts_keep_original_graph" };
+			return { switched: true, graph: graph ?? "personal", file, effective: "subsequent_capture", feedback: "existing_receipts_keep_original_graph", ...this.envNote(binding.cwd) };
 		});
+	}
+	/** A switch writes .loom.yml, which LOOM_MEMORY_GRAPH outranks for new sessions here. */
+	private envNote(cwd: string): { note?: string } {
+		let decided;
+		try { decided = decideGraph(cwd, this.env); } catch { return { note: "LOOM_MEMORY_GRAPH is set to a value that is not a graph slug; new sessions here pause capture until it is fixed." }; }
+		if (decided.source !== "env") return {};
+		return { note: `This session switched, but LOOM_MEMORY_GRAPH (${decided.graph ?? "personal"}) still decides the graph of new sessions started in this directory; change the workspace's graph where the variable is set (the Orca Loom panel) to change those.` };
 	}
 	close(): void { for (const store of this.stores.values()) store.close(); this.stores.clear(); }
 }
