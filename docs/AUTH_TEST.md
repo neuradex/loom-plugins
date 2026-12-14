@@ -1,6 +1,6 @@
 # Browser login and collector verification
 
-Verified locally and against the deployed service on 2026-09-17. Server [nd-cloud #540](https://github.com/neuradex/nd-cloud/pull/540) was merged and deployed successfully ([deployment run](https://github.com/neuradex/nd-cloud/actions/runs/35194991567)).
+Verified locally and against the deployed service on 2026-09-17, after the matching server change was deployed.
 
 - The real gateway OAuth test with a dedicated PostgreSQL 18.3 database passes: client registration, PKCE authorization, simulated identity-provider completion, code exchange, encrypted collector enrollment, refresh rotation and rejection of non-memory API access. Only the external identity-provider completion is simulated.
 - MCP tests cover remote tool scope advertisement, fixed issuer forwarding, missing/read-only/legacy/API-key credential rejection, private/invalid key rejection, ciphertext binding, nonce/expiry checks, account verification and account-switch rejection.
