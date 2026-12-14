@@ -155,7 +155,8 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 			}
 			// Already connected: a true no-op, so delivery backoff and retry state stay as they are.
 			if (outcome === ALREADY_CONNECTED) return await done("Loom was already connected on this machine; nothing was changed.", false);
-			return await done();
+			// Signed in, but the page warned about the lock: the same warning as the encrypted path.
+			return await done(typeof outcome === "object" ? outcome.signed_in : undefined);
 		}
 		let released: AuthLockReleaseError | undefined;
 		try {

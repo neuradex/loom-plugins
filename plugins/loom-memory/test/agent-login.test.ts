@@ -17,6 +17,16 @@ import { ALREADY_CONNECTED, CLIENT_FILE, directLoginLink, finishLoginFromUrl, LO
 import { connectionHook, createRuntime, mergeHookOutput } from "../src/agent/runtime.js";
 import { HEARTBEAT_META } from "../src/agent/server.js";
 
+/** A trial directory of the auth-lock release check whose name ends with `keep` cannot be removed. */
+const probe = vi.hoisted(() => ({ keep: "" }));
+vi.mock("node:fs/promises", async original => {
+	const fs = await original<typeof import("node:fs/promises")>();
+	return { ...fs, rm: async (...args: Parameters<typeof fs.rm>) => {
+		if (probe.keep && String(args[0]).endsWith(probe.keep)) throw Object.assign(new Error("EBUSY: resource busy, rmdir"), { code: "EBUSY" });
+		return fs.rm(...args);
+	} };
+});
+
 const USER_ID = "22222222-2222-4222-8222-222222222222";
 const sign = (sub = USER_ID) => new SignJWT({ scope: "memory:read memory:write" }).setProtectedHeader({ alg: "HS256" })
 	.setSubject(sub).setAudience("mcp").setIssuedAt().setExpirationTime("1h").sign(new TextEncoder().encode("fixture-secret"));
@@ -810,6 +820,38 @@ describe("the plugin's own browser login", () => {
 		expect(await listeners[0]).toBe("signed_in");
 	});
 
+	/** complete_connection with a pasted callback, while another process holds auth.guard,
+	 * so the sign-in's lock cannot be released and is marked released instead. */
+	async function pasteWithBusyGuard() {
+		const { home, launch } = await setup();
+		const runtime = createRuntime(home, fetch, { launch }); cleanup.push(() => runtime.close());
+		const [a, b] = InMemoryTransport.createLinkedPair(); const client = new Client({ name: "host", version: "1" });
+		await runtime.server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+		await loginLink(home, { launch });
+		const callback = await callbackFor((await directLoginLink(home)).url);
+		const other = new DatabaseSync(join(home, "auth.guard")); other.exec("BEGIN IMMEDIATE");
+		cleanup.push(() => { try { other.exec("ROLLBACK"); } catch { /* ended */ } other.close(); });
+		const result = await client.callTool({ name: "complete_connection", arguments: { callback_url: callback } });
+		other.exec("ROLLBACK");
+		return { home, result, text: (result.content as Array<{ text: string }>)[0]!.text };
+	}
+	it.skipIf(process.getuid?.() === 0 || process.platform === "win32")("passes on, from a pasted callback, the warning that the lock takeover was not verified", async () => {
+		const { home, result, text } = await pasteWithBusyGuard();
+		expect(result.isError).toBeFalsy();
+		const body = JSON.parse(text);
+		expect(body).toMatchObject({ connected: true, note: expect.stringContaining("that was not verified") });
+		expect((await readConfig(home)).userId).toBe(USER_ID);
+	}, 15_000);
+	it.skipIf(process.getuid?.() === 0 || process.platform === "win32")("names a trial directory left behind, from a pasted callback, rather than call the sign-in a no-op", async () => {
+		probe.keep = ".probe.moved"; cleanup.push(() => { probe.keep = ""; });
+		const { home, result, text } = await pasteWithBusyGuard();
+		const left = (await readdir(home)).filter(name => name.endsWith(".probe.moved"));
+		expect(left).toHaveLength(1);
+		expect(result.isError).toBe(true);
+		expect(text).toContain(join(home, left[0]!));
+		expect(text).toContain("could not be removed; remove it.");
+		expect(text).not.toMatch(/nothing was changed|already connected/i);
+	}, 15_000);
 	it("reports complete_connection as connected once the credential is saved, even when local capture cannot start", async () => {
 		const { home, launch } = await setup();
 		const runtime = createRuntime(home, fetch, { launch }); cleanup.push(() => runtime.close());

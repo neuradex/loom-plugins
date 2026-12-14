@@ -33569,7 +33569,7 @@ function writeProjectGraph(file2, graph) {
     try {
       writeFileSync(fd, bytes);
       const info = fstatSync(fd, { bigint: true });
-      written = { ino: info.ino, bytes, mode: Number(info.mode & 0o7777n) };
+      written = { dev: info.dev, ino: info.ino, bytes, mode: Number(info.mode & 0o7777n) };
     } finally {
       closeSync(fd);
     }
@@ -33579,6 +33579,7 @@ function writeProjectGraph(file2, graph) {
     rmSync(temporary, { force: true });
   }
 }
+var same = (info, id) => info.dev === id.dev && info.ino === id.ino;
 function holds(path, write) {
   let info;
   try {
@@ -33586,7 +33587,7 @@ function holds(path, write) {
   } catch (error51) {
     return { error: error51 };
   }
-  if (!info.isFile() || info.ino !== write.ino || Number(info.mode & 0o7777n) !== write.mode) return "no";
+  if (!info.isFile() || !same(info, write) || Number(info.mode & 0o7777n) !== write.mode) return "no";
   try {
     return readFileSync2(path).equals(write.bytes) ? "yes" : "no";
   } catch (error51) {
@@ -33614,10 +33615,10 @@ function moveAside(file2, aside) {
 }
 var errno = (error51) => error51.code;
 var LINKS_SYMLINKS = process.platform === "linux";
-function confirm(file2, ino) {
+function confirm(file2, id) {
   try {
     const info = lstatSync(file2, { bigint: true });
-    if (info.ino === ino && !info.isDirectory()) return void 0;
+    if (same(info, id) && !info.isDirectory()) return void 0;
     return { error: new Error(`something else replaced the copy put back at ${file2}`) };
   } catch (error51) {
     return { error: error51 };
@@ -33654,13 +33655,14 @@ function placeLink(target, file2) {
       return { result: "failed", error: error51 };
     }
     let linked;
-    let ino;
+    let id;
     try {
-      ino = lstatSync(scratch, { bigint: true }).ino;
+      const info = lstatSync(scratch, { bigint: true });
+      id = { dev: info.dev, ino: info.ino };
     } catch (error51) {
       linked = { result: "failed", error: error51 };
     }
-    if (ino !== void 0) {
+    if (id !== void 0) {
       let made = false;
       try {
         linkSync(scratch, file2);
@@ -33669,7 +33671,7 @@ function placeLink(target, file2) {
         linked = { result: errno(error51) === "EEXIST" ? "occupied" : "failed", error: error51 };
       }
       if (made) {
-        const off = confirm(file2, ino);
+        const off = confirm(file2, id);
         let points = off ?? "";
         if (!off) {
           try {
@@ -33678,7 +33680,7 @@ function placeLink(target, file2) {
             points = { error: error51 };
           }
         }
-        if (points === target) return { result: "restored", ino, anchor: { link: scratch } };
+        if (points === target) return { result: "restored", id, anchor: { link: scratch } };
         linked = { result: "displaced", error: typeof points === "string" ? new Error(`the symlink put back at ${file2} does not point to ${target}`) : points.error };
       }
     }
@@ -33691,8 +33693,8 @@ function placeLink(target, file2) {
     return naming({ result: errno(error51) === "EEXIST" ? "occupied" : "failed", error: error51 }, left);
   }
   try {
-    const same = lstatSync(file2).isSymbolicLink() && readlinkSync(file2) === target;
-    return naming({ result: "displaced", error: new Error(same ? `${file2} points to ${target} again, but whether it is the symlink the undo made could not be confirmed` : `something else replaced the symlink put back at ${file2}`) }, left);
+    const same2 = lstatSync(file2).isSymbolicLink() && readlinkSync(file2) === target;
+    return naming({ result: "displaced", error: new Error(same2 ? `${file2} points to ${target} again, but whether it is the symlink the undo made could not be confirmed` : `something else replaced the symlink put back at ${file2}`) }, left);
   } catch (error51) {
     return naming({ result: "displaced", error: error51 }, left);
   }
@@ -33715,7 +33717,7 @@ function putBack(from, file2) {
   };
   if (info.isSymbolicLink() && !LINKS_SYMLINKS) return relink();
   const anchor = `${file2}.${randomUUID3()}.anchor`;
-  let ino, failure, left;
+  let id, failure, left;
   try {
     linkSync(from, anchor);
   } catch (error51) {
@@ -33723,23 +33725,25 @@ function putBack(from, file2) {
   }
   if (failure === void 0) {
     try {
-      ino = lstatSync(anchor, { bigint: true }).ino;
+      const held = lstatSync(anchor, { bigint: true });
+      id = { dev: held.dev, ino: held.ino };
       linkSync(from, file2);
     } catch (error51) {
       failure = error51;
     }
     if (failure === void 0) {
-      const off = confirm(file2, ino);
-      if (!off) return { result: "restored", ino, anchor: { link: anchor } };
+      const off = confirm(file2, id);
+      if (!off) return { result: "restored", id, anchor: { link: anchor } };
       return naming({ result: "displaced", error: off.error }, unlinkScratch(anchor));
     }
     left = unlinkScratch(anchor);
-    if (ino !== void 0 && errno(failure) === "EEXIST") return naming({ result: "occupied", error: failure }, left);
+    if (id !== void 0 && errno(failure) === "EEXIST") return naming({ result: "occupied", error: failure }, left);
   }
   if (info.isSymbolicLink()) return naming(relink(), left);
   if (!info.isFile()) return naming({ result: "failed", error: failure }, left);
   return naming(copy(from, file2, Number(info.mode & 0o7777n)), left);
 }
+var PIN_FLAGS = constants2.O_RDONLY | (constants2.O_NOFOLLOW ?? 0) | (constants2.O_NONBLOCK ?? 0) | (constants2.O_NOCTTY ?? 0);
 function copy(from, file2, mode) {
   let fd;
   try {
@@ -33747,12 +33751,14 @@ function copy(from, file2, mode) {
   } catch (cause) {
     return { result: errno(cause) === "EEXIST" ? "occupied" : "failed", error: cause };
   }
-  let failure, ino, pin, unpinned;
+  let failure, id, pin, unpinned;
   try {
     writeFileSync(fd, readFileSync2(from));
-    ino = fstatSync(fd, { bigint: true }).ino;
+    const info = fstatSync(fd, { bigint: true });
+    id = { dev: info.dev, ino: info.ino };
     try {
-      pin = openSync(file2, constants2.O_RDONLY | (constants2.O_NOFOLLOW ?? 0));
+      if (!lstatSync(file2).isFile()) throw new Error(`something else replaced the copy put back at ${file2}`);
+      pin = openSync(file2, PIN_FLAGS);
     } catch (error51) {
       unpinned = error51;
     }
@@ -33769,16 +33775,17 @@ function copy(from, file2, mode) {
     if (pin !== void 0) drop({ fd: pin });
     return back;
   };
-  if (failure !== void 0 || ino === void 0) return unpin({ result: "partial", error: failure });
+  if (failure !== void 0 || id === void 0) return unpin({ result: "partial", error: failure });
   if (pin === void 0) return { result: "displaced", error: unpinned };
   try {
-    if (fstatSync(pin, { bigint: true }).ino !== ino) return unpin({ result: "displaced", error: new Error(`something else replaced the copy put back at ${file2}`) });
+    const held = fstatSync(pin, { bigint: true });
+    if (!held.isFile() || !same(held, id)) return unpin({ result: "displaced", error: new Error(`something else replaced the copy put back at ${file2}`) });
   } catch (error51) {
     return unpin({ result: "displaced", error: error51 });
   }
-  const off = confirm(file2, ino);
+  const off = confirm(file2, id);
   if (off) return unpin({ result: "displaced", error: off.error });
-  return { result: "restored", ino, anchor: { fd: pin } };
+  return { result: "restored", id, anchor: { fd: pin } };
 }
 var reason = (error51) => error51 instanceof Error ? error51.message : String(error51);
 function capture(path) {
@@ -33852,7 +33859,7 @@ function projectFileSnapshot(file2) {
         }
         if (left.length) throw new Error(`.loom.yml ${done}, but ${left.join(" and ")} could not be removed; remove ${left.length > 1 ? "them" : "it"}.`);
       };
-      const release2 = (holding, first2, copies, anchor, goneAt = `${file2} no longer holds what the undo put back there, and whatever is there now is kept`) => {
+      const release2 = (holding, first2, copies, anchor, scratch, goneAt = `${file2} no longer holds what the undo put back there, and whatever is there now is kept`) => {
         const kept = copies.filter((copy2) => copy2[1] !== void 0);
         const gone = [];
         const left = [];
@@ -33865,7 +33872,7 @@ function projectFileSnapshot(file2) {
         const still = () => {
           const now = holding();
           if (now === void 0) return;
-          const scratch2 = unpin();
+          const dropped2 = unpin();
           const failed = new Map(gone.map(({ path, saved }) => [path, recreate(path, saved)]));
           const parts = kept.map(([label, path]) => failed.get(path) !== void 0 ? `${label} was deleted from ${path} and could not be made again there (${reason(failed.get(path))})` : `${label} is kept at ${path}`);
           const stay = kept.filter(([, path]) => failed.get(path) === void 0).map(([, path]) => path);
@@ -33874,7 +33881,7 @@ function projectFileSnapshot(file2) {
             stay.push(previous);
           }
           if (before.kind === "link") parts.push(`the symlink it replaced pointed to ${before.target}`);
-          if (scratch2) parts.push(`a scratch link is left at ${scratch2}, which can be removed`);
+          for (const name of [dropped2, scratch]) if (name) parts.push(`a scratch link is left at ${name}, which can be removed`);
           throw new Error(`.loom.yml could not be put back (${first2 !== void 0 ? `${reason(first2)}; then ` : ""}${reason(now.error)}): ${goneAt}; ${parts.join("; ")}.` + (stay.length ? ` ${stay.join(" and ")} ${stay.length > 1 ? "stay where they are" : "stays where it is"}: nothing was moved onto what is at ${file2}.` : ` Nothing was moved onto what is at ${file2}.`));
         };
         for (const [, path] of kept) {
@@ -33892,14 +33899,14 @@ function projectFileSnapshot(file2) {
           }
         }
         still();
-        const scratch = unpin();
+        const dropped = unpin();
+        if (dropped) left.push(dropped);
         if (scratch) left.push(scratch);
         return left;
       };
-      const at = (back2) => () => confirm(file2, back2.ino);
+      const at = (back2) => () => confirm(file2, back2.id);
       const settle = (back2, done, copies) => {
-        const left = release2(at(back2), void 0, copies, back2.anchor);
-        if (back2.left) left.push(back2.left);
+        const left = release2(at(back2), void 0, copies, back2.anchor, back2.left);
         if (left.length) throw new Error(`.loom.yml ${done}, but ${left.join(" and ")} could not be removed; remove ${left.length > 1 ? "them" : "it"}.`);
       };
       const unfinished = (cause, at2, aside2, move2) => {
@@ -33933,8 +33940,7 @@ function projectFileSnapshot(file2) {
             );
             return;
           }
-          const left = release2(at(back2), check3.error, [["what was at it during the undo", aside]], back2.anchor);
-          if (back2.left) left.push(back2.left);
+          const left = release2(at(back2), check3.error, [["what was at it during the undo", aside]], back2.anchor, back2.left);
           throw new Error(`.loom.yml could not be put back (${reason(check3.error)}): what was at ${file2} during the undo could not be checked, so it was put back there unchanged${left.length ? `; a second copy of it is left at ${left.join(" and ")}, which can be removed` : ""}${replaced ? `; ${replaced}` : ""}.`);
         }
         const where = back2.result === "occupied" ? `; ${taken}` : back2.result === "displaced" ? `; ${lost(back2)}` : back2.result === "partial" ? `; ${partial2()}` : "";
@@ -33954,6 +33960,7 @@ function projectFileSnapshot(file2) {
           void 0,
           [["the switch's write", aside]],
           void 0,
+          void 0,
           `${file2}, where there was no .loom.yml before the switch, holds something else now (or could not be checked), which is kept`
         );
         if (left.length) throw new Error(`.loom.yml was put back as it was before the switch, but ${left.join(" and ")} could not be removed; remove it.`);
@@ -33969,12 +33976,11 @@ function projectFileSnapshot(file2) {
       if (restore.result === "partial") throw unfinished(restore.error, partial2(), aside, false);
       const back = putBack(aside, file2);
       if (back.result === "restored") {
-        const left = release2(at(back), restore.error, [["the switch's write", aside]], back.anchor);
-        if (back.left) left.push(back.left);
+        const left = release2(at(back), restore.error, [["the switch's write", aside]], back.anchor, back.left);
         if (left.length) throw unfinished(restore.error, `${file2} holds the switch's write again, and ${left.join(" and ")} could not be removed`, void 0, false);
         throw unfinished(restore.error, `${file2} holds the switch's write again`, void 0, false);
       }
-      throw unfinished(restore.error, back.result === "occupied" ? taken : back.result === "displaced" ? lost(back) : back.result === "partial" ? partial2(back) : `${file2} could not be restored either (${reason(back.error)})`, aside, back.result === "failed");
+      throw unfinished(restore.error, back.result === "occupied" ? `${taken} (${reason(back.error)})` : back.result === "displaced" ? lost(back) : back.result === "partial" ? partial2(back) : `${file2} could not be restored either (${reason(back.error)})`, aside, back.result === "failed");
     }
   };
 }
@@ -44329,14 +44335,22 @@ async function finishLoginFromUrl(home, callbackUrl) {
     { redirect: "error", signal: AbortSignal.timeout(3e4) }
   );
   const outcome2 = decodeURIComponent(response.headers.get("x-loom-login") ?? "");
+  const warning = decodeURIComponent(response.headers.get(WARNING_HEADER) ?? "");
+  const saved = response.headers.get(SAVED_HEADER) === "1";
   await response.body?.cancel();
   if (outcome2 !== "signed_in" && outcome2 !== ALREADY_CONNECTED) {
+    if (saved && outcome2) throw new LoginError(outcome2);
     if (isConnected(await currentEnrollment(home))) return ALREADY_CONNECTED;
     throw new LoginError(outcome2 || "The sign-in could not be completed. Open the login link again.");
   }
+  if (outcome2 === "signed_in" && warning) return { signed_in: warning };
   return outcome2;
 }
-function page(response, status2, title, body, outcome2) {
+var WARNING_HEADER = "x-loom-login-warning";
+var SAVED_HEADER = "x-loom-login-saved";
+var SavedLoginError = class extends LoginError {
+};
+function page(response, status2, title, body, outcome2, extra = {}) {
   if (response.headersSent) return;
   const escape2 = (text) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
   response.writeHead(status2, {
@@ -44345,7 +44359,8 @@ function page(response, status2, title, body, outcome2) {
     "referrer-policy": "no-referrer",
     "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
     "x-content-type-options": "nosniff",
-    ...outcome2 ? { "x-loom-login": encodeURIComponent(outcome2) } : {}
+    ...outcome2 ? { "x-loom-login": encodeURIComponent(outcome2) } : {},
+    ...extra
   });
   response.end(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>${escape2(title)}</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1rem;color:#222}</style></head><body><h1>${escape2(title)}</h1><p>${escape2(body)}</p></body></html>`);
 }
@@ -44464,7 +44479,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
       released2 = await enroll(home, tokens, userId, fetcher, issuer);
     } catch (error51) {
       if (error51 instanceof AlreadyConnectedError) return false;
-      if (error51 instanceof AuthLockReleaseError) throw new LoginError(`Your Loom sign-in was saved, but ${error51.message}`);
+      if (error51 instanceof AuthLockReleaseError) throw new SavedLoginError(`Your Loom sign-in was saved, but ${error51.message}`);
       throw new LoginError(error51 instanceof Error && error51.name === "Error" ? error51.message : "Loom account verification failed.");
     }
     return released2 ? `Your Loom sign-in was saved, but ${released2.message}` : true;
@@ -44559,7 +44574,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
         won = await exchange(url2.searchParams.get("code"), url2.searchParams.get("state"));
       } catch (error51) {
         const message2 = error51 instanceof LoginError ? error51.message : "The sign-in could not be completed. Open the login link again.";
-        page(response, 400, "Loom sign-in failed", message2, message2);
+        page(response, 400, "Loom sign-in failed", message2, message2, error51 instanceof SavedLoginError ? { [SAVED_HEADER]: "1" } : {});
         return;
       }
       if (!won) {
@@ -44571,7 +44586,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
         await options.onFinished?.();
       } catch {
       }
-      page(response, 200, "Loom is connected", "You can close this tab and return to your coding agent. Memory capture and recall start by themselves." + (typeof won === "string" ? ` ${won}` : ""), "signed_in");
+      page(response, 200, "Loom is connected", "You can close this tab and return to your coding agent. Memory capture and recall start by themselves." + (typeof won === "string" ? ` ${won}` : ""), "signed_in", typeof won === "string" ? { [WARNING_HEADER]: encodeURIComponent(won) } : {});
       if (!liveFlows()) resolveEnd("signed_in");
     });
     callbacks = run.catch(() => {
@@ -44804,7 +44819,7 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
         return { isError: true, content: [{ type: "text", text: `${error51 instanceof LoginError ? error51.message : "Sign-in could not be completed."} Existing capture queues are retained.` }] };
       }
       if (outcome2 === ALREADY_CONNECTED) return await done("Loom was already connected on this machine; nothing was changed.", false);
-      return await done();
+      return await done(typeof outcome2 === "object" ? outcome2.signed_in : void 0);
     }
     let released2;
     try {
@@ -45924,7 +45939,7 @@ async function main() {
     }
     if (process.argv[3] === "--callback") {
       const outcome2 = await finishLoginFromUrl(home, process.argv[4] ?? "");
-      console.log(outcome2 === ALREADY_CONNECTED ? "Loom is already signed in on this machine; nothing was changed." : "Loom is connected. Memory capture and recall start by themselves.");
+      console.log(outcome2 === ALREADY_CONNECTED ? "Loom is already signed in on this machine; nothing was changed." : `Loom is connected. Memory capture and recall start by themselves.${typeof outcome2 === "object" ? ` ${outcome2.signed_in}` : ""}`);
       return;
     }
     const link = await loginLink(home, { ...LOGIN, waitMs: 1e4 });

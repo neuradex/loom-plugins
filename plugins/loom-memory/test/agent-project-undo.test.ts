@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 
 /** Hooks into the fs calls undo makes, to land a concurrent change or a failure exactly
  * where a race or a broken filesystem would. */
@@ -500,6 +501,94 @@ describe("undoing a .loom.yml write against a concurrent change or a failing fil
 		expect(scratchLink).toBeDefined();
 		expect(String(error)).toContain(join(home, scratchLink!));
 		expect(String(error)).toMatch(/could not be confirmed/);
+	});
+	it.skipIf(process.platform === "win32")("never waits on a FIFO that replaced the exclusive copy: keeps and names both copies", () => {
+		const fifoAt = (path: string) => { fs.rmSync(path); execFileSync("mkfifo", [path]); };
+		/** An open that would wait for a writer: read-only on a FIFO without O_NONBLOCK. Opening
+		 * it for real would freeze the worker, so it is recorded and refused here. */
+		let waited = false;
+		const guard = (path: string, flags: unknown) => {
+			let fifo = false;
+			try { fifo = fs.lstatSync(path).isFIFO(); } catch { /* absent */ }
+			if (fifo && (typeof flags !== "number" || (flags & fs.constants.O_NONBLOCK) === 0)) { waited = true; throw fail("EWOULDWAIT"); }
+		};
+		// Replaced while the copy is written, and between the check of what it is and the open.
+		for (const when of ["written", "checked"] as const) {
+			const { file, snapshot, named } = switched();
+			let writer: number | undefined;
+			hooks.link = () => { throw fail("EPERM"); };
+			hooks.open = guard;
+			hooks.opened = (path, fd) => {
+				if (path !== file || writer !== undefined) return;
+				writer = fd;
+				if (when === "written") { fifoAt(file); return; }
+				hooks.lstat = (path, info) => { if (path === file) { delete hooks.lstat; fifoAt(file); } return info; };
+			};
+			let error: unknown;
+			try { snapshot.undo(); } catch (thrown) { error = thrown; }
+			expect(waited).toBe(false);
+			const previous = named(".previous"); const aside = named(".undo");
+			expect(String(error)).toMatch(/could not be put back/);
+			expect(String(error)).toContain(previous); expect(String(error)).toContain(aside);
+			expect(fs.readFileSync(previous!, "utf8")).toBe("# mine\ngraph: a\n");
+			expect(fs.readFileSync(aside!, "utf8")).toBe("# mine\ngraph: b\n");
+			expect(fs.lstatSync(file).isFIFO()).toBe(true);
+			for (const key of Object.keys(hooks)) delete hooks[key as keyof typeof hooks];
+		}
+	});
+	it("does not take a file on another device with the same inode number for what was put back", () => {
+		for (const links of [true, false]) {
+			const { file, snapshot, named } = switched();
+			if (!links) hooks.link = () => { throw fail("EPERM"); };
+			// Once the last copy is deleted, the path reports the same inode number on another
+			// device, as for a file bind-mounted over it.
+			hooks.removed = (path) => {
+				if (!path.endsWith(".previous")) return;
+				delete hooks.removed;
+				hooks.lstat = (path, info) => path !== file ? info
+					: Object.assign(Object.create(Object.getPrototypeOf(info)), info, { dev: typeof info.dev === "bigint" ? info.dev + 1n : info.dev + 1 });
+			};
+			let error: unknown;
+			try { snapshot.undo(); } catch (thrown) { error = thrown; }
+			expect(String(error)).toMatch(/could not be put back.*\.undo.*\.previous/s);
+			expect(fs.readFileSync(named(".previous")!, "utf8")).toBe("# mine\ngraph: a\n");
+			expect(fs.readFileSync(named(".undo")!, "utf8")).toBe("# mine\ngraph: b\n");
+			for (const key of Object.keys(hooks)) delete hooks[key as keyof typeof hooks];
+		}
+	});
+	it("names a scratch anchor it could not remove when what was put back by a copy is replaced as the copies are deleted", () => {
+		const { file, snapshot } = switched();
+		let anchor = "";
+		hooks.linked = (from, to) => { if (from.endsWith(".previous") && to.endsWith(".anchor")) anchor = to; };
+		hooks.link = (from, to) => { if (from.endsWith(".previous") && to === file) throw fail("EIO"); };
+		hooks.rm = (path) => { if (path.endsWith(".anchor")) throw fail("EBUSY"); };
+		hooks.removed = (path) => { if (path.endsWith(".undo")) { delete hooks.removed; replaceAt(file, "newcomer\n"); } };
+		let error: unknown;
+		try { snapshot.undo(); } catch (thrown) { error = thrown; }
+		expect(anchor).not.toBe("");
+		expect(fs.existsSync(anchor)).toBe(true);
+		expect(String(error)).toMatch(/could not be put back/);
+		expect(String(error)).toContain(anchor);
+	});
+	it("names the scratch anchor left when the write cannot go back because the path is occupied", () => {
+		const { file, snapshot, named } = switched();
+		let anchor = "";
+		hooks.linked = (from, to) => { if (from.endsWith(".undo") && to.endsWith(".anchor")) anchor = to; };
+		hooks.link = (from, to) => {
+			if (to !== file) return;
+			if (from.endsWith(".previous")) throw fail("EIO");
+			fs.writeFileSync(file, "newcomer\n");
+		};
+		hooks.open = (path) => { if (path === file) throw fail("EIO"); };
+		hooks.rm = (path) => { if (path === anchor) throw fail("EBUSY"); };
+		let error: unknown;
+		try { snapshot.undo(); } catch (thrown) { error = thrown; }
+		expect(anchor).not.toBe("");
+		expect(fs.existsSync(anchor)).toBe(true);
+		expect(String(error)).toContain(anchor);
+		expect(String(error)).not.toMatch(/Move /);
+		expect(fs.readFileSync(file, "utf8")).toBe("newcomer\n");
+		expect(fs.readFileSync(named(".previous")!, "utf8")).toBe("# mine\ngraph: a\n");
 	});
 	it("still names both copies when closing a failed copy fails too", () => {
 		const { file, snapshot } = switched();
