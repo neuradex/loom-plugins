@@ -35092,7 +35092,7 @@ function userTexts(line) {
     return [];
   }
   if (!record2 || typeof record2 !== "object" || record2.type !== void 0) return [];
-  if (!record2.message || typeof record2.message !== "object" || (record2.role ?? record2.message.role) !== "user") return [];
+  if (!record2.message || typeof record2.message !== "object" || record2.role !== "user") return [];
   const content = record2.message.content;
   if (typeof content === "string") return [content];
   if (!Array.isArray(content)) return [];

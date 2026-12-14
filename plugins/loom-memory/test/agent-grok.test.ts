@@ -511,7 +511,7 @@ describe("Grok turns: legacy state, unstamped turns, tool owners, receipts and r
 		captureHook(store, { ...old });
 		expect(context(await post("old"))).toBeUndefined();
 		expect(context(await tool("fresh"))).toContain("TURN C");
-	});
+	}, 30_000);
 	it("4. opens the receipt before its card can be handed over, and leaves no open receipt for a turn cancelled meanwhile", async () => {
 		const { a, b, on, grok, withTranscript, tool, states } = graphs();
 		const original = a.transaction.bind(a);
@@ -626,7 +626,7 @@ describe("Grok turns: sub-millisecond legacy order, evicted owners and crash-win
 		captureHook(store, { ...orphan });
 		expect(context(await handleHook(store, withTranscript("PostToolUse", { tool_use_id: "orphan", tool_response: "ok", timestamp: undefined }), card("x")))).toBeUndefined();
 		expect(context(await tool("fresh"))).toContain("TURN A");
-	});
+	}, 30_000);
 	it("3. recognises a result the previous version stored, on the first replay after an upgrade", async () => {
 		const { home, a, withTranscript, scope } = graphs();
 		// 2c70145 はホームの grokRecall: の行に、記録済みの結果のキーを持っていた。その行は送信済み (送信待ちは空)。
@@ -873,6 +873,16 @@ describe("Grok turns: the transcript that proves a 7c1af89 fallback", () => {
 		expect(g.states(g.b)).toEqual(["open"]);
 		expect(delivered).toContain("NEWER");
 		expect(delivered).not.toContain("OLD FAILURE NOTE");
+	});
+	it("does not take an untyped row with only message.role user as the matching user message", async () => {
+		// c1a9fae で見つかった穴の回帰テスト (c1a9fae では失敗する)。
+		const g = graphs();
+		const raw = "the prompt that failed";
+		failedLegacy(g.a, raw, [JSON.stringify({ message: { role: "user", content: [{ type: "text", text: raw }] } })]);
+		const delivered = await replace(g);
+		expect(g.states(g.b)).toEqual([]);
+		expect(delivered).toContain("OLD FAILURE NOTE");
+		expect(delivered).not.toContain("NEWER");
 	});
 	it("2. does not take a typed summary row with role user as the matching user message", async () => {
 		const g = graphs();

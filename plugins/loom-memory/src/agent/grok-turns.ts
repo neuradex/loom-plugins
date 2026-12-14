@@ -79,12 +79,13 @@ const storesOf = (scope: GrokScope): Store[] => [...new Set([scope.home, ...scop
 /** トランスクリプトを読む単位。大きさに上限は設けず、行ごとに順に読んで一致したところで止める。 */
 const READ_CHUNK = 1_048_576;
 /** Grok のトランスクリプトの 1 行がユーザーの発言なら、その本文の候補を返す。Grok の行は type を持たず
- * role が message の外にある。type のある行 (summary など) は role が user でも発言ではない。 */
+ * role が message の外にある。type のある行 (summary など) や、role が message の中にしか無い行は発言ではない。 */
 function userTexts(line: string): string[] {
 	let record: { type?: unknown; role?: unknown; message?: { role?: unknown; content?: unknown } };
 	try { record = JSON.parse(line); } catch { return []; }
 	if (!record || typeof record !== "object" || record.type !== undefined) return [];
-	if (!record.message || typeof record.message !== "object" || (record.role ?? record.message.role) !== "user") return [];
+	// message.role だけの行は Grok のユーザーの発言の形ではないので証拠にしない。
+	if (!record.message || typeof record.message !== "object" || record.role !== "user") return [];
 	const content = record.message.content;
 	if (typeof content === "string") return [content];
 	if (!Array.isArray(content)) return [];
