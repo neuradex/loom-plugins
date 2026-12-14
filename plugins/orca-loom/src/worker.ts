@@ -6,7 +6,8 @@
 // message below is a fixed sentence (at most with a file path or a slug in it).
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createHash } from 'node:crypto'
-import { watch, type FSWatcher } from 'node:fs'
+import { existsSync, watch, type FSWatcher } from 'node:fs'
+import { dirname } from 'node:path'
 import {
   dataHome,
   exposes,
@@ -376,18 +377,32 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  /** Replaces what the bar shows while it reveals a token read now (the tokens can change while
-   * an update waits, or at any time after: the config watcher calls this too). It runs whatever
-   * status request is newest, so the bar an older call showed is still cleared. The replacement
-   * is fixed text with nothing from Loom or config.json in it; after two replacements the item
-   * is also hidden, text and tooltip included. */
+  const barReveals = (now: readonly string[]) => barShown !== null && (exposes(barShown.text, now) || exposes(barShown.tooltip, now))
+  /** Fixed replacement text that reveals none of `now`; the empty text when every fixed text does
+   * (it cannot contain a non-empty token). */
+  const safeBarText = (now: readonly string[]) => SAFE_BAR.find((t) => !exposes(t, now)) ?? ''
+
+  /** Replaces what the bar shows while it reveals a token, checking each replacement against the
+   * tokens read after it was sent (a token can change while an update waits, even to the very
+   * text just sent). It runs whatever status request is newest, so the bar an older call showed
+   * is still cleared. Replacements are fixed text with nothing from Loom or config.json in it;
+   * after two the item is also hidden, and the last resort is empty text and tooltip. */
   async function ensureBarSafe(): Promise<void> {
     for (let attempt = 0; attempt < SAFE_BAR.length + 2; attempt++) {
       const now = credentialsNow()
-      if (!barShown || (!exposes(barShown.text, now) && !exposes(barShown.tooltip, now))) return
-      const text = SAFE_BAR.find((t) => !exposes(t, now)) ?? ''
-      await sendBar({ text, tooltip: text, tone: 'neutral', visible: attempt < 2 })
+      if (!barReveals(now)) return
+      await sendBar({ text: safeBarText(now), tooltip: safeBarText(now), tone: 'neutral', visible: attempt < 2 })
     }
+    if (barReveals(credentialsNow())) await sendBar({ text: '', tooltip: '', tone: 'neutral', visible: false })
+  }
+
+  /** Called when loom-memory's folder changes. It does not wait behind an update whose reply is
+   * still pending (Orca may already show it): a bar that reveals a token read now is hidden at
+   * once with empty text and tooltip, which no token can match (so a token that keeps turning
+   * into the replacement cannot keep it cycling); the next status shows the bar again. */
+  function barChanged(): void {
+    if (barReveals(credentialsNow())) void sendBar({ text: '', tooltip: '', tone: 'neutral', visible: false })
+    void barTask(ensureBarSafe)
   }
 
   function barOf(s: LoomStatus): { text: string; tone: 'neutral' | 'warning' | 'danger'; tooltip: string } {
@@ -409,6 +424,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (typeof input?.workspaceId !== 'string') return status(refresh)
     return status(refresh, { workspace: await named(input.workspaceId) })
   })
+
+  /** Under the key's lock: removes the stored pick when its slug reveals a token read now
+   * (delete, else overwrite with a value storedPick never accepts). */
+  async function removeIfSecret(key: string): Promise<void> {
+    const value = await orca.storage.get(key).catch(() => null)
+    const graph = value && typeof value === 'object' && 'graph' in value ? (value as { graph: unknown }).graph : null
+    if (typeof graph !== 'string' || !exposes(graph, credentialsNow())) return
+    if (await orca.storage.delete(key).then(() => true, () => false)) return
+    await orca.storage.set(key, { revoked: true }).catch(() => undefined)
+  }
 
   orca.panels.handle('loom.pickGraph', async ({ workspaceId, graph, clear, named: byName }): Promise<Picked> => {
     const mine = ++requests
@@ -489,8 +514,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       if ((owner.get(key) ?? 0) > mine) return 'newer'
       if (!still()) return 'changed'
       const ok = await orca.storage.set(key, { graph, account }).then(() => true, () => false)
-      if (ok) owner.set(key, mine)
-      return ok ? 'stored' : 'failed'
+      if (ok) {
+        owner.set(key, mine)
+        return 'stored'
+      }
+      // The pick still stored (an earlier one) may have become a credential while this write
+      // was in flight: it is removed, still under the key's lock, so no launch gets it later.
+      await removeIfSecret(key)
+      return 'failed'
     })
     if (stored === 'newer') return refuse('A newer pick for this workspace was saved meanwhile; nothing was changed.')
     if (stored === 'changed') return refuse('The Loom sign-in changed while the graph list loaded; nothing was changed.')
@@ -556,15 +587,33 @@ export default function activate(orca: OrcaWorkerApi): void {
   // A token can change at any time after the bar was set (loom-memory rotates it, a sign-in
   // writes it): when anything in loom-memory's folder changes, the bar is checked against the
   // tokens read then. Without a watcher (the folder is missing), the poll above still checks.
+  // If the folder does not exist yet, its nearest existing parent is watched until it appears;
+  // then the folder itself is watched and the bar checked at once (a sign-in may have written
+  // config.json before the folder's watch began).
   let watcher: FSWatcher | null = null
-  try {
-    watcher = watch(dataHome(), () => void barTask(ensureBarSafe))
-    watcher.on('error', () => undefined)
-    watcher.unref?.()
-  } catch {
+  let stopped = false
+  const watchHome = (): void => {
+    if (stopped) return
+    watcher?.close()
     watcher = null
+    const home = dataHome()
+    let dir = home
+    while (!existsSync(dir) && dirname(dir) !== dir) dir = dirname(dir)
+    try {
+      watcher = watch(dir, () => {
+        if (dir !== home) watchHome()
+        barChanged()
+      })
+      watcher.on('error', () => undefined)
+      watcher.unref?.()
+    } catch {
+      watcher = null
+    }
+    if (dir === home) barChanged()
   }
+  watchHome()
   stopTimer = () => {
+    stopped = true
     clearInterval(timer)
     watcher?.close()
   }

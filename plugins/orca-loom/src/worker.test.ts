@@ -1,9 +1,10 @@
 // Runs src/worker.ts's activate(orca) over a mock host, against a throwaway loom-memory home.
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { addStore, FAKE_REFRESH, FAKE_TOKEN, fakeLoom, makeHome, USER_ID, writeConfig, type Seen } from './fixtures/home.ts'
+import { exposes } from './loom.ts'
 import * as main from './worker.ts'
 import { pickKey, STATUS_TEXT_MAX, statusText } from './worker.ts'
 
@@ -1195,4 +1196,101 @@ test('a take-back never deletes a pick the request no longer owns', async () => 
   } finally {
     loom.restore()
   }
+})
+
+// --- Review of 95a9fba ---
+
+test('a token that rotates while an applied update’s reply is held back is cleared at once', async () => {
+  let home = ''
+  let armed = false
+  let release = () => {}
+  const env = setup({
+    loomYml: 'graph: acme\n',
+    results: () => ({
+      'statusBar.update': () => {
+        if (!armed) return { ok: true }
+        armed = false
+        // Orca has applied this update; its reply waits while the token becomes the shown slug.
+        rotate(home, { token: 'acme' })
+        return new Promise((r) => (release = () => r({ ok: true })))
+      }
+    })
+  })
+  home = env.home
+  worker = await mountWorker(main, { host: env.host })
+  await worker.request('loom.status', { refresh: true })
+  armed = true
+  const pending = worker.request('loom.status', {})
+  const cleared = await waitFor(() => !armed && !shows(effectiveBar(env.host), 'acme'), 1500)
+  release()
+  await pending
+  assert.ok(cleared, `the bar kept ${JSON.stringify(effectiveBar(env.host))} while the reply was held`)
+})
+
+test('a loom-memory folder created after activation is watched, and the bar is cleared at once', async () => {
+  const { root, host } = setup({ connected: false })
+  const home = join(root, 'later', 'agent-memory')
+  process.env.LOOM_MEMORY_HOME = home
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', {})
+  assert.ok(shows(effectiveBar(host), 'personal'))
+  mkdirSync(home, { recursive: true })
+  writeConfig(home, {
+    token: 'personal',
+    userId: USER_ID,
+    oauth: { refreshToken: FAKE_REFRESH, expiresAt: Date.now() + 3_600_000 },
+    url: 'https://loom.test'
+  })
+  assert.ok(await waitFor(() => !shows(effectiveBar(host), 'personal'), 1500), `the bar kept ${JSON.stringify(effectiveBar(host))}`)
+})
+
+test('a replacement that becomes the token while it is sent does not stay in the bar', async () => {
+  // Each update turns the token into the text just sent (capped only so a broken build ends).
+  let home = ''
+  let armed = false
+  let turns = 0
+  const env = setup({
+    loomYml: 'graph: acme\n',
+    results: () => ({
+      'statusBar.update': ({ text }: { text?: string }) => {
+        if (armed && text && turns < 5000) {
+          turns += 1
+          rotate(home, { token: text })
+        }
+        return { ok: true }
+      }
+    })
+  })
+  home = env.home
+  worker = await mountWorker(main, { host: env.host })
+  await worker.request('loom.status', { refresh: true })
+  armed = true
+  await worker.request('loom.status', {})
+  // Checked as the status call returns: its own loop must leave the bar safe, without help
+  // from watcher runs queued behind it.
+  const token = (JSON.parse(readFileSync(join(home, 'config.json'), 'utf8')) as { token: string }).token
+  const bar = effectiveBar(env.host)
+  assert.ok(!exposes(bar.text ?? '', [token]) && !exposes(bar.tooltip ?? '', [token]), `the bar ${JSON.stringify(bar)} shows the token ${token}`)
+})
+
+test('a pick that becomes a secret during a rejected replacement is removed and never launched', async () => {
+  let home = ''
+  const { store, results } = pickStorage({
+    set: (value) => {
+      if ((value as { graph?: string }).graph === 'acme-research') {
+        rotate(home, { token: 'acme' })
+        throw new Error('storage unavailable')
+      }
+    }
+  })
+  const env = setup({ results: () => results })
+  home = env.home
+  worker = await mountWorker(main, { host: env.host })
+  await worker.request('loom.status', { refresh: true })
+  assert.equal((await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })).applied, 'env')
+  const replaced = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme-research' })
+  assert.equal(replaced.applied, 'none')
+  assert.ok(![...store.values()].some((v) => JSON.stringify(v).includes('"acme"')), 'the slug that became a secret stayed stored')
+  rotate(home, { token: 'rotated-access-token-0003' })
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), {})
 })

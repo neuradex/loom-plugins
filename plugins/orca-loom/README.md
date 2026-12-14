@@ -38,7 +38,13 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
   with the tokens read after its last await, before it is shown. The status bar is updated
   one call at a time; after each update, and whenever loom-memory's folder changes (a file
   watcher) or the poll runs, what it shows is checked against the tokens read then and, if it
-  reveals one, replaced with fixed text (and hidden after two tries, text and tooltip too). A pick's reply never names the
+  reveals one, replaced with fixed text (and hidden after two tries, text and tooltip too).
+  Each replacement is checked against the tokens read after it was sent; the last resort is
+  empty text and tooltip, which no token can match. A folder change hides a revealing bar at
+  once with empty text, without waiting behind an update whose reply is still pending. If the
+  folder does not exist yet, its nearest existing parent is watched until it appears.
+  A write to a pick that fails also removes the pick already stored if its slug has meanwhile
+  become a token. A pick's reply never names the
   slug; a pick taken back is deleted, or overwritten if the delete fails, and the reply says
   plainly when neither worked. Requests are numbered as they start and writes to one pick run
   one at a time: a request never writes over, or takes back, a pick a newer request (or a
