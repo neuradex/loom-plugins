@@ -101,7 +101,7 @@ function connectionText(s: LoomStatus): { text: string; tone: 'success' | 'warni
 }
 
 function modeText(s: LoomStatus): string {
-  if (s.graphMode === 'env') return 'Should start new agents here with LOOM_MEMORY_GRAPH set (not yet checked on a real Orca launch). loom-memory does not read it yet.'
+  if (s.graphMode === 'env') return 'Should start new agents here with LOOM_MEMORY_GRAPH set, and LOOM_MEMORY_GRAPH_ROOT to this workspace’s real path (not yet checked on a real Orca launch). loom-memory 0.6.0 uses the graph inside that folder.'
   return 'Graph selection is off in Settings.'
 }
 

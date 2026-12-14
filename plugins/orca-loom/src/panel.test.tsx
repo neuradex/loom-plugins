@@ -1,4 +1,5 @@
 import { afterEach, assert, mockHost, mount, mountWorker, test, type TestPanel, type TestWorker } from 'orca/testing'
+import { realpathSync } from 'node:fs'
 import { fakeLoom, makeHome } from './fixtures/home.ts'
 import { EXPIRED, REMOTE, SIGNED_IN, SIGNED_OUT } from './fixtures/status.ts'
 import * as panel from './panel.tsx'
@@ -125,7 +126,7 @@ test('against the real worker: signed in, picks a graph, the launch gets it', as
     agent: 'claude', workspaceId: 'wt-1', workspaceKind: 'worktree', command: 'claude', env: {}
   })
   assert.equal(decision.kind, 'continue')
-  if (decision.kind === 'continue') assert.deepEqual(decision.event.env, { LOOM_MEMORY_GRAPH: 'acme' })
+  if (decision.kind === 'continue') assert.deepEqual(decision.event.env, { LOOM_MEMORY_GRAPH: 'acme', LOOM_MEMORY_GRAPH_ROOT: realpathSync(workspace) })
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
 })

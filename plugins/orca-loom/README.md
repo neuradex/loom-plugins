@@ -61,7 +61,11 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
   rotates it); the panel says it has expired.
 - **Graph pick** (setting `graphMode`):
   - `env` (default): an `agent.launch.before` hook starts new agents in that workspace with
-    `LOOM_MEMORY_GRAPH=<slug>` (`""` = personal). loom-memory does not read it yet. The pick is
+    `LOOM_MEMORY_GRAPH=<slug>` (`""` = personal) and `LOOM_MEMORY_GRAPH_ROOT=<the workspace's
+    real path>` (symlinks resolved). loom-memory 0.6.0 lets the graph outrank `.loom.yml` only
+    inside that root. The root is added only with the graph, and left out when the workspace has
+    no absolute path on this machine that resolves (empty, relative, another host, missing,
+    unreadable); a root already in the launch is then dropped. The pick is
     found by the id the launch carries. For an identity-keyed workspace (listed as
     `identity:…`), Orca passes the raw worktree id `<repo id>::<path>` and no host (Orca
     1.4.302's source; not yet seen on a real launch). The pick is then used only when the

@@ -1,8 +1,8 @@
 // Runs src/worker.ts's activate(orca) over a mock host, against a throwaway loom-memory home.
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { addStore, FAKE_REFRESH, FAKE_TOKEN, fakeLoom, makeHome, USER_ID, writeConfig, type Seen } from './fixtures/home.ts'
 import { exposes } from './loom.ts'
 import * as main from './worker.ts'
@@ -70,6 +70,13 @@ const launch = (workspaceId: string | null) => ({
   command: 'claude',
   env: {}
 })
+
+/** A launch's env without LOOM_MEMORY_GRAPH_ROOT, for tests about which pick applies (the
+ * root's own cases are the `root:` tests at the end). */
+function graphOnly(env: Record<string, string>): Record<string, string> {
+  const { LOOM_MEMORY_GRAPH_ROOT: _root, ...rest } = env
+  return rest
+}
 
 async function launchEnv(w: TestWorker, workspaceId: string | null): Promise<Record<string, string>> {
   const decision = await w.hooks.fire('agent.launch.before', launch(workspaceId))
@@ -161,7 +168,7 @@ test('env mode: a picked graph reaches a launch in that workspace only', async (
   const picked = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme-research' })
   assert.equal(picked.applied, 'env')
   assert.deepEqual(picked.status.picked, { graph: 'acme-research' })
-  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme-research' })
+  assert.deepEqual(graphOnly(await launchEnv(worker, 'wt-1')), { LOOM_MEMORY_GRAPH: 'acme-research' })
   assert.deepEqual(await launchEnv(worker, 'wt-2'), {}, 'another workspace got the pick')
   assert.deepEqual(await launchEnv(worker, null), {})
   assert.deepEqual(worker.refusals, [])
@@ -172,9 +179,9 @@ test('a slug named "personal" stays distinct from personal memory', async () => 
   worker = await mountWorker(main, { host })
   await worker.request('loom.status', { refresh: true })
   await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'personal' })
-  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'personal' })
+  assert.deepEqual(graphOnly(await launchEnv(worker, 'wt-1')), { LOOM_MEMORY_GRAPH: 'personal' })
   await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: null })
-  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: '' })
+  assert.deepEqual(graphOnly(await launchEnv(worker, 'wt-1')), { LOOM_MEMORY_GRAPH: '' })
 })
 
 test('identity-keyed workspace: the raw launch id is matched to its row by path (codex 2.4, grok 2.1)', async () => {
@@ -190,8 +197,8 @@ test('identity-keyed workspace: the raw launch id is matched to its row by path 
   const picked = await worker.request('loom.pickGraph', { workspaceId: 'identity:abc', graph: 'acme' })
   assert.equal(picked.applied, 'env')
   // Orca passes launches the raw worktree id, `<repo id>::<path>`.
-  assert.deepEqual(await launchEnv(worker, `repo-1::${workspace}`), { LOOM_MEMORY_GRAPH: 'acme' })
-  assert.deepEqual(await launchEnv(worker, 'identity:abc'), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(graphOnly(await launchEnv(worker, `repo-1::${workspace}`)), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(graphOnly(await launchEnv(worker, 'identity:abc')), { LOOM_MEMORY_GRAPH: 'acme' })
   assert.deepEqual(await launchEnv(worker, `repo-1::${workspace}-2`), {}, 'another worktree got the pick')
   assert.deepEqual(await launchEnv(worker, `repo-1::${workspace}/sub`), {})
   assert.deepEqual(await launchEnv(worker, workspace), {}, 'a bare path is not a worktree id')
@@ -216,7 +223,7 @@ test('a pick applies only while the account that made it is signed in (codex 2.6
   worker = await mountWorker(main, { host })
   await worker.request('loom.status', { refresh: true })
   await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
-  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(graphOnly(await launchEnv(worker, 'wt-1')), { LOOM_MEMORY_GRAPH: 'acme' })
   const stored = JSON.stringify(worker.host.data())
   assert.ok(!stored.includes(FAKE_TOKEN) && !stored.includes(FAKE_REFRESH))
   // Another account signs in on this machine.
@@ -229,7 +236,7 @@ test('a pick applies only while the account that made it is signed in (codex 2.6
   assert.deepEqual(await launchEnv(worker, 'wt-1'), {})
   // The first account comes back: its pick applies again.
   writeConfig(home, config)
-  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(graphOnly(await launchEnv(worker, 'wt-1')), { LOOM_MEMORY_GRAPH: 'acme' })
 })
 
 test('an enrollment with no account id cannot pick (codex 2.6)', async () => {
@@ -403,7 +410,7 @@ test('a pick stores no API URL, only a key that cannot be turned back into one (
   assert.ok(!stored.includes('PATH-SECRET-123'), stored)
   assert.ok(!stored.includes('loom.test'), stored)
   assert.ok(!stored.includes(USER_ID), stored)
-  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(graphOnly(await launchEnv(worker, 'wt-1')), { LOOM_MEMORY_GRAPH: 'acme' })
 })
 
 async function pickAs(rows: (path: string) => Row[], options: { truncated?: boolean } = {}) {
@@ -436,7 +443,7 @@ test('identity-keyed: a path with "::" never suffix-matches a shorter one (codex
     { id: 'identity:abc', kind: 'worktree', name: 'web', path, branch: 'main', hostId: 'local' }
   ])
   assert.deepEqual(await launchEnv(worker!, `repo-1::/elsewhere::${workspace}`), {})
-  assert.deepEqual(await launchEnv(worker!, `repo-1::${workspace}`), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(graphOnly(await launchEnv(worker!, `repo-1::${workspace}`)), { LOOM_MEMORY_GRAPH: 'acme' })
 })
 
 // Orca 1.4.302 lists a folder workspace under the id readContext gives it, `folder:<id>`.
@@ -460,7 +467,7 @@ test('folder workspace: its exact row gives .loom.yml, queue, status bar and pic
   assert.equal((host.callsOf('statusBar.update').at(-1) as { text: string }).text, 'Loom: acme ✓')
   const picked = await worker.request('loom.pickGraph', { workspaceId: 'folder:f-123', graph: 'acme-research' })
   assert.equal(picked.applied, 'env')
-  assert.deepEqual(await launchEnv(worker, 'folder:f-123'), { LOOM_MEMORY_GRAPH: 'acme-research' })
+  assert.deepEqual(graphOnly(await launchEnv(worker, 'folder:f-123')), { LOOM_MEMORY_GRAPH: 'acme-research' })
 })
 
 test('folder workspace: never bound to another row by name, bare id or suffix', async () => {
@@ -529,7 +536,7 @@ test('dev request: an unfocused folder and a raw worktree id resolve from the li
   const picked = await worker.request('loom.pickGraph', { workspaceId: 'folder:f-123', graph: 'acme', named: true })
   assert.equal(picked.applied, 'env')
   assert.deepEqual(picked.status.picked, { graph: 'acme' })
-  assert.deepEqual(await launchEnv(worker, 'folder:f-123'), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(graphOnly(await launchEnv(worker, 'folder:f-123')), { LOOM_MEMORY_GRAPH: 'acme' })
   assert.deepEqual(await launchEnv(worker, 'wt-1'), {}, 'the focused workspace got the named pick')
   // A raw worktree id, as a launch carries it, resolves to its identity row; that id is the key.
   const raw = `repo-1::${workspace}-api`
@@ -539,7 +546,7 @@ test('dev request: an unfocused folder and a raw worktree id resolve from the li
   assert.equal(rawPick.applied, 'env')
   assert.ok('pick:identity:api' in host.data().storage)
   assert.equal(`pick:${raw}` in host.data().storage, false)
-  assert.deepEqual(await launchEnv(worker, raw), { LOOM_MEMORY_GRAPH: '' })
+  assert.deepEqual(graphOnly(await launchEnv(worker, raw)), { LOOM_MEMORY_GRAPH: '' })
   assert.equal(worker.posts.length, posts, 'a named read reached the panel')
   assert.equal(host.callsOf('statusBar.update').length, bars, 'a named read reached the status bar')
   assert.equal(host.callsOf('workspace.open').length, 0)
@@ -557,7 +564,7 @@ test('one key per workspace: a bare folder id is refused, and a focused clear re
   assert.equal(bare.applied, 'none')
   assert.equal('pick:f-123' in host.data().storage, false)
   await worker.request('loom.pickGraph', { workspaceId: 'folder:f-123', graph: 'acme', named: true })
-  assert.deepEqual(await launchEnv(worker, 'folder:f-123'), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(graphOnly(await launchEnv(worker, 'folder:f-123')), { LOOM_MEMORY_GRAPH: 'acme' })
   const cleared = await worker.request('loom.pickGraph', { workspaceId: 'folder:f-123', graph: null, clear: true })
   assert.equal(cleared.message, 'The pick for this workspace was cleared.')
   assert.deepEqual(host.data().storage, {})
@@ -645,7 +652,7 @@ test('raw ids: the only identity row resolves on an SSH host and on a WSL path',
     const picked = await worker.request('loom.pickGraph', { workspaceId: `repo-1::${path}`, graph: 'acme', named: true })
     assert.equal(picked.applied, 'env')
     assert.deepEqual(Object.keys(host.data().storage), ['pick:identity:abc'])
-    assert.deepEqual(await launchEnv(worker, `repo-1::${path}`), { LOOM_MEMORY_GRAPH: 'acme' })
+    assert.deepEqual(graphOnly(await launchEnv(worker, `repo-1::${path}`)), { LOOM_MEMORY_GRAPH: 'acme' })
     await worker.deactivate()
     worker = undefined
   }
@@ -735,7 +742,7 @@ test('a focused raw id saves its pick under the identity row the launch looks up
   const picked = await worker.request('loom.pickGraph', { workspaceId: 'identity:abc', graph: 'acme' })
   assert.equal(picked.applied, 'env')
   assert.deepEqual(Object.keys(host.data().storage), ['pick:identity:abc'])
-  assert.deepEqual(await launchEnv(worker, `repo-1::${workspace}`), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(graphOnly(await launchEnv(worker, `repo-1::${workspace}`)), { LOOM_MEMORY_GRAPH: 'acme' })
 })
 
 test('a cached graph list is keyed by the refresh token and checked again', async () => {
@@ -961,7 +968,7 @@ test('an older pick request never removes a pick a newer request stored', async 
     assert.equal(old.applied, 'none')
     assert.equal((store.get('pick:wt-1') as { graph?: string } | undefined)?.graph, 'acme-research', 'the newer pick was removed')
     Date.now = realNow
-    assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme-research' })
+    assert.deepEqual(graphOnly(await launchEnv(worker, 'wt-1')), { LOOM_MEMORY_GRAPH: 'acme-research' })
   } finally {
     Date.now = realNow
   }
@@ -1167,7 +1174,7 @@ test('an older request never overwrites a pick a newer request stored', async ()
     assert.equal(old.applied, 'none')
     assert.equal((store.get('pick:wt-1') as { graph?: string }).graph, 'acme-research', 'the older request overwrote the newer pick')
     loom.restore()
-    assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme-research' })
+    assert.deepEqual(graphOnly(await launchEnv(worker, 'wt-1')), { LOOM_MEMORY_GRAPH: 'acme-research' })
   } finally {
     loom.restore()
   }
@@ -1521,6 +1528,251 @@ test('a cleanup whose read fails keeps the slug from being launched, and a safe 
   rotate(home, { token: 'rotated-access-token-0008' })
   assert.deepEqual(await launchEnv(worker, 'wt-1'), {}, 'the slug a failed cleanup read left stored was launched')
   assert.equal((await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'personal' })).applied, 'env')
-  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'personal' })
+  assert.deepEqual(graphOnly(await launchEnv(worker, 'wt-1')), { LOOM_MEMORY_GRAPH: 'personal' })
 })
 
+
+// --- LOOM_MEMORY_GRAPH_ROOT (loom-memory 0.6.0): one test per row of PR #15's case table ---
+
+const ACME = (account = pickAccount()) => ({ graph: 'acme', account })
+
+/** Fires a launch with the given env and returns the env Orca would start the agent with. */
+async function fireEnv(w: TestWorker, workspaceId: string | null, env: Record<string, string>): Promise<Record<string, string>> {
+  const decision = await w.hooks.fire('agent.launch.before', { ...launch(workspaceId), env })
+  assert.equal(decision.kind, 'continue', 'the launch was refused')
+  return decision.kind === 'continue' ? decision.event.env : {}
+}
+
+test('root: a picked launch carries the workspace\'s real path', async () => {
+  const { host, workspace } = setup({ storage: { 'pick:wt-1': ACME() } })
+  worker = await mountWorker(main, { host })
+  const env = await launchEnv(worker, 'wt-1')
+  assert.deepEqual(env, { LOOM_MEMORY_GRAPH: 'acme', LOOM_MEMORY_GRAPH_ROOT: realpathSync(workspace) })
+  assert.ok(isAbsolute(env.LOOM_MEMORY_GRAPH_ROOT!))
+  assert.ok(!leaks(worker, env))
+})
+
+test('root: a symlinked workspace path is passed resolved', async () => {
+  const { host, workspace } = setup({
+    storage: { 'pick:wt-1': ACME() },
+    rows: (path) => {
+      const link = join(dirname(path), 'link-to-workspace')
+      symlinkSync(path, link)
+      return [{ id: 'wt-1', kind: 'worktree', name: 'web', path: link, branch: 'main', hostId: 'local' }]
+    }
+  })
+  worker = await mountWorker(main, { host })
+  const env = await launchEnv(worker, 'wt-1')
+  assert.equal(env.LOOM_MEMORY_GRAPH_ROOT, realpathSync(workspace))
+  assert.notEqual(env.LOOM_MEMORY_GRAPH_ROOT, join(dirname(workspace), 'link-to-workspace'))
+})
+
+test('root: a raw worktree id launch and a personal pick carry the root', async () => {
+  const { host, workspace } = setup({
+    focus: 'identity:abc',
+    storage: { [pickKey('identity:abc')]: { graph: null, account: pickAccount() } },
+    rows: (path) => [{ id: 'identity:abc', kind: 'worktree', name: 'web', path, branch: 'main', hostId: 'local' }]
+  })
+  worker = await mountWorker(main, { host })
+  const expected = { LOOM_MEMORY_GRAPH: '', LOOM_MEMORY_GRAPH_ROOT: realpathSync(workspace) }
+  assert.deepEqual(await launchEnv(worker, `repo-1::${workspace}`), expected)
+  assert.deepEqual(await launchEnv(worker, 'identity:abc'), expected)
+})
+
+test('root: an empty or relative path adds no root', async () => {
+  const { host } = setup({
+    storage: { 'pick:wt-1': ACME(), 'pick:wt-2': ACME() },
+    rows: () => [
+      { id: 'wt-1', kind: 'worktree', name: 'empty', path: '', branch: 'main', hostId: 'local' },
+      // '.' resolves from the worker's own directory, so only the relative-path rule keeps it out.
+      { id: 'wt-2', kind: 'worktree', name: 'relative', path: '.', branch: 'main', hostId: 'local' }
+    ]
+  })
+  worker = await mountWorker(main, { host })
+  for (const id of ['wt-1', 'wt-2']) {
+    assert.deepEqual(await launchEnv(worker, id), { LOOM_MEMORY_GRAPH: 'acme' }, `${id} got a root`)
+  }
+})
+
+test('root: a path with .. and a trailing slash is passed normalized', async () => {
+  const { host, workspace } = setup({
+    storage: { 'pick:wt-1': ACME() },
+    rows: (path) => [{ id: 'wt-1', kind: 'worktree', name: 'web', path: `${path}/../${basename(path)}/`, branch: 'main', hostId: 'local' }]
+  })
+  worker = await mountWorker(main, { host })
+  assert.equal((await launchEnv(worker, 'wt-1')).LOOM_MEMORY_GRAPH_ROOT, realpathSync(workspace))
+})
+
+test('root: no pick, off mode or no workspace adds nothing', async () => {
+  const { host } = setup()
+  worker = await mountWorker(main, { host })
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), {}, 'a launch with no pick got a variable')
+  assert.deepEqual(await launchEnv(worker, null), {})
+  await worker.deactivate()
+  const off = setup({ graphMode: 'off', storage: { 'pick:wt-1': ACME() } })
+  worker = await mountWorker(main, { host: off.host })
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), {}, 'off mode added a variable')
+})
+
+test('root: an incoming root is replaced or dropped only when the graph is set here', async () => {
+  const { host, workspace, root } = setup({
+    storage: { 'pick:wt-1': ACME(), 'pick:wt-2': ACME() },
+    rows: (path) => [
+      { id: 'wt-1', kind: 'worktree', name: 'web', path, branch: 'main', hostId: 'local' },
+      { id: 'wt-2', kind: 'worktree', name: 'gone', path: join(dirname(path), 'gone'), branch: 'main', hostId: 'local' },
+      { id: 'wt-3', kind: 'worktree', name: 'unpicked', path, branch: 'main', hostId: 'local' }
+    ]
+  })
+  worker = await mountWorker(main, { host })
+  const incoming = { LOOM_MEMORY_GRAPH_ROOT: join(root, 'elsewhere'), KEEP: '1' }
+  assert.deepEqual(await fireEnv(worker, 'wt-1', incoming), { KEEP: '1', LOOM_MEMORY_GRAPH: 'acme', LOOM_MEMORY_GRAPH_ROOT: realpathSync(workspace) })
+  assert.deepEqual(await fireEnv(worker, 'wt-2', incoming), { KEEP: '1', LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(await fireEnv(worker, 'wt-3', incoming), incoming, 'a launch with no pick lost its env')
+})
+
+test('root: a missing path or a dangling symlink adds no root and the launch goes on', async () => {
+  const { host } = setup({
+    storage: { 'pick:wt-1': ACME(), 'pick:wt-2': ACME() },
+    rows: (path) => {
+      const dangling = join(dirname(path), 'dangling')
+      symlinkSync(join(dirname(path), 'nowhere'), dangling)
+      return [
+        { id: 'wt-1', kind: 'worktree', name: 'gone', path: join(dirname(path), 'gone'), branch: 'main', hostId: 'local' },
+        { id: 'wt-2', kind: 'worktree', name: 'dangling', path: dangling, branch: 'main', hostId: 'local' }
+      ]
+    }
+  })
+  worker = await mountWorker(main, { host })
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(await launchEnv(worker, 'wt-2'), { LOOM_MEMORY_GRAPH: 'acme' })
+})
+
+test('root: a failing workspace.list leaves the launch unchanged', async () => {
+  let fail = false
+  const { host } = setup({
+    storage: { 'pick:wt-1': ACME() },
+    results: (_dirs, rows) => ({
+      'workspace.list': () => {
+        if (fail) throw new Error('list unavailable')
+        return { workspaces: rows, truncated: false }
+      }
+    })
+  })
+  worker = await mountWorker(main, { host })
+  fail = true
+  assert.deepEqual(await fireEnv(worker, 'wt-1', { KEEP: '1' }), { KEEP: '1' })
+})
+
+test('root: an unreadable path adds no root', async () => {
+  if (process.getuid?.() === 0) return // root reads every folder: nothing to check
+  let locked = ''
+  const { host } = setup({
+    storage: { 'pick:wt-1': ACME() },
+    rows: (path) => {
+      locked = join(dirname(path), 'locked')
+      mkdirSync(join(locked, 'inner'), { recursive: true })
+      return [{ id: 'wt-1', kind: 'worktree', name: 'locked', path: join(locked, 'inner'), branch: 'main', hostId: 'local' }]
+    }
+  })
+  chmodSync(locked, 0o000)
+  try {
+    worker = await mountWorker(main, { host })
+    assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme' })
+  } finally {
+    chmodSync(locked, 0o755)
+  }
+})
+
+test('root: a workspace on another host adds no root', async () => {
+  const { host } = setup({
+    storage: { 'pick:wt-1': ACME(), 'pick:wt-2': ACME(), 'pick:wt-3': ACME() },
+    // The SSH row's path exists here too, so only the host rule keeps it out.
+    rows: (path) => [
+      { id: 'wt-1', kind: 'worktree', name: 'ssh', path, branch: 'main', hostId: 'ssh:box' },
+      { id: 'wt-2', kind: 'worktree', name: 'runtime', path, branch: 'main', hostId: 'runtime:bmax' },
+      { id: 'wt-3', kind: 'worktree', name: 'wsl', path: '//wsl.localhost/Ubuntu/home/me/web', branch: 'main', hostId: 'local' }
+    ]
+  })
+  worker = await mountWorker(main, { host })
+  for (const id of ['wt-1', 'wt-2', 'wt-3']) {
+    assert.deepEqual(await launchEnv(worker, id), { LOOM_MEMORY_GRAPH: 'acme' }, `${id} got a root`)
+  }
+})
+
+test('root: another account\'s launch gets neither variable', async () => {
+  const other = createHash('sha256').update(JSON.stringify(['loom-orca pick account', 'https://loom.test', '99999999-2222-4333-8444-555555555555'])).digest('hex')
+  const { host } = setup({ storage: { 'pick:wt-1': ACME(other) } })
+  worker = await mountWorker(main, { host })
+  assert.deepEqual(await fireEnv(worker, 'wt-1', { KEEP: '1' }), { KEEP: '1' })
+})
+
+test('root: concurrent launches each get their own root', async () => {
+  // wt-1's pick read waits until wt-2's launch has read its own root and finished, so the two
+  // launches interleave: wt-1 reads its root, then wt-2 runs whole, then wt-1 goes on.
+  let release!: () => void
+  const gate = new Promise<void>((done) => (release = done))
+  const store = new Map<string, unknown>([['pick:wt-1', ACME()], ['pick:wt-2', ACME()]])
+  const order: string[] = []
+  const { host, workspace } = setup({
+    rows: (path) => {
+      mkdirSync(join(dirname(path), 'other'))
+      return [
+        { id: 'wt-1', kind: 'worktree', name: 'web', path, branch: 'main', hostId: 'local' },
+        { id: 'wt-2', kind: 'worktree', name: 'other', path: join(dirname(path), 'other'), branch: 'main', hostId: 'local' }
+      ]
+    },
+    results: () => ({
+      'storage.get': async ({ key }: { key: string }) => {
+        order.push(key)
+        if (key === 'pick:wt-1') await gate
+        return { value: store.get(key) ?? null }
+      }
+    })
+  })
+  worker = await mountWorker(main, { host })
+  const first = launchEnv(worker, 'wt-1')
+  const second = launchEnv(worker, 'wt-2')
+  setTimeout(release, 200)
+  await Promise.all([first, second])
+  assert.deepEqual(order.slice(-2), ['pick:wt-1', 'pick:wt-2'], 'the launches did not interleave')
+  assert.equal((await first).LOOM_MEMORY_GRAPH_ROOT, realpathSync(workspace))
+  assert.equal((await second).LOOM_MEMORY_GRAPH_ROOT, realpathSync(join(dirname(workspace), 'other')))
+})
+
+test('root: a token that rotates after the root is read keeps both variables out', async () => {
+  let home = ''
+  let armed = false
+  const { store, results } = controlledStorage({ get: () => void (armed && rotate(home, { token: 'acme' })) })
+  store.set('pick:wt-1', ACME())
+  const env = setup({ results: () => results })
+  home = env.home
+  worker = await mountWorker(main, { host: env.host })
+  await worker.request('loom.status', {})
+  armed = true
+  assert.deepEqual(await fireEnv(worker, 'wt-1', { KEEP: '1' }), { KEEP: '1' })
+})
+
+test('root: a later launch retries the path and follows a retargeted symlink', async () => {
+  let base = ''
+  const { host } = setup({
+    storage: { 'pick:wt-1': ACME(), 'pick:wt-2': ACME() },
+    rows: (path) => {
+      base = dirname(path)
+      mkdirSync(join(base, 'a'))
+      mkdirSync(join(base, 'b'))
+      symlinkSync(join(base, 'a'), join(base, 'link'))
+      return [
+        { id: 'wt-1', kind: 'worktree', name: 'later', path: join(base, 'later'), branch: 'main', hostId: 'local' },
+        { id: 'wt-2', kind: 'worktree', name: 'link', path: join(base, 'link'), branch: 'main', hostId: 'local' }
+      ]
+    }
+  })
+  worker = await mountWorker(main, { host })
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme' })
+  mkdirSync(join(base, 'later'))
+  assert.equal((await launchEnv(worker, 'wt-1')).LOOM_MEMORY_GRAPH_ROOT, realpathSync(join(base, 'later')))
+  assert.equal((await launchEnv(worker, 'wt-2')).LOOM_MEMORY_GRAPH_ROOT, realpathSync(join(base, 'a')))
+  rmSync(join(base, 'link'))
+  symlinkSync(join(base, 'b'), join(base, 'link'))
+  assert.equal((await launchEnv(worker, 'wt-2')).LOOM_MEMORY_GRAPH_ROOT, realpathSync(join(base, 'b')))
+})

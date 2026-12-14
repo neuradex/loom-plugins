@@ -7,7 +7,8 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readlinkSync, statSync, watch, type FSWatcher } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { realpath } from 'node:fs/promises'
+import { dirname, isAbsolute, resolve } from 'node:path'
 import {
   dataHome,
   exposes,
@@ -22,8 +23,11 @@ import {
 } from './loom.ts'
 
 export const STATUS_ITEM = 'loom-status'
-/** The variable the agent.launch.before hook sets. loom-memory does not read it yet. */
+/** The variable the agent.launch.before hook sets: the picked graph's slug, '' for personal. */
 export const GRAPH_ENV = 'LOOM_MEMORY_GRAPH'
+/** Set with GRAPH_ENV: the workspace's real path. loom-memory (0.6.0) lets GRAPH_ENV outrank
+ * .loom.yml only inside it, so a subagent or shell that leaves the workspace keeps its own. */
+export const GRAPH_ROOT_ENV = 'LOOM_MEMORY_GRAPH_ROOT'
 /** Orca's limit for a status bar item's text. */
 export const STATUS_TEXT_MAX = 64
 /** Fixed status bar texts that replace one revealing a token: the first that reveals none. */
@@ -115,6 +119,20 @@ export function launchRow(list: List, launchId: string): Row | null {
  * (launchRow), anything else only as listed (workspaceRow). */
 export function resolveRow(list: List, id: string): Row | null {
   return rawWorktreePath(id) === null ? workspaceRow(list, id) : launchRow(list, id)
+}
+
+/** The workspace's real path (symlinks resolved), for GRAPH_ROOT_ENV, or null when there is
+ * none to give: no path, an empty or relative one, a workspace on another host (its path names
+ * nothing here), or one that does not resolve (missing, a dangling link, unreadable). Read on
+ * every launch, never cached, so a folder created or a link retargeted later is followed. */
+export async function workspaceRoot(row: { hostId: string | null; path: string } | null): Promise<string | null> {
+  // An empty path is not absolute either.
+  if (!row || !isAbsolute(row.path) || !isLocal(row)) return null
+  try {
+    return await realpath(row.path)
+  } catch {
+    return null
+  }
 }
 
 /** A path Orca's desktop worker can read: the workspace is on this machine. */
@@ -557,7 +575,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!still()) return takeBack()
     return {
       applied: 'env',
-      message: `New agents in this workspace should start with ${GRAPH_ENV} set to the picked graph (not yet checked on a real Orca launch). loom-memory does not read it yet, so capture is unchanged.`,
+      message: `New agents in this workspace should start with ${GRAPH_ENV} set to the picked graph and ${GRAPH_ROOT_ENV} to this workspace's real path (not yet checked on a real Orca launch). loom-memory 0.6.0 captures to that graph inside the workspace.`,
       status: shown
     }
   })
@@ -571,6 +589,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     let pick: { graph: string | null } | null = null
     let current: { account: string; credentials: string[] } | null = null
     let key = ''
+    let root: string | null = null
     try {
       if ((await mode()) !== 'env') return next(event)
       current = currentAccount()
@@ -578,6 +597,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const row = resolveRow(await orca.host.call('workspace.list', {}), event.workspaceId)
       if (!row) return next(event)
       key = pickKey(row.id)
+      // Read before the pick, so every await is behind the checks below.
+      root = await workspaceRoot(row)
       pick = storedPick(await orca.storage.get(key), current.account, current.credentials)
     } catch {
       return next(event)
@@ -590,7 +611,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     // Also the tokens a cleanup of this pick saw: its read may still be held, so the slug that
     // was a token is still stored, though the token has rotated away.
     if (pick.graph !== null && exposes(pick.graph, withSuspect(key, [...current.credentials, ...now.credentials]))) return next(event)
-    return next({ ...event, env: { ...event.env, [GRAPH_ENV]: pick.graph ?? '' } })
+    // The two variables always name the same workspace: a root already in the launch is
+    // replaced by this one, or dropped when this workspace has none to give.
+    const { [GRAPH_ROOT_ENV]: _incoming, ...env } = event.env
+    return next({ ...event, env: { ...env, [GRAPH_ENV]: pick.graph ?? '', ...(root ? { [GRAPH_ROOT_ENV]: root } : {}) } })
   })
 
   orca.events.on('workspace.changed', async () => {
