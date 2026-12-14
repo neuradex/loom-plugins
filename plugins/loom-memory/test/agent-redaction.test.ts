@@ -125,6 +125,55 @@ describe("Redactor", () => {
 		expect(plain.text(`"refreshToken":${far}"${other}"`)).toBe(`"refreshToken":${far}"${other}"`);
 	});
 
+	it("redacts a field split across lines, raw and inside a captured JSON record", () => {
+		const other = synthetic("other"); const plain = new Redactor([]);
+		expect(plain.text(`{\n  "accessToken":\n    "${other}"\n}`)).toBe(`{\n  "accessToken":\n    "${REDACTED}"\n}`);
+		expect(plain.text(`"refreshToken"\r\n: "${other}"`)).toBe(`"refreshToken"\r\n: "${REDACTED}"`);
+		const printed = JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: `{\n  "oauth": {\n    "refreshToken":\n      "${other}"\n  }\n}` }] } });
+		const scrubbed = plain.json(printed);
+		expect(scrubbed).not.toContain(other);
+		expect(() => JSON.parse(scrubbed)).not.toThrow();
+		const twice = JSON.stringify(printed);
+		expect(plain.text(twice)).not.toContain(other);
+	});
+
+	it("redacts a tab-indented field across several line breaks, at any escaping depth", () => {
+		const other = synthetic("other"); const plain = new Redactor([]);
+		const printed = `{\n\t"oauth": {\n\t\t"refreshToken":\n\n\n\t\t\t"${other}"\n\t}\n}`;
+		expect(plain.text(printed)).not.toContain(other);
+		let nested = printed;
+		for (let depth = 1; depth <= 5; depth++) {
+			nested = JSON.stringify(nested);
+			expect(plain.text(nested), `depth ${depth}`).not.toContain(other);
+		}
+		expect(plain.json(JSON.stringify({ content: nested }))).not.toContain(other);
+	});
+
+	it("counts the padding of each line on its own", () => {
+		const other = synthetic("other"); const plain = new Redactor([]);
+		const pad = " ".repeat(40);
+		for (const printed of [`"refreshToken"\n${pad}\n${pad}:"${other}"`, `"refreshToken":\n${" ".repeat(64)}"${other}"`,
+			`"refreshToken":${" ".repeat(32)}\n${" ".repeat(32)}"${other}"`, `"refreshToken":\r\n\t\n\n\n${" ".repeat(64)}"${other}"`]) {
+			expect(plain.text(printed)).not.toContain(other);
+			let nested = printed;
+			for (let depth = 1; depth <= 5; depth++) nested = JSON.stringify(nested);
+			expect(plain.json(JSON.stringify({ tool_response: nested }))).not.toContain(other);
+		}
+	});
+
+	it("takes a lone carriage return as a line break, raw and at any escaping depth", () => {
+		const other = synthetic("other"); const plain = new Redactor([]);
+		for (const printed of [`"refreshToken":\r  "${other}"`, `"refreshToken"\r\r:\r\t"${other}"`, `{\r  "accessToken":\r\n\r    "${other}"\r}`]) {
+			expect(plain.text(printed)).not.toContain(other);
+			let nested = printed;
+			for (let depth = 1; depth <= 5; depth++) {
+				nested = JSON.stringify(nested);
+				expect(plain.text(nested), `depth ${depth}`).not.toContain(other);
+			}
+			expect(plain.json(JSON.stringify({ tool_response: nested }))).not.toContain(other);
+		}
+	});
+
 	it("leaves placeholder and prose values of OAuth fields alone", () => {
 		const plain = new Redactor([]);
 		for (const text of ['"refresh_token": "string"', "{'client_secret': 'see docs for value'}", '"has_access_token": "yes"',
@@ -145,6 +194,9 @@ describe("Redactor", () => {
 			`"refreshToken"${" ".repeat(64)}:${" ".repeat(64)}`.repeat(5_000),
 			`${"`refresh_token=".repeat(20_000)}${"a".repeat(100_000)}é`,
 			`authorization:${" ".repeat(8)}"${" ".repeat(8)}`.repeat(20_000),
+			`"refreshToken"${`${"\\".repeat(31)}n`.repeat(64)}:${`${"\\".repeat(31)}x`.repeat(64)}`.repeat(25),
+			`"refreshToken"${`${"\\".repeat(31)}r`.repeat(64)}:${`${"\\".repeat(31)}x`.repeat(64)}`.repeat(25),
+			`"refreshToken"${"\r".repeat(64)}:${"\r ".repeat(64)}`.repeat(1_000),
 		];
 		for (const input of inputs) {
 			const started = performance.now(); redactor.json(JSON.stringify({ content: input })); redactor.text(input);
@@ -184,6 +236,17 @@ describe("capture scrubs the plugin's own credentials before queueing", () => {
 		expect(JSON.parse(result.message.content[0].content)).toEqual({ token: REDACTED, oauth: { refreshToken: REDACTED, expiresAt: 1 } });
 	});
 
+	it("scrubs an unknown credential printed across lines before it reaches the outbox", async () => {
+		const { store, path, source } = await fixture();
+		const other = synthetic("dummy");
+		const printed = `{\n  "oauth": {\n    "refreshToken":\n      "${other}",\n    "accessToken"\r\n      : "${other}"\n  }\n}`;
+		writeFileSync(path, JSON.stringify({ type: "user", uuid: "u9", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t9", content: printed }] } }) + "\n");
+		expect(collect(store, source.id)).toBe(1);
+		const bodies = store.db.prepare("SELECT body FROM outbox").all().map((row) => String(row.body)).join("\n");
+		expect(bodies).not.toContain(other);
+		expect(bodies).toContain(REDACTED);
+	});
+
 	it("does not let a credential straddle two parts of a split record", async () => {
 		const { store, path, source, refresh } = await fixture({ batchBytes: 16_384 });
 		// batchBytes 16 KiB splits raw lines every 682 characters; put the token across the first cut.
@@ -213,6 +276,15 @@ describe("capture scrubs the plugin's own credentials before queueing", () => {
 			tool_input: { command: "cat ~/.loom/agent-memory/config.json" }, tool_response: { stdout: printedConfig(access, refresh) } });
 		const stored = queued(store);
 		expect(stored).toContain(REDACTED); expect(stored).not.toContain(access); expect(stored).not.toContain(refresh);
+	});
+
+	it("scrubs a field split by a lone carriage return from a hook observation", async () => {
+		const { store } = await fixture();
+		const other = synthetic("other");
+		captureHook(store, { hook_event_name: "PostToolUse", session_id: "hook-only", tool_name: "Bash",
+			tool_input: { command: "cat creds" }, tool_response: { stdout: `{\r  "refreshToken":\r    "${other}"\r}` } });
+		const stored = queued(store);
+		expect(stored).toContain(REDACTED); expect(stored).not.toContain(other);
 	});
 
 	it("scrubs a credential pasted into a prompt from the recall query and receipt", async () => {

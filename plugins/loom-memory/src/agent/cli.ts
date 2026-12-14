@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { authLock } from "./auth.js";
 import { captureLock } from "./capture-lock.js";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { dataHome, NotConnectedError, readConfig, saveConfig } from "./config.js";
-import { captureHook, hookLockWaitMs, recallHook, startFinalDrain } from "./hooks.js";
+import { captureHook, endsTurn, hookLockWaitMs, recallHook, setTurn, startFinalDrain } from "./hooks.js";
+import { boardHook } from "./board.js";
 import { sessionOrientation } from "./orientation.js";
 import { readSettings } from "./settings.js";
 import { adoptEnrollment, connectionHook, createRuntime, mergeHookOutput } from "./runtime.js";
@@ -137,25 +139,29 @@ async function main(): Promise<void> {
 			const event = String(input.hook_event_name ?? "");
 			// Only cursor and receipt work holds the lock, and only for a wait that
 			// ends before the host's hook timeout would.
-			const { store, project, captureError } = await captureLock(dataHome(), async () => {
+			const { store, project, captureError, board, receipt } = await captureLock(dataHome(), async () => {
 				await runtime.routing.recover();
 				const selected = await runtime.routing.select({ session: typeof input.session_id === "string" ? input.session_id : undefined,
 					cwd: typeof input.cwd === "string" ? input.cwd : undefined });
-				if (event === "UserPromptSubmit") {
-					for (const prior of await runtime.routing.all()) prior.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(String(input.session_id ?? ""));
-				}
-				const captureError = captureHook(selected.store, input);
-				// A switch can leave the current turn's receipt in an earlier graph.
-				if (event === "Stop" && input.stop_hook_active !== true || event === "Interrupt") {
+				const session = String(input.session_id ?? "");
+				// A switch can leave the current turn's receipt, and the turn itself, in an
+				// earlier graph: a prompt or a turn's end closes both in every graph.
+				if (event === "UserPromptSubmit" || endsTurn(input)) {
 					for (const prior of await runtime.routing.all()) {
-						prior.db.prepare("UPDATE receipts SET state=CASE WHEN ? THEN 'aborted' WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'")
-							.run(event === "Interrupt" ? 1 : 0, String(input.session_id ?? ""));
+						prior.db.prepare("UPDATE receipts SET state=CASE WHEN ? THEN 'aborted' WHEN picked IS NULL OR ? THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'")
+							.run(event === "Interrupt" ? 1 : 0, event === "UserPromptSubmit" ? 1 : 0, session);
+						setTurn(prior, session, undefined);
 					}
 				}
-				return { ...selected, captureError };
+				// The id the prompt's recall will issue; the open turn is recorded as its.
+				const receipt = randomUUID();
+				const captureError = captureHook(selected.store, input, receipt);
+				// The board is a local file under the data home; it shares the lock with capture.
+				const board = boardHook(selected.store.home, input, receipt);
+				return { ...selected, captureError, board, receipt };
 			}, { waitMs: hookLockWaitMs(event) });
 			// Recall is a network round trip; it runs after the lock is released.
-			let output = await recallHook(store, input, fetch, project?.file, captureError);
+			let output = await recallHook(store, input, fetch, project?.file, captureError, board, receipt);
 			if (event === "SessionStart") {
 				// The model's orientation and the person's one-line status, once per session.
 				const orientation = sessionOrientation(store, project, readSettings(dataHome(), project?.file));

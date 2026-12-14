@@ -30,7 +30,7 @@ interface Options {
 export function createSupervisedServer(workerPath: string, options: Options = {}) {
 	const timeout = options.requestTimeoutMs ?? SUPERVISOR_REQUEST_TIMEOUT_MS;
 	const healthTimeout = options.healthTimeoutMs ?? 15_000;
-	const server = new Server({ name: "loom-memory", version: "0.4.6" }, {
+	const server = new Server({ name: "loom-memory", version: "0.5.0" }, {
 		capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS,
 	});
 	let worker: Worker | undefined;
@@ -75,7 +75,7 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 			// relay raw exceptions, credentials or repeated recovery notices to users.
 			transport.stderr?.on("data", () => {});
 			let finish!: () => void;
-			const current: Worker = { client: new Client({ name: "loom-supervisor", version: "0.4.6" }),
+			const current: Worker = { client: new Client({ name: "loom-supervisor", version: "0.5.0" }),
 				transport, exited: new Promise<void>(resolve => { finish = resolve; }), ended: false };
 			transport.onclose = () => {
 				current.ended = true; finish();
