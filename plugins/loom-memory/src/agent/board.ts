@@ -38,7 +38,13 @@ export interface Inquiry {
 	/** Close order within the board; timestamps can tie within a millisecond. */
 	closed_seq?: number;
 }
-export interface Board { version: 1; next: number; touched: boolean; inquiries: Inquiry[] }
+export interface Board {
+	version: 1; next: number; touched: boolean; inquiries: Inquiry[];
+	/** Whether the session's latest prompt is still being answered, as the hooks saw
+	 * it: a prompt opens the turn; Stop, Interrupt and SessionEnd end it. The board
+	 * tools write only during an open turn, whatever state the receipt is in. */
+	turn?: "open" | "ended";
+}
 export type CloseResult = { ok: true; item: Inquiry } | { ok: false; reason: "not_found" | "already_closed" | "empty_answer" };
 
 const empty = (): Board => ({ version: 1, next: 1, touched: false, inquiries: [] });
@@ -55,9 +61,16 @@ export function readBoard(home: string, session: string): Board {
 	if (!parsed || typeof parsed !== "object" || parsed.version !== 1 || !Array.isArray(parsed.inquiries)) return empty();
 	// A file edited by hand or cut short keeps its well-formed rows; the rest are dropped.
 	const inquiries = parsed.inquiries.map(validInquiry).filter((item): item is Inquiry => item !== null);
-	const highest = Math.max(0, ...inquiries.map((item) => Number(/^q(\d+)$/.exec(item.id)?.[1] ?? 0)));
-	const next = Number.isSafeInteger(parsed.next) && parsed.next! > highest ? parsed.next! : highest + 1;
-	return { version: 1, next, touched: parsed.touched === true, inquiries };
+	// Ids the board could have issued only: a longer number (written by hand) neither
+	// overflows the next id nor holds it back. A loop, not a spread: a board can hold
+	// more rows than a call can take arguments.
+	let highest = 0;
+	for (const item of inquiries) {
+		const number = Number(/^q(\d{1,9})$/.exec(item.id)?.[1] ?? 0);
+		if (number > highest) highest = number;
+	}
+	const next = Number.isSafeInteger(parsed.next) && parsed.next! > highest && parsed.next! <= 999_999_999 ? parsed.next! : highest + 1;
+	return { version: 1, next, touched: parsed.touched === true, inquiries, ...(parsed.turn === "open" || parsed.turn === "ended" ? { turn: parsed.turn } : {}) };
 }
 
 const STATES: readonly InquiryState[] = ["open", "resolved", "abandoned"];
@@ -133,13 +146,15 @@ export function closeInquiry(home: string, session: string, id: string, input: {
 	if (item.state !== "open") return { ok: false, reason: "already_closed" };
 	const answer = String(input.answer ?? "").trim().slice(0, ANSWER_MAX);
 	if (!answer) return { ok: false, reason: "empty_answer" };
-	const closedSeq = Math.max(0, ...board.inquiries.map((candidate) => candidate.closed_seq ?? 0)) + 1;
+	const closedSeq = board.inquiries.reduce((most, candidate) => Math.max(most, candidate.closed_seq ?? 0), 0) + 1;
 	const closed: Inquiry = { ...item, state: input.status === "abandoned" ? "abandoned" : "resolved", answer, closed_at: Date.now(), closed_seq: closedSeq };
 	writeBoard(home, session, { ...board, inquiries: board.inquiries.map((candidate) => candidate === item ? closed : candidate) });
 	return { ok: true, item: closed };
 }
 
 export function openInquiries(board: Board): Inquiry[] { return board.inquiries.filter((item) => item.state === "open"); }
+/** Whether the hooks saw the session's latest prompt and not yet the end of its turn. */
+export function turnOpen(home: string, session: string): boolean { return readBoard(home, session).turn === "open"; }
 
 // ── Block ──────────────────────────────────────────────────────────────────────
 // Measured in Loom CLI: the same opening instruction fired 0 times from the system
@@ -161,7 +176,8 @@ export function renderBoardBlock(board: Board, opts: { receipt: boolean } = { re
 	if (open.length === 0) return board.touched && opts.receipt ? [BOARD_TAG_OPEN, OPEN_TRIGGER, BOARD_TAG_CLOSE].join("\n") : null;
 	const guidance = opts.receipt ? CLOSE_GUIDANCE : NO_RECEIPT;
 	const header = `open inquiries (${open.length})`;
-	const more = (dropped: number) => `    (+${dropped} more — inquiry_list)`;
+	// inquiry_list needs a receipt too: without one the count is all there is to say.
+	const more = (dropped: number) => opts.receipt ? `    (+${dropped} more — inquiry_list)` : `    (+${dropped} more)`;
 	const fixed = [BOARD_TAG_OPEN, header, guidance, more(open.length), BOARD_TAG_CLOSE];
 	let room = BUDGET_CHARS - fixed.reduce((n, line) => n + line.length + 1, 0);
 	const rows: string[] = [];
@@ -193,13 +209,22 @@ export function boardHook(home: string, input: JsonRecord): Board | undefined {
 	}
 	if (event === "UserPromptSubmit") {
 		const board = readBoard(home, session);
-		// A board still in use is not idle: showing open questions keeps the file from
-		// aging out under BOARD_TTL_MS while the session goes on without writing it.
-		if (openInquiries(board).length) {
-			const now = new Date();
-			try { utimesSync(boardPath(home, session), now, now); } catch { /* removed meanwhile */ }
-		}
+		// Writing the open turn also refreshes the file's time: a board still shown is
+		// not idle under BOARD_TTL_MS, though nothing else writes it.
+		try {
+			if (board.turn !== "open") writeBoard(home, session, { ...board, turn: "open" });
+			else if (openInquiries(board).length) { const now = new Date(); utimesSync(boardPath(home, session), now, now); }
+		} catch { /* The board is shown as read; its tools refuse until a turn is recorded. */ }
 		return board;
+	}
+	// Recall finishes outside capture.lock, so a receipt can be issued after its turn
+	// ended (a Stop racing the prompt's recall), and a session that ends without a
+	// Stop leaves its receipt open. The ended turn closes the board either way.
+	if (event === "Stop" && input.stop_hook_active !== true || event === "Interrupt" || event === "SessionEnd") {
+		const board = readBoard(home, session);
+		if (board.turn === "open") {
+			try { writeBoard(home, session, { ...board, turn: "ended" }); } catch { /* best effort; the receipt is sealed as well */ }
+		}
 	}
 	return undefined;
 }

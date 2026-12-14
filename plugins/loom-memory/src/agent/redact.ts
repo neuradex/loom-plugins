@@ -27,13 +27,11 @@ const CLOSE = String.raw`(?=\\*["'])`;
 // Aligned JSON or YAML can pad a field: allow a long but bounded run of spaces
 // on each side of the colon. The runs are separated by the required colon.
 const FIELD_SPACE = 64;
-// Padding around the colon: a run of spaces or tabs, and at most two line breaks
-// (raw, or JSON-escaped at any depth: \n, \r\n, \\n) each followed by another
-// run, so a pretty-printed field split across lines ("accessToken":\n    "…") is
-// still recognized inside a captured record. Runs of plain spaces cost what they
-// did before line breaks were allowed: the optional breaks fail on their first character.
-const BREAK = String.raw`(?:(?:\\{1,8}r)?\\{1,8}n|\r?\n)`;
-const GAP = String.raw`[ \t]{0,${FIELD_SPACE}}(?:${BREAK}[ \t]{0,${FIELD_SPACE}}){0,2}`;
+// Padding around the colon: up to FIELD_SPACE spaces, tabs and line breaks, raw or
+// JSON-escaped (\t, \n, \r) at any depth up to six levels of escaping (32 backslashes),
+// so a pretty-printed field split across lines and indented with tabs
+// ("accessToken":\n\t\t"…") is still recognized inside a captured record.
+const GAP = String.raw`(?:[ \t\r\n]|\\{1,32}[tnr]){0,${FIELD_SPACE}}`;
 // Every repetition below is bounded or followed by a required literal, so matching
 // stays linear in the input: this runs inside the synchronous collect transaction.
 // OAuth-shaped fields, at any depth of JSON string escaping:

@@ -159,6 +159,28 @@ describe("working board: local ledger", () => {
 		expect(readBoard(home, "host-session").inquiries.map((item) => [item.question, item.state])).toEqual([["first", "open"]]);
 	});
 
+	it("refuses a receipt that is still open after its turn ended", async () => {
+		const { home, store, fetcher, prompt, hook } = fixture();
+		const call = await mcp(store, fetcher);
+		// A session that ends without a Stop leaves its receipt open.
+		const { receipt: abandoned } = await prompt();
+		await hook({ hook_event_name: "SessionEnd" });
+		expect(store.db.prepare("SELECT state FROM receipts WHERE id=?").get(abandoned!)!.state).toBe("open");
+		const late = await call("inquiry_open", { question: "after the end", receipt: abandoned });
+		expect(late.isError).toBe(true); expect(late.value.error).toContain("turn has ended");
+		// A Stop that lands while the prompt's recall is still in flight: the receipt is
+		// issued after the turn ended, and stays open.
+		await prompt();
+		await hook({ hook_event_name: "Stop" });
+		store.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,?,?)").run("11111111-1111-4111-8111-111111111111", "host-session", "", "[]");
+		const raced = await call("inquiry_open", { question: "raced", receipt: "11111111-1111-4111-8111-111111111111" });
+		expect(raced.isError).toBe(true); expect(raced.value.error).toContain("turn has ended");
+		expect(readBoard(home, "host-session").inquiries).toEqual([]);
+		// The next prompt opens a turn again.
+		const { receipt } = await prompt();
+		expect((await call("inquiry_open", { question: "next turn", receipt })).value.id).toBe("q1");
+	});
+
 	it("keeps the question closed last even when it was opened first", () => {
 		const { home } = fixture();
 		const ids = Array.from({ length: CLOSED_KEPT + 1 }, (_, i) => openInquiry(home, "s", `question ${i}`).id);
@@ -218,6 +240,23 @@ describe("working board: local ledger", () => {
 		expect(openInquiry(home, "host-session", "next").id).toBe("q4");
 	});
 
+	it("ignores an id too long to have been issued, and reads a board too large to spread", async () => {
+		const { home, prompt } = fixture();
+		openInquiry(home, "host-session", "seed");
+		const dir = join(home, "board");
+		const [name] = readdirSync(dir);
+		const row = (id: string) => ({ id, question: `question ${id}`, why: null, state: "open", answer: null, opened_at: 1, closed_at: null, closed_seq: 1 });
+		writeFileSync(join(dir, name!), JSON.stringify({ version: 1, next: 2, inquiries: [row(`q${"9".repeat(309)}`), row("q7")] }));
+		expect(openInquiry(home, "host-session", "a").id).toBe("q8");
+		expect(openInquiry(home, "host-session", "b").id).toBe("q9");
+		const many = Array.from({ length: 150_000 }, (_, i) => row(`q${i + 1}`));
+		writeFileSync(join(dir, name!), JSON.stringify({ version: 1, next: 1, inquiries: many }));
+		const { context } = await prompt();
+		expect(context).toContain("open inquiries (150000)");
+		expect(closeInquiry(home, "host-session", "q1", { answer: "done" }).ok).toBe(true);
+		expect(openInquiry(home, "host-session", "after").id).toBe("q150001");
+	}, 30_000);
+
 	it("treats an unreadable board as empty", () => {
 		const { home } = fixture();
 		openInquiry(home, "s", "q");
@@ -269,6 +308,10 @@ describe("working board: hooks", () => {
 		expect(context).toContain("q1 still shown");
 		expect(context).toContain(NO_RECEIPT);
 		expect(context).not.toContain("inquiry_close(");
+		for (let i = 0; i < 30; i++) openInquiry(home, "host-session", `more ${i} ${"x".repeat(100)}`);
+		const crowded = String(((await turn()).hookSpecificOutput as any).additionalContext);
+		expect(crowded).toMatch(/\(\+\d+ more\)/);
+		expect(crowded).not.toContain("inquiry_list");
 	});
 
 	it("keeps text written by the model from closing the block, and cuts on whole characters", () => {

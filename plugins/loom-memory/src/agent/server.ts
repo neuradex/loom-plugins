@@ -11,7 +11,7 @@ import { AuthRefreshError, httpMarginMs, memoryFailureMessage, TOOL_DEADLINE_MS,
 import { RoutingError } from "./routing.js";
 import { registerBugReportTools } from "./bug-report.js";
 import { captureLock } from "./capture-lock.js";
-import { ANSWER_MAX, closeInquiry, openInquiries, openInquiry, QUESTION_MAX, readBoard } from "./board.js";
+import { ANSWER_MAX, closeInquiry, openInquiries, openInquiry, QUESTION_MAX, readBoard, turnOpen } from "./board.js";
 import { readSession, SESSION_DEFAULT_CHARS, SESSION_DEFAULT_LIMIT, SESSION_MAX_CHARS, SESSION_MAX_LIMIT, SESSION_MIN_CHARS, SESSION_REF } from "./session.js";
 
 const ref = z.string().regex(/^(kn|tp|ep):\d+$/);
@@ -37,7 +37,9 @@ function boardSession(store: Store, receipt: string): string {
  * the write. */
 function lockedBoardSession(store: Store, receipt: string, call: { signal: AbortSignal }): string {
 	call.signal.throwIfAborted();
-	return boardSession(store, receipt);
+	const session = boardSession(store, receipt);
+	if (!turnOpen(store.home, session)) throw new Error("This receipt's turn has ended. Use the receipt from the current turn's Loom context.");
+	return session;
 }
 const boardReceipt = z.string().uuid().describe("Receipt from the current turn's Loom context. Without one (recall off or unavailable this turn) the board cannot tell which session it belongs to.");
 function expose(store: Store, id: string | undefined, refs: string[]): void {

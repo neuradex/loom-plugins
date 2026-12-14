@@ -137,6 +137,18 @@ describe("Redactor", () => {
 		expect(plain.text(twice)).not.toContain(other);
 	});
 
+	it("redacts a tab-indented field across several line breaks, at any escaping depth", () => {
+		const other = synthetic("other"); const plain = new Redactor([]);
+		const printed = `{\n\t"oauth": {\n\t\t"refreshToken":\n\n\n\t\t\t"${other}"\n\t}\n}`;
+		expect(plain.text(printed)).not.toContain(other);
+		let nested = printed;
+		for (let depth = 1; depth <= 5; depth++) {
+			nested = JSON.stringify(nested);
+			expect(plain.text(nested), `depth ${depth}`).not.toContain(other);
+		}
+		expect(plain.json(JSON.stringify({ content: nested }))).not.toContain(other);
+	});
+
 	it("leaves placeholder and prose values of OAuth fields alone", () => {
 		const plain = new Redactor([]);
 		for (const text of ['"refresh_token": "string"', "{'client_secret': 'see docs for value'}", '"has_access_token": "yes"',
@@ -157,7 +169,7 @@ describe("Redactor", () => {
 			`"refreshToken"${" ".repeat(64)}:${" ".repeat(64)}`.repeat(5_000),
 			`${"`refresh_token=".repeat(20_000)}${"a".repeat(100_000)}é`,
 			`authorization:${" ".repeat(8)}"${" ".repeat(8)}`.repeat(20_000),
-			`"refreshToken"${`${" ".repeat(64)}\\\\\\\\r\\\\\\\\n`.repeat(3)}:${`${" ".repeat(64)}\n`.repeat(3)}`.repeat(1_000),
+			`"refreshToken"${`${"\\".repeat(31)}n`.repeat(64)}:${`${"\\".repeat(31)}x`.repeat(64)}`.repeat(25),
 		];
 		for (const input of inputs) {
 			const started = performance.now(); redactor.json(JSON.stringify({ content: input })); redactor.text(input);

@@ -101,7 +101,7 @@ var require_visit = __commonJS({
   "node_modules/yaml/dist/visit.js"(exports) {
     "use strict";
     var identity = require_identity();
-    var BREAK2 = /* @__PURE__ */ Symbol("break visit");
+    var BREAK = /* @__PURE__ */ Symbol("break visit");
     var SKIP = /* @__PURE__ */ Symbol("skip children");
     var REMOVE = /* @__PURE__ */ Symbol("remove node");
     function visit(node, visitor) {
@@ -113,7 +113,7 @@ var require_visit = __commonJS({
       } else
         visit_(null, node, visitor_, Object.freeze([]));
     }
-    visit.BREAK = BREAK2;
+    visit.BREAK = BREAK;
     visit.SKIP = SKIP;
     visit.REMOVE = REMOVE;
     function visit_(key, node, visitor, path) {
@@ -129,8 +129,8 @@ var require_visit = __commonJS({
             const ci = visit_(i, node.items[i], visitor, path);
             if (typeof ci === "number")
               i = ci - 1;
-            else if (ci === BREAK2)
-              return BREAK2;
+            else if (ci === BREAK)
+              return BREAK;
             else if (ci === REMOVE) {
               node.items.splice(i, 1);
               i -= 1;
@@ -139,13 +139,13 @@ var require_visit = __commonJS({
         } else if (identity.isPair(node)) {
           path = Object.freeze(path.concat(node));
           const ck = visit_("key", node.key, visitor, path);
-          if (ck === BREAK2)
-            return BREAK2;
+          if (ck === BREAK)
+            return BREAK;
           else if (ck === REMOVE)
             node.key = null;
           const cv = visit_("value", node.value, visitor, path);
-          if (cv === BREAK2)
-            return BREAK2;
+          if (cv === BREAK)
+            return BREAK;
           else if (cv === REMOVE)
             node.value = null;
         }
@@ -161,7 +161,7 @@ var require_visit = __commonJS({
       } else
         await visitAsync_(null, node, visitor_, Object.freeze([]));
     }
-    visitAsync.BREAK = BREAK2;
+    visitAsync.BREAK = BREAK;
     visitAsync.SKIP = SKIP;
     visitAsync.REMOVE = REMOVE;
     async function visitAsync_(key, node, visitor, path) {
@@ -177,8 +177,8 @@ var require_visit = __commonJS({
             const ci = await visitAsync_(i, node.items[i], visitor, path);
             if (typeof ci === "number")
               i = ci - 1;
-            else if (ci === BREAK2)
-              return BREAK2;
+            else if (ci === BREAK)
+              return BREAK;
             else if (ci === REMOVE) {
               node.items.splice(i, 1);
               i -= 1;
@@ -187,13 +187,13 @@ var require_visit = __commonJS({
         } else if (identity.isPair(node)) {
           path = Object.freeze(path.concat(node));
           const ck = await visitAsync_("key", node.key, visitor, path);
-          if (ck === BREAK2)
-            return BREAK2;
+          if (ck === BREAK)
+            return BREAK;
           else if (ck === REMOVE)
             node.key = null;
           const cv = await visitAsync_("value", node.value, visitor, path);
-          if (cv === BREAK2)
-            return BREAK2;
+          if (cv === BREAK)
+            return BREAK;
           else if (cv === REMOVE)
             node.value = null;
         }
@@ -5566,7 +5566,7 @@ var require_cst_stringify = __commonJS({
 var require_cst_visit = __commonJS({
   "node_modules/yaml/dist/parse/cst-visit.js"(exports) {
     "use strict";
-    var BREAK2 = /* @__PURE__ */ Symbol("break visit");
+    var BREAK = /* @__PURE__ */ Symbol("break visit");
     var SKIP = /* @__PURE__ */ Symbol("skip children");
     var REMOVE = /* @__PURE__ */ Symbol("remove item");
     function visit(cst, visitor) {
@@ -5574,7 +5574,7 @@ var require_cst_visit = __commonJS({
         cst = { start: cst.start, value: cst.value };
       _visit(Object.freeze([]), cst, visitor);
     }
-    visit.BREAK = BREAK2;
+    visit.BREAK = BREAK;
     visit.SKIP = SKIP;
     visit.REMOVE = REMOVE;
     visit.itemAtPath = (cst, path) => {
@@ -5607,8 +5607,8 @@ var require_cst_visit = __commonJS({
             const ci = _visit(Object.freeze(path.concat([[field, i]])), token.items[i], visitor);
             if (typeof ci === "number")
               i = ci - 1;
-            else if (ci === BREAK2)
-              return BREAK2;
+            else if (ci === BREAK)
+              return BREAK;
             else if (ci === REMOVE) {
               token.items.splice(i, 1);
               i -= 1;
@@ -31074,8 +31074,7 @@ var VALUE = "[A-Za-z0-9_.~+/%-]";
 var END = String.raw`(?=$|[\s&"'\\,;)\]}#\x60:|<>!])`;
 var CLOSE = String.raw`(?=\\*["'])`;
 var FIELD_SPACE = 64;
-var BREAK = String.raw`(?:(?:\\{1,8}r)?\\{1,8}n|\r?\n)`;
-var GAP = String.raw`[ \t]{0,${FIELD_SPACE}}(?:${BREAK}[ \t]{0,${FIELD_SPACE}}){0,2}`;
+var GAP = String.raw`(?:[ \t\r\n]|\\{1,32}[tnr]){0,${FIELD_SPACE}}`;
 var QUOTED_FIELD = new RegExp(String.raw`((?:refresh|access)_?token|client_?secret)(\\*["']${GAP}:${GAP}\\*["'])((?:bearer[ \t]{1,8})?)${VALUE}{8,}=*${CLOSE}`, "gi");
 var FORM_FIELD = new RegExp(String.raw`((?:refresh|access)_token|client_secret)=(?!=)(${VALUE}{16,}=*)${END}`, "gi");
 var BEARER = new RegExp(String.raw`(authorization\\*["']?[ \t]{0,8}[:=][ \t]{0,8}(?:\\*["'][ \t]{0,8})?bearer[ \t]{1,8})${VALUE}{8,}=*${END}`, "gi");
@@ -35031,9 +35030,13 @@ function readBoard(home, session) {
   }
   if (!parsed || typeof parsed !== "object" || parsed.version !== 1 || !Array.isArray(parsed.inquiries)) return empty();
   const inquiries = parsed.inquiries.map(validInquiry).filter((item) => item !== null);
-  const highest = Math.max(0, ...inquiries.map((item) => Number(/^q(\d+)$/.exec(item.id)?.[1] ?? 0)));
-  const next = Number.isSafeInteger(parsed.next) && parsed.next > highest ? parsed.next : highest + 1;
-  return { version: 1, next, touched: parsed.touched === true, inquiries };
+  let highest = 0;
+  for (const item of inquiries) {
+    const number4 = Number(/^q(\d{1,9})$/.exec(item.id)?.[1] ?? 0);
+    if (number4 > highest) highest = number4;
+  }
+  const next = Number.isSafeInteger(parsed.next) && parsed.next > highest && parsed.next <= 999999999 ? parsed.next : highest + 1;
+  return { version: 1, next, touched: parsed.touched === true, inquiries, ...parsed.turn === "open" || parsed.turn === "ended" ? { turn: parsed.turn } : {} };
 }
 var STATES = ["open", "resolved", "abandoned"];
 function validInquiry(value2) {
@@ -35116,13 +35119,16 @@ function closeInquiry(home, session, id, input) {
   if (item.state !== "open") return { ok: false, reason: "already_closed" };
   const answer = String(input.answer ?? "").trim().slice(0, ANSWER_MAX);
   if (!answer) return { ok: false, reason: "empty_answer" };
-  const closedSeq = Math.max(0, ...board.inquiries.map((candidate) => candidate.closed_seq ?? 0)) + 1;
+  const closedSeq = board.inquiries.reduce((most, candidate) => Math.max(most, candidate.closed_seq ?? 0), 0) + 1;
   const closed = { ...item, state: input.status === "abandoned" ? "abandoned" : "resolved", answer, closed_at: Date.now(), closed_seq: closedSeq };
   writeBoard(home, session, { ...board, inquiries: board.inquiries.map((candidate) => candidate === item ? closed : candidate) });
   return { ok: true, item: closed };
 }
 function openInquiries(board) {
   return board.inquiries.filter((item) => item.state === "open");
+}
+function turnOpen(home, session) {
+  return readBoard(home, session).turn === "open";
 }
 var OPEN_TRIGGER = 'About to grep or read around to settle something? Open it first: inquiry_open("...") \u2014 then dig, and inquiry_close it yourself the moment you know.';
 var CLOSE_GUIDANCE = 'Answered one of these? Close it now with inquiry_close(id, answer, receipt); one you could not settle closes with status "abandoned" and what you ruled out. Do not carry an answered question into another turn.';
@@ -35132,7 +35138,7 @@ function renderBoardBlock(board, opts = { receipt: true }) {
   if (open3.length === 0) return board.touched && opts.receipt ? [BOARD_TAG_OPEN, OPEN_TRIGGER, BOARD_TAG_CLOSE].join("\n") : null;
   const guidance = opts.receipt ? CLOSE_GUIDANCE : NO_RECEIPT;
   const header = `open inquiries (${open3.length})`;
-  const more = (dropped2) => `    (+${dropped2} more \u2014 inquiry_list)`;
+  const more = (dropped2) => opts.receipt ? `    (+${dropped2} more \u2014 inquiry_list)` : `    (+${dropped2} more)`;
   const fixed = [BOARD_TAG_OPEN, header, guidance, more(open3.length), BOARD_TAG_CLOSE];
   let room = BUDGET_CHARS - fixed.reduce((n, line) => n + line.length + 1, 0);
   const rows = [];
@@ -35173,14 +35179,24 @@ function boardHook(home, input) {
   }
   if (event === "UserPromptSubmit") {
     const board = readBoard(home, session);
-    if (openInquiries(board).length) {
-      const now = /* @__PURE__ */ new Date();
-      try {
+    try {
+      if (board.turn !== "open") writeBoard(home, session, { ...board, turn: "open" });
+      else if (openInquiries(board).length) {
+        const now = /* @__PURE__ */ new Date();
         utimesSync(boardPath(home, session), now, now);
+      }
+    } catch {
+    }
+    return board;
+  }
+  if (event === "Stop" && input.stop_hook_active !== true || event === "Interrupt" || event === "SessionEnd") {
+    const board = readBoard(home, session);
+    if (board.turn === "open") {
+      try {
+        writeBoard(home, session, { ...board, turn: "ended" });
       } catch {
       }
     }
-    return board;
   }
   return void 0;
 }
@@ -44200,7 +44216,9 @@ function boardSession(store, receipt) {
 }
 function lockedBoardSession(store, receipt, call) {
   call.signal.throwIfAborted();
-  return boardSession(store, receipt);
+  const session = boardSession(store, receipt);
+  if (!turnOpen(store.home, session)) throw new Error("This receipt's turn has ended. Use the receipt from the current turn's Loom context.");
+  return session;
 }
 var boardReceipt = external_exports.string().uuid().describe("Receipt from the current turn's Loom context. Without one (recall off or unavailable this turn) the board cannot tell which session it belongs to.");
 function expose(store, id, refs) {
