@@ -33,6 +33,7 @@ Check it: `./check.sh` (needs `lean` from elan on PATH; the toolchain is pinned 
 - The ledger is a list of bindings (session, real path at first hook, latest real path, graph).
   Hooks, receiptless tool calls and switch_graph are modelled; capture, uploads, locks and the
   switch journal are not.
+- `mutate.py` (run from the repository root) breaks the TypeScript rule in 24 ways; each break must make the env-graph tests fail.
 - The same properties are tested against the real code on random folder trees with symlinks,
   pins, roots inside and outside, cwd moves and switches: `test/agent-env-graph.property.test.ts`
   (fast-check).
