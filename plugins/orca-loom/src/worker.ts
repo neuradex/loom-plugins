@@ -611,10 +611,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     // Also the tokens a cleanup of this pick saw: its read may still be held, so the slug that
     // was a token is still stored, though the token has rotated away.
     if (pick.graph !== null && exposes(pick.graph, withSuspect(key, [...current.credentials, ...now.credentials]))) return next(event)
-    // The two variables always name the same workspace: a root already in the launch is
-    // replaced by this one, or dropped when this workspace has none to give.
-    const { [GRAPH_ROOT_ENV]: _incoming, ...env } = event.env
-    return next({ ...event, env: { ...env, [GRAPH_ENV]: pick.graph ?? '', ...(root ? { [GRAPH_ROOT_ENV]: root } : {}) } })
+    // The two variables always name the same workspace, so the root is always set with the
+    // graph: "" when this workspace has none to give. Orca calls this hook with an empty env and
+    // spreads what it returns over the launch's own env, so a key left out here would keep a root
+    // already in that env (another workspace's), and loom-memory treats "" as no root.
+    return next({ ...event, env: { ...event.env, [GRAPH_ENV]: pick.graph ?? '', [GRAPH_ROOT_ENV]: root ?? '' } })
   })
 
   orca.events.on('workspace.changed', async () => {

@@ -1579,7 +1579,7 @@ test('root: a raw worktree id launch and a personal pick carry the root', async 
   assert.deepEqual(await launchEnv(worker, 'identity:abc'), expected)
 })
 
-test('root: an empty or relative path adds no root', async () => {
+test('root: an empty or relative path sets an empty root', async () => {
   const { host } = setup({
     storage: { 'pick:wt-1': ACME(), 'pick:wt-2': ACME() },
     rows: () => [
@@ -1590,7 +1590,7 @@ test('root: an empty or relative path adds no root', async () => {
   })
   worker = await mountWorker(main, { host })
   for (const id of ['wt-1', 'wt-2']) {
-    assert.deepEqual(await launchEnv(worker, id), { LOOM_MEMORY_GRAPH: 'acme' }, `${id} got a root`)
+    assert.deepEqual(await launchEnv(worker, id), { LOOM_MEMORY_GRAPH: 'acme', LOOM_MEMORY_GRAPH_ROOT: '' }, `${id} got a root`)
   }
 })
 
@@ -1614,7 +1614,7 @@ test('root: no pick, off mode or no workspace adds nothing', async () => {
   assert.deepEqual(await launchEnv(worker, 'wt-1'), {}, 'off mode added a variable')
 })
 
-test('root: an incoming root is replaced or dropped only when the graph is set here', async () => {
+test('root: an incoming root is replaced or emptied only when the graph is set here', async () => {
   const { host, workspace, root } = setup({
     storage: { 'pick:wt-1': ACME(), 'pick:wt-2': ACME() },
     rows: (path) => [
@@ -1626,11 +1626,11 @@ test('root: an incoming root is replaced or dropped only when the graph is set h
   worker = await mountWorker(main, { host })
   const incoming = { LOOM_MEMORY_GRAPH_ROOT: join(root, 'elsewhere'), KEEP: '1' }
   assert.deepEqual(await fireEnv(worker, 'wt-1', incoming), { KEEP: '1', LOOM_MEMORY_GRAPH: 'acme', LOOM_MEMORY_GRAPH_ROOT: realpathSync(workspace) })
-  assert.deepEqual(await fireEnv(worker, 'wt-2', incoming), { KEEP: '1', LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(await fireEnv(worker, 'wt-2', incoming), { KEEP: '1', LOOM_MEMORY_GRAPH: 'acme', LOOM_MEMORY_GRAPH_ROOT: '' })
   assert.deepEqual(await fireEnv(worker, 'wt-3', incoming), incoming, 'a launch with no pick lost its env')
 })
 
-test('root: a missing path or a dangling symlink adds no root and the launch goes on', async () => {
+test('root: a missing path or a dangling symlink sets an empty root and the launch goes on', async () => {
   const { host } = setup({
     storage: { 'pick:wt-1': ACME(), 'pick:wt-2': ACME() },
     rows: (path) => {
@@ -1643,8 +1643,8 @@ test('root: a missing path or a dangling symlink adds no root and the launch goe
     }
   })
   worker = await mountWorker(main, { host })
-  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme' })
-  assert.deepEqual(await launchEnv(worker, 'wt-2'), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme', LOOM_MEMORY_GRAPH_ROOT: '' })
+  assert.deepEqual(await launchEnv(worker, 'wt-2'), { LOOM_MEMORY_GRAPH: 'acme', LOOM_MEMORY_GRAPH_ROOT: '' })
 })
 
 test('root: a failing workspace.list leaves the launch unchanged', async () => {
@@ -1663,7 +1663,7 @@ test('root: a failing workspace.list leaves the launch unchanged', async () => {
   assert.deepEqual(await fireEnv(worker, 'wt-1', { KEEP: '1' }), { KEEP: '1' })
 })
 
-test('root: an unreadable path adds no root', async () => {
+test('root: an unreadable path sets an empty root', async () => {
   if (process.getuid?.() === 0) return // root reads every folder: nothing to check
   let locked = ''
   const { host } = setup({
@@ -1677,13 +1677,73 @@ test('root: an unreadable path adds no root', async () => {
   chmodSync(locked, 0o000)
   try {
     worker = await mountWorker(main, { host })
-    assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme' })
+    assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme', LOOM_MEMORY_GRAPH_ROOT: '' })
   } finally {
     chmodSync(locked, 0o755)
   }
 })
 
-test('root: a workspace on another host adds no root', async () => {
+/** The env Orca 1.4.302 starts the agent with (applyAgentLaunchPluginHook in
+ * src/main/ipc/pty/spawn/spawn-agent-launch-plugin-hook.ts): the hook gets `env: {}`, and only
+ * when it returns keys are they spread over the launch's own env. A key the hook leaves out
+ * keeps the launch's value, so dropping a root is not enough: it must be set to "". */
+async function orcaSpawnEnv(w: TestWorker, workspaceId: string, base: Record<string, string>): Promise<Record<string, string>> {
+  const decided = await fireEnv(w, workspaceId, {})
+  return Object.keys(decided).length > 0 ? { ...base, ...decided } : base
+}
+
+test('root: Orca\'s merge never keeps another workspace\'s root', async () => {
+  const ids = ['empty', 'relative', 'ssh', 'runtime', 'wsl', 'missing', 'dangling']
+  const { host, workspace } = setup({
+    storage: Object.fromEntries([...ids, 'local'].map((id) => [`pick:${id}`, ACME()])),
+    rows: (path) => {
+      const dangling = join(dirname(path), 'dangling')
+      symlinkSync(join(dirname(path), 'nowhere'), dangling)
+      const row = (id: string, p: string, hostId = 'local') => ({ id, kind: 'worktree' as const, name: id, path: p, branch: 'main', hostId })
+      return [
+        row('empty', ''),
+        row('relative', '.'),
+        row('ssh', path, 'ssh:box'),
+        row('runtime', path, 'runtime:bmax'),
+        row('wsl', '//wsl.localhost/Ubuntu/home/me/web'),
+        row('missing', join(dirname(path), 'gone')),
+        row('dangling', dangling),
+        row('local', path),
+        row('unpicked', path)
+      ]
+    }
+  })
+  worker = await mountWorker(main, { host })
+  const base = { LOOM_MEMORY_GRAPH_ROOT: '/srv/other', KEEP: '1' }
+  for (const id of ids) {
+    assert.deepEqual(await orcaSpawnEnv(worker, id, base), { KEEP: '1', LOOM_MEMORY_GRAPH: 'acme', LOOM_MEMORY_GRAPH_ROOT: '' }, `${id} kept /srv/other`)
+  }
+  assert.deepEqual(await orcaSpawnEnv(worker, 'local', base), { KEEP: '1', LOOM_MEMORY_GRAPH: 'acme', LOOM_MEMORY_GRAPH_ROOT: realpathSync(workspace) })
+  assert.deepEqual(await orcaSpawnEnv(worker, 'unpicked', base), base, 'a launch with no pick changed the env')
+})
+
+test('root: Orca\'s merge clears another workspace\'s root for an unreadable path', async () => {
+  if (process.getuid?.() === 0) return // root reads every folder: nothing to check
+  let locked = ''
+  const { host } = setup({
+    storage: { 'pick:wt-1': ACME() },
+    rows: (path) => {
+      locked = join(dirname(path), 'locked')
+      mkdirSync(join(locked, 'inner'), { recursive: true })
+      return [{ id: 'wt-1', kind: 'worktree', name: 'locked', path: join(locked, 'inner'), branch: 'main', hostId: 'local' }]
+    }
+  })
+  chmodSync(locked, 0o000)
+  try {
+    worker = await mountWorker(main, { host })
+    const merged = await orcaSpawnEnv(worker, 'wt-1', { LOOM_MEMORY_GRAPH_ROOT: '/srv/other' })
+    assert.deepEqual(merged, { LOOM_MEMORY_GRAPH: 'acme', LOOM_MEMORY_GRAPH_ROOT: '' })
+  } finally {
+    chmodSync(locked, 0o755)
+  }
+})
+
+test('root: a workspace on another host sets an empty root', async () => {
   const { host } = setup({
     storage: { 'pick:wt-1': ACME(), 'pick:wt-2': ACME(), 'pick:wt-3': ACME() },
     // The SSH row's path exists here too, so only the host rule keeps it out.
@@ -1695,7 +1755,7 @@ test('root: a workspace on another host adds no root', async () => {
   })
   worker = await mountWorker(main, { host })
   for (const id of ['wt-1', 'wt-2', 'wt-3']) {
-    assert.deepEqual(await launchEnv(worker, id), { LOOM_MEMORY_GRAPH: 'acme' }, `${id} got a root`)
+    assert.deepEqual(await launchEnv(worker, id), { LOOM_MEMORY_GRAPH: 'acme', LOOM_MEMORY_GRAPH_ROOT: '' }, `${id} got a root`)
   }
 })
 
@@ -1768,7 +1828,7 @@ test('root: a later launch retries the path and follows a retargeted symlink', a
     }
   })
   worker = await mountWorker(main, { host })
-  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme', LOOM_MEMORY_GRAPH_ROOT: '' })
   mkdirSync(join(base, 'later'))
   assert.equal((await launchEnv(worker, 'wt-1')).LOOM_MEMORY_GRAPH_ROOT, realpathSync(join(base, 'later')))
   assert.equal((await launchEnv(worker, 'wt-2')).LOOM_MEMORY_GRAPH_ROOT, realpathSync(join(base, 'a')))
