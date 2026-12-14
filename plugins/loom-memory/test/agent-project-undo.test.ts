@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 
 /** Hooks into the fs calls undo makes, to land a concurrent change or a failure exactly
@@ -11,7 +12,7 @@ const hooks: {
 	symlink?: (target: string, path: string) => void; open?: (path: string, flags: unknown) => void; write?: (path: unknown) => void;
 	/** After the real call has succeeded. */
 	linked?: (from: string, to: string) => void; symlinked?: (target: string, path: string) => void; opened?: (path: string, fd: number) => void;
-	close?: (fd: number) => void; read?: (path: unknown) => void;
+	close?: (fd: number) => void; read?: (path: unknown) => void; fstat?: (fd: number) => void;
 	rm?: (path: string) => void; removed?: (path: string) => void; readlink?: (path: string) => void;
 	/** What lstat reports, given what it found and the real module. */
 	lstat?: (path: string, info: fs.Stats | fs.BigIntStats, real: typeof fs) => fs.Stats | fs.BigIntStats;
@@ -29,6 +30,7 @@ vi.mock("node:fs", async original => {
 			openInodes.set(fd, real.fstatSync(fd, { bigint: true }).ino); hooks.opened?.(path, fd); return fd;
 		},
 		closeSync: (fd: number) => { real.closeSync(fd); openInodes.delete(fd); hooks.close?.(fd); },
+		fstatSync: (fd: number, options: never) => { hooks.fstat?.(fd); return real.fstatSync(fd, options); },
 		lstatSync: (path: string, options: never) => { const info = real.lstatSync(path, options); return hooks.lstat && info ? hooks.lstat(path, info, real) : info; },
 		readlinkSync: (path: string, options: never) => { hooks.readlink?.(path); return real.readlinkSync(path, options); },
 		readFileSync: (path: never, options: never) => { hooks.read?.(path); return real.readFileSync(path, options); },
@@ -541,12 +543,19 @@ describe("undoing a .loom.yml write against a concurrent change or a failing fil
 		// is at the path before the anchor is opened. From then on any open of the path, with
 		// O_NONBLOCK or without, and any read or write of it by name (readFileSync and
 		// writeFileSync open it too) is taken to stall, as a device's open can. The anchor must
-		// be opened through the writing descriptor's own path, /proc/self/fd or /dev/fd.
+		// be opened through the writing descriptor's own path, /proc/self/fd or /dev/fd. The
+		// path counts as the project path however it is given: a string, a file URL or a Buffer.
+		// The anchor is the descriptor the implementation checks with fstat once the writer is
+		// closed; an open of the writer's path that is not that descriptor does not count.
 		const { file, snapshot, named } = switched();
-		let writer: number | undefined, pinned = false;
+		let writer: number | undefined, writerOpen = false, pinned = false;
 		const touched: string[] = [];
+		/** Descriptors opened through the writer's own path and still open. */
+		const throughWriter = new Set<number>();
+		const asPath = (path: unknown) => path instanceof URL ? (path.protocol === "file:" ? fileURLToPath(path) : undefined)
+			: Buffer.isBuffer(path) ? path.toString() : path;
 		const byName = (call: string) => (path: unknown) => {
-			if (writer !== undefined && path === file) { touched.push(call); throw fail("EWOULDSTALL"); }
+			if (writer !== undefined && asPath(path) === file) { touched.push(call); throw fail("EWOULDSTALL"); }
 		};
 		hooks.link = () => { throw fail("EPERM"); };
 		hooks.open = byName("open");
@@ -554,13 +563,16 @@ describe("undoing a .loom.yml write against a concurrent change or a failing fil
 		hooks.write = byName("write");
 		hooks.opened = (path, fd) => {
 			if (writer !== undefined) {
-				if (path === `/proc/self/fd/${writer}` || path === `/dev/fd/${writer}`) pinned = true;
+				const at = asPath(path);
+				if (writerOpen && (at === `/proc/self/fd/${writer}` || at === `/dev/fd/${writer}`)) throughWriter.add(fd);
 				return;
 			}
 			if (path !== file) return;
-			writer = fd;
+			writer = fd; writerOpen = true;
 			fs.rmSync(file); execFileSync("mkfifo", [file]);
 		};
+		hooks.close = (fd) => { if (fd === writer) writerOpen = false; throughWriter.delete(fd); };
+		hooks.fstat = (fd) => { if (writer !== undefined && !writerOpen && throughWriter.has(fd)) pinned = true; };
 		let error: unknown;
 		try { snapshot.undo(); } catch (thrown) { error = thrown; }
 		expect(touched).toEqual([]);
