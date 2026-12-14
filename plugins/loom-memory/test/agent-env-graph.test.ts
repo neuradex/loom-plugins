@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../src/agent/config.js";
@@ -147,8 +147,12 @@ describe("review round 1: privacy wins on any doubt", () => {
 		expect(contains("/a/b", "/a/b", "/")).toBe(true);
 		expect(contains("/", "/a", "/")).toBe(true);
 		const { home } = await layout();
-		const upper = join(home, "Team"); const lower = join(home, "team"); mkdirSync(upper); mkdirSync(lower);
-		expect(decideGraph(lower, env(upper))).toMatchObject({ source: "default" });
+		const upper = join(home, "Team"); const lower = join(home, "team"); mkdirSync(upper);
+		// On a case-insensitive filesystem both names are one folder; only a case-sensitive one has two.
+		if (!existsSync(lower)) {
+			mkdirSync(lower);
+			expect(decideGraph(lower, env(upper))).toMatchObject({ source: "default" });
+		} else expect(decideGraph(lower, env(upper))).toMatchObject({ source: "env" });
 	});
 
 	it("a path whose realpath fails is not inside the root (grok 2)", async () => {
@@ -210,6 +214,36 @@ describe("review round 1: privacy wins on any doubt", () => {
 		base.db.prepare("UPDATE project_sessions SET graph='acme/stored' WHERE session='drift'").run();
 		expect(await hook()).toBe("acme/stored");
 		expect(await tool()).toBe("acme/stored");
+	});
+});
+
+describe("review round 2: hooks and tools agree", () => {
+	const env = (root: string) => ({ LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: root });
+
+	it("keys the ledger by real path, so a receiptless call at ROOT/link/.. follows the personal session there (codex r2 a)", async () => {
+		const { home, workspace, outside } = await layout();
+		const sub = join(outside, "sub"); mkdirSync(sub);
+		writeFileSync(join(outside, ".loom.yml"), 'graph: ""\n');
+		symlinkSync(sub, join(workspace, "link"));
+		const tricky = `${workspace}/link/..`;
+		const runtime = runtimeWith(home, env(workspace));
+		expect((await runtime.routing.select({ session: "team", cwd: workspace })).store.config.graph).toBe("acme/team");
+		expect((await runtime.routing.select({ session: "private", cwd: tricky })).store.config.graph).toBeUndefined();
+		expect((await runtime.routing.select({ cwd: tricky })).store.config.graph).toBeUndefined();
+		expect((await runtime.routing.select({ cwd: workspace })).store.config.graph).toBe("acme/team");
+	});
+
+	it("keeps a moved session's latest cwd through a switch, so tools there follow the switched graph (codex r2 b)", async () => {
+		const { home, workspace, outside } = await layout();
+		writeFileSync(join(outside, ".loom.yml"), 'graph: ""\n');
+		const runtime = runtimeWith(home, env(workspace));
+		await runtime.routing.select({ session: "mover", cwd: outside });
+		await runtime.routing.select({ session: "mover", cwd: workspace });
+		await runtime.routing.switchGraph({ session: "mover", cwd: workspace }, "acme/b");
+		// Before the session's next hook: the switch itself must keep last_cwd.
+		expect(await binding(runtime, "mover")).toMatchObject({ graph: "acme/b", last_cwd: workspace });
+		expect((await runtime.routing.select({ cwd: workspace })).store.config.graph).toBe("acme/b");
+		expect((await runtime.routing.select({ session: "mover", cwd: workspace })).store.config.graph).toBe("acme/b");
 	});
 });
 

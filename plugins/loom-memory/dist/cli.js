@@ -36128,13 +36128,13 @@ function registerGraphTools(server, routing, fetcher = fetch, notSignedIn, optio
 }
 
 // plugins/loom-memory/src/agent/routing.ts
-import { isAbsolute as isAbsolute4, join as join10, resolve as resolve3 } from "node:path";
+import { isAbsolute as isAbsolute4, join as join10 } from "node:path";
 import { randomUUID as randomUUID8 } from "node:crypto";
 import { existsSync as existsSync4, statSync as statSync6 } from "node:fs";
 
 // plugins/loom-memory/src/agent/graph-source.ts
 import { existsSync as existsSync3, realpathSync } from "node:fs";
-import { dirname as dirname3, isAbsolute as isAbsolute3, join as join9, sep } from "node:path";
+import { dirname as dirname3, isAbsolute as isAbsolute3, join as join9, resolve as resolve3, sep } from "node:path";
 var GRAPH_SLUG = /^[a-z0-9][a-z0-9-]{0,49}(\/[a-z0-9][a-z0-9-]{0,49})?$/;
 function physical(path) {
   try {
@@ -36142,6 +36142,9 @@ function physical(path) {
   } catch {
     return void 0;
   }
+}
+function ledgerKey2(cwd) {
+  return physical(cwd) ?? resolve3(cwd);
 }
 function contains(root, child, separator = sep) {
   if (child === root) return true;
@@ -36327,7 +36330,7 @@ var Routing = class {
         const { binding, existing } = this.binding(base, scope.session, scope.cwd);
         if (!existing) bind(base, binding);
         else if (scope.cwd && isAbsolute4(scope.cwd)) {
-          const now = resolve3(scope.cwd);
+          const now = ledgerKey2(scope.cwd);
           if (now !== (binding.last_cwd ?? binding.cwd)) {
             base.db.prepare("UPDATE project_sessions SET last_cwd=? WHERE session=?").run(now, binding.session);
             binding.last_cwd = now;
@@ -36339,7 +36342,7 @@ var Routing = class {
     }
     if (scope.cwd) {
       if (!isAbsolute4(scope.cwd)) throw new Error("Loom needs an absolute project cwd.");
-      const cwd = resolve3(scope.cwd);
+      const cwd = ledgerKey2(scope.cwd);
       const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=? OR last_cwd=?").all(cwd, cwd);
       const graphs2 = new Set(bindings.map((binding) => binding.graph));
       const recorded = bindings[0] && { cwd, file: bindings[0].file, graph: bindings[0].graph, source: sourceOf(bindings[0]) };
@@ -36376,7 +36379,7 @@ var Routing = class {
     const source = legacy || !selected ? "default" : selected.source;
     return { existing: false, binding: {
       session,
-      cwd: selected?.cwd ?? cwd ?? "",
+      cwd: cwd ? ledgerKey2(cwd) : "",
       file: selected?.file ?? null,
       source,
       graph: source === "default" ? base.config.graph ?? null : selected.graph
@@ -36416,7 +36419,8 @@ var Routing = class {
         }, waiting);
         writeProjectGraph(change2.file, change2.graph);
         await base.writeTransaction(() => {
-          base.db.prepare("INSERT OR REPLACE INTO project_sessions(session,cwd,file,graph,source) VALUES (?,?,?,?,'.loom.yml')").run(change2.session, change2.cwd, change2.file, change2.graph);
+          base.db.prepare(`INSERT INTO project_sessions(session,cwd,file,graph,source) VALUES (?,?,?,?,'.loom.yml')
+					 ON CONFLICT(session) DO UPDATE SET cwd=excluded.cwd,file=excluded.file,graph=excluded.graph,source=excluded.source`).run(change2.session, change2.cwd, change2.file, change2.graph);
           change2.phase = "applied";
           base.db.prepare("UPDATE graph_switches SET value=? WHERE session=?").run(JSON.stringify(change2), change2.session);
         }, waiting);
@@ -36448,7 +36452,7 @@ var Routing = class {
       } else if (!session) await this.select(scope, proceed);
       if (!session) throw new Error("Switching a running session requires its current receipt or session_id. Use cwd with session_id when recall was unavailable.");
       const { binding, existing } = this.binding(base, session, scope.cwd);
-      if (!binding.cwd && scope.cwd) Object.assign(binding, resolveProject(scope.cwd));
+      if (!binding.cwd && scope.cwd) Object.assign(binding, resolveProject(scope.cwd), { cwd: ledgerKey2(scope.cwd) });
       if (!binding.cwd) throw new Error("Pass the absolute project cwd to establish .loom.yml before switching.");
       const current = await this.opening({ ...base.config, graph: binding.graph ?? void 0 }, proceed);
       const file2 = binding.file ?? join10(binding.cwd, ".loom.yml");

@@ -1,12 +1,12 @@
 import { accountKey, credentialKey, readConfig, type Config } from "./config.js";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { collectWaiting } from "./collector.js";
 import { captureLock } from "./capture-lock.js";
 import { Store, type Source } from "./store.js";
 import { projectFileSnapshot, resolveProject, writeProjectGraph, type Project } from "./project.js";
-import { decideGraph, type GraphSource } from "./graph-source.js";
+import { decideGraph, ledgerKey, type GraphSource } from "./graph-source.js";
 
 /** A tool could not tell which graph it is for. The message tells the agent what to pass;
  * it holds no credentials or content, so callers may show it as it is. */
@@ -130,7 +130,7 @@ export class Routing {
 				const { binding, existing } = this.binding(base, scope.session!, scope.cwd);
 				if (!existing) bind(base, binding);
 				else if (scope.cwd && isAbsolute(scope.cwd)) {
-					const now = resolve(scope.cwd);
+					const now = ledgerKey(scope.cwd);
 					if (now !== (binding.last_cwd ?? binding.cwd)) {
 						base.db.prepare("UPDATE project_sessions SET last_cwd=? WHERE session=?").run(now, binding.session);
 						binding.last_cwd = now;
@@ -142,7 +142,7 @@ export class Routing {
 		}
 		if (scope.cwd) {
 			if (!isAbsolute(scope.cwd)) throw new Error("Loom needs an absolute project cwd.");
-			const cwd = resolve(scope.cwd);
+			const cwd = ledgerKey(scope.cwd);
 			// A cwd alone must not silently select a new graph for an existing session: the
 			// sessions that started here or whose latest hook ran here decide, with the graph
 			// their hooks use (the stored one, not today's .loom.yml, environment or config.json).
@@ -175,7 +175,7 @@ export class Routing {
 		// A legacy session keeps the account default whatever the environment says.
 		const selected = !cwd ? undefined : legacy ? { ...resolveProject(cwd), source: "default" as const } : decideGraph(cwd, this.env);
 		const source: GraphSource = legacy || !selected ? "default" : selected.source;
-		return { existing: false, binding: { session, cwd: selected?.cwd ?? cwd ?? "", file: selected?.file ?? null, source,
+		return { existing: false, binding: { session, cwd: cwd ? ledgerKey(cwd) : "", file: selected?.file ?? null, source,
 			graph: source === "default" ? base.config.graph ?? null : selected!.graph } };
 	}
 	/** Caller holds capture.lock. The journal makes partial cross-database progress
@@ -214,7 +214,10 @@ export class Routing {
 				}, waiting);
 				writeProjectGraph(change.file, change.graph);
 				await base.writeTransaction(() => {
-					base.db.prepare("INSERT OR REPLACE INTO project_sessions(session,cwd,file,graph,source) VALUES (?,?,?,?,'.loom.yml')").run(change.session, change.cwd, change.file, change.graph);
+					// An upsert, not a replace: the session's last_cwd stays, so receiptless calls where
+					// it now runs follow the switched graph before its next hook.
+					base.db.prepare(`INSERT INTO project_sessions(session,cwd,file,graph,source) VALUES (?,?,?,?,'.loom.yml')
+					 ON CONFLICT(session) DO UPDATE SET cwd=excluded.cwd,file=excluded.file,graph=excluded.graph,source=excluded.source`).run(change.session, change.cwd, change.file, change.graph);
 					change.phase = "applied";
 					base.db.prepare("UPDATE graph_switches SET value=? WHERE session=?").run(JSON.stringify(change), change.session);
 				}, waiting);
@@ -244,7 +247,7 @@ export class Routing {
 			if (!session) throw new Error("Switching a running session requires its current receipt or session_id. Use cwd with session_id when recall was unavailable.");
 			// Read only: a new session's binding is written with the outcome, below.
 			const { binding, existing } = this.binding(base, session, scope.cwd);
-			if (!binding.cwd && scope.cwd) Object.assign(binding, resolveProject(scope.cwd));
+			if (!binding.cwd && scope.cwd) Object.assign(binding, resolveProject(scope.cwd), { cwd: ledgerKey(scope.cwd) });
 			if (!binding.cwd) throw new Error("Pass the absolute project cwd to establish .loom.yml before switching.");
 			const current = await this.opening({ ...base.config, graph: binding.graph ?? undefined }, proceed);
 			const file = binding.file ?? join(binding.cwd, ".loom.yml");

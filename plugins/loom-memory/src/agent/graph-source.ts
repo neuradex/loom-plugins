@@ -1,5 +1,5 @@
 import { existsSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { findProject, readProjectFile, type Project } from "./project.js";
 
 /** Where a session's graph came from: LOOM_MEMORY_GRAPH, the nearest .loom.yml, or neither
@@ -14,6 +14,13 @@ export const GRAPH_SLUG = /^[a-z0-9][a-z0-9-]{0,49}(\/[a-z0-9][a-z0-9-]{0,49})?$
  * kernel would), or undefined when it cannot be had: a missing path is never guessed at. */
 function physical(path: string): string | undefined {
 	try { return realpathSync.native(path); } catch { return undefined; }
+}
+
+/** The routing ledger's key for a cwd: its real path, so that hooks and receiptless tool
+ * calls name one folder the same way however it was reached (a symlink, `link/..`). A path
+ * whose realpath fails is keyed lexically, by hooks and tools alike. */
+export function ledgerKey(cwd: string): string {
+	return physical(cwd) ?? resolve(cwd);
 }
 
 /** Whether `child` is `root` or below it. Both must be physical paths. The comparison is exact:
