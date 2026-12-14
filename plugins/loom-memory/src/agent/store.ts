@@ -95,6 +95,9 @@ export class WriterBusy extends Error {
 	constructor() { super("Loom's local database is busy; retry shortly."); }
 }
 
+/** 分割記録の兄弟部分を引く質問。テストで質問計画を確かめるため公開する。 */
+export const RECORD_PARTS_SQL = "SELECT seq,id,body,bytes,segment FROM outbox WHERE segment=? AND seq BETWEEN ? AND ? ORDER BY seq";
+
 export class Store {
 	readonly db: DatabaseSync;
 	/** `initWaitMs` bounds SQLite's own (event-loop blocking) wait while the schema is set
@@ -137,6 +140,10 @@ export class Store {
 			CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT,
 			 id TEXT UNIQUE NOT NULL, segment TEXT NOT NULL, body TEXT NOT NULL, bytes INTEGER NOT NULL,
 			 queued_at INTEGER NOT NULL DEFAULT (unixepoch()*1000));
+			-- drain() の「未送信イベントの残る区間か」と recordParts() の兄弟検索は segment で引く。
+			-- 索引がないと毎回 outbox 全体を走査するため、開くたびに用意する(既存の保存先も更新時にここで得る)。
+			-- 二次索引は rowid(=seq)を含むので、segment=? AND seq BETWEEN も同じ索引で絞れる。
+			CREATE INDEX IF NOT EXISTS outbox_segment ON outbox(segment);
 			CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, session TEXT NOT NULL,
 			 context TEXT NOT NULL, offered TEXT NOT NULL, picked TEXT, state TEXT NOT NULL DEFAULT 'open');
 			CREATE TABLE IF NOT EXISTS project_sessions (session TEXT PRIMARY KEY, cwd TEXT NOT NULL, file TEXT, graph TEXT);
@@ -385,7 +392,7 @@ export class Store {
 		if (typeof episode.content !== "string" || typeof record !== "string" || typeof part !== "number" || typeof parts !== "number" || parts < 2) {
 			return [{ row, episode: typeof episode.content === "string" ? episode : { ...episode, content: "" } }];
 		}
-		const siblings = this.db.prepare("SELECT seq,id,body,bytes,segment FROM outbox WHERE segment=? AND seq BETWEEN ? AND ? ORDER BY seq")
+		const siblings = this.db.prepare(RECORD_PARTS_SQL)
 			.all(row.segment, row.seq - (part - 1), row.seq + (parts - part)) as unknown as QueuedRow[];
 		return siblings.flatMap((sibling) => {
 			try {

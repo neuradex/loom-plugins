@@ -34093,6 +34093,7 @@ var WriterBusy = class extends Error {
     super("Loom's local database is busy; retry shortly.");
   }
 };
+var RECORD_PARTS_SQL = "SELECT seq,id,body,bytes,segment FROM outbox WHERE segment=? AND seq BETWEEN ? AND ? ORDER BY seq";
 var Store = class _Store {
   /** `initWaitMs` bounds SQLite's own (event-loop blocking) wait while the schema is set
    * up; Store.opening passes 0 and polls instead. */
@@ -34146,6 +34147,10 @@ var Store = class _Store {
 			CREATE TABLE IF NOT EXISTS outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT,
 			 id TEXT UNIQUE NOT NULL, segment TEXT NOT NULL, body TEXT NOT NULL, bytes INTEGER NOT NULL,
 			 queued_at INTEGER NOT NULL DEFAULT (unixepoch()*1000));
+			-- drain() \u306E\u300C\u672A\u9001\u4FE1\u30A4\u30D9\u30F3\u30C8\u306E\u6B8B\u308B\u533A\u9593\u304B\u300D\u3068 recordParts() \u306E\u5144\u5F1F\u691C\u7D22\u306F segment \u3067\u5F15\u304F\u3002
+			-- \u7D22\u5F15\u304C\u306A\u3044\u3068\u6BCE\u56DE outbox \u5168\u4F53\u3092\u8D70\u67FB\u3059\u308B\u305F\u3081\u3001\u958B\u304F\u305F\u3073\u306B\u7528\u610F\u3059\u308B(\u65E2\u5B58\u306E\u4FDD\u5B58\u5148\u3082\u66F4\u65B0\u6642\u306B\u3053\u3053\u3067\u5F97\u308B)\u3002
+			-- \u4E8C\u6B21\u7D22\u5F15\u306F rowid(=seq)\u3092\u542B\u3080\u306E\u3067\u3001segment=? AND seq BETWEEN \u3082\u540C\u3058\u7D22\u5F15\u3067\u7D5E\u308C\u308B\u3002
+			CREATE INDEX IF NOT EXISTS outbox_segment ON outbox(segment);
 			CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, session TEXT NOT NULL,
 			 context TEXT NOT NULL, offered TEXT NOT NULL, picked TEXT, state TEXT NOT NULL DEFAULT 'open');
 			CREATE TABLE IF NOT EXISTS project_sessions (session TEXT PRIMARY KEY, cwd TEXT NOT NULL, file TEXT, graph TEXT);
@@ -34415,7 +34420,7 @@ var Store = class _Store {
     if (typeof episode.content !== "string" || typeof record2 !== "string" || typeof part !== "number" || typeof parts !== "number" || parts < 2) {
       return [{ row, episode: typeof episode.content === "string" ? episode : { ...episode, content: "" } }];
     }
-    const siblings = this.db.prepare("SELECT seq,id,body,bytes,segment FROM outbox WHERE segment=? AND seq BETWEEN ? AND ? ORDER BY seq").all(row.segment, row.seq - (part - 1), row.seq + (parts - part));
+    const siblings = this.db.prepare(RECORD_PARTS_SQL).all(row.segment, row.seq - (part - 1), row.seq + (parts - part));
     return siblings.flatMap((sibling) => {
       try {
         const parsed = JSON.parse(sibling.body);
@@ -34779,6 +34784,10 @@ function collectAll(store) {
 
 // plugins/loom-memory/src/agent/delivery.ts
 import { randomUUID as randomUUID5 } from "node:crypto";
+var READY_SEGMENT_SQL = `SELECT segments.id AS id, sources.client_context AS context,
+ segments.session_identity AS identity FROM segments
+ LEFT JOIN sources ON sources.id=segments.source WHERE segments.closed=1 AND segments.finalized=0
+ AND NOT EXISTS (SELECT 1 FROM outbox WHERE segment=segments.id) LIMIT 1`;
 var DeliveryError = class extends Error {
   constructor(status2, retryAfterMs = 0) {
     super(`Memory API HTTP ${status2}`);
@@ -34861,10 +34870,7 @@ async function drain(store, fetcher = fetch, force = false) {
       const metrics = store.get("metrics", { batches: 0, events: 0, bytes: 0 });
       store.set("metrics", { batches: metrics.batches + 1, events: metrics.events + rows.length, bytes: metrics.bytes + bytes });
     }
-    const ready = store.db.prepare(`SELECT segments.id AS id, sources.client_context AS context,
-		 segments.session_identity AS identity FROM segments
-		 LEFT JOIN sources ON sources.id=segments.source WHERE segments.closed=1 AND segments.finalized=0
-		 AND NOT EXISTS (SELECT 1 FROM outbox WHERE segment=segments.id) LIMIT 1`).get();
+    const ready = store.db.prepare(READY_SEGMENT_SQL).get();
     if (ready) {
       const identity = redactIdentity(decodeIdentity(ready.identity), (text) => store.redactor().text(text));
       await api(store, "/ingest/session-end", {

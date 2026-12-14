@@ -6,6 +6,12 @@ import { accessToken } from "./auth.js";
 import { decodeIdentity, redactIdentity } from "./session-identity.js";
 
 interface DeliveryState { retryAt: number; failures: number; lastSuccess: number; error?: string }
+/** 閉じて未完了で、送信待ちイベントが残っていない区間を一つ選ぶ。NOT EXISTS は
+ * outbox_segment 索引で引く(store.ts)。テストで質問計画を確かめるため公開する。 */
+export const READY_SEGMENT_SQL = `SELECT segments.id AS id, sources.client_context AS context,
+ segments.session_identity AS identity FROM segments
+ LEFT JOIN sources ON sources.id=segments.source WHERE segments.closed=1 AND segments.finalized=0
+ AND NOT EXISTS (SELECT 1 FROM outbox WHERE segment=segments.id) LIMIT 1`;
 export class DeliveryError extends Error {
 	constructor(readonly status: number, readonly retryAfterMs = 0) { super(`Memory API HTTP ${status}`); }
 }
@@ -75,10 +81,7 @@ export async function drain(store: Store, fetcher = fetch, force = false): Promi
 		// Capture acknowledgements precede segmentation. No session-end request can
 		// overtake an episode in its segment, including after a restart or 429.
 		// Servers before nd-cloud#588 strip the unknown client_context key.
-		const ready = store.db.prepare(`SELECT segments.id AS id, sources.client_context AS context,
-		 segments.session_identity AS identity FROM segments
-		 LEFT JOIN sources ON sources.id=segments.source WHERE segments.closed=1 AND segments.finalized=0
-		 AND NOT EXISTS (SELECT 1 FROM outbox WHERE segment=segments.id) LIMIT 1`).get();
+		const ready = store.db.prepare(READY_SEGMENT_SQL).get();
 		if (ready) {
 			// The identity snapshotted with the segment's episodes, scrubbed again here.
 			const identity = redactIdentity(decodeIdentity(ready.identity as string | null), (text) => store.redactor().text(text));
