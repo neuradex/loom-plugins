@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 
@@ -544,18 +544,45 @@ describe("undoing a .loom.yml write against a concurrent change or a failing fil
 		// O_NONBLOCK or without, and any read or write of it by name (readFileSync and
 		// writeFileSync open it too) is taken to stall, as a device's open can. The anchor must
 		// be opened through the writing descriptor's own path, /proc/self/fd or /dev/fd. The
-		// path counts as the project path however it is given: a string, a file URL or a Buffer.
-		// The anchor is the descriptor the implementation checks with fstat once the writer is
-		// closed; an open of the writer's path that is not that descriptor does not count.
+		// path counts as the project path however it is given: the exact string, or a file URL,
+		// a Buffer or any Uint8Array spelling it in any way that resolves to it or names what is
+		// there (a /./ segment, a doubled slash). The anchor is the descriptor the implementation
+		// checks with fstat once the writer is closed: every such fstat must be of a descriptor
+		// opened through the writer's own path, with nothing opened since the writer by another
+		// path still open, so a decoy opened through the writer's path and checked itself does
+		// not count when the identity check is of another descriptor.
 		const { file, snapshot, named } = switched();
-		let writer: number | undefined, writerOpen = false, pinned = false;
+		let writer: number | undefined, writerOpen = false;
 		const touched: string[] = [];
 		/** Descriptors opened through the writer's own path and still open. */
 		const throughWriter = new Set<number>();
-		const asPath = (path: unknown) => path instanceof URL ? (path.protocol === "file:" ? fileURLToPath(path) : undefined)
-			: Buffer.isBuffer(path) ? path.toString() : path;
+		/** Descriptors opened by any other path since the writer, and still open. */
+		const strays = new Set<number>();
+		/** For each fstat once the writer is closed, whether it counts as the anchor's. */
+		const checks: boolean[] = [];
+		/** The path a call names, and whether it was given as a string. */
+		const spelled = (path: unknown): { at: string; exact: boolean } | undefined => {
+			if (typeof path === "string") return { at: path, exact: true };
+			if (path instanceof URL) {
+				if (path.protocol !== "file:") return undefined;
+				try { return { at: fileURLToPath(path), exact: false }; } catch { return undefined; }
+			}
+			if (path instanceof Uint8Array) return { at: Buffer.from(path.buffer, path.byteOffset, path.byteLength).toString(), exact: false };
+			return undefined;
+		};
+		const entry = (path: string) => { try { const info = fs.lstatSync(path, { bigint: true }); return `${info.dev}:${info.ino}`; } catch { return undefined; } };
+		/** Whether a call's path names the project path: the exact string, or any other form
+		 * that resolves to it or names the entry that is there now. */
+		const project = (path: unknown) => {
+			const given = spelled(path);
+			if (!given) return false;
+			if (given.exact) return given.at === file;
+			if (resolve(given.at) === file) return true;
+			const at = entry(given.at);
+			return at !== undefined && at === entry(file);
+		};
 		const byName = (call: string) => (path: unknown) => {
-			if (writer !== undefined && asPath(path) === file) { touched.push(call); throw fail("EWOULDSTALL"); }
+			if (writer !== undefined && project(path)) { touched.push(call); throw fail("EWOULDSTALL"); }
 		};
 		hooks.link = () => { throw fail("EPERM"); };
 		hooks.open = byName("open");
@@ -563,20 +590,22 @@ describe("undoing a .loom.yml write against a concurrent change or a failing fil
 		hooks.write = byName("write");
 		hooks.opened = (path, fd) => {
 			if (writer !== undefined) {
-				const at = asPath(path);
+				const at = spelled(path)?.at;
 				if (writerOpen && (at === `/proc/self/fd/${writer}` || at === `/dev/fd/${writer}`)) throughWriter.add(fd);
+				else strays.add(fd);
 				return;
 			}
-			if (path !== file) return;
+			if (!project(path)) return;
 			writer = fd; writerOpen = true;
 			fs.rmSync(file); execFileSync("mkfifo", [file]);
 		};
-		hooks.close = (fd) => { if (fd === writer) writerOpen = false; throughWriter.delete(fd); };
-		hooks.fstat = (fd) => { if (writer !== undefined && !writerOpen && throughWriter.has(fd)) pinned = true; };
+		hooks.close = (fd) => { if (fd === writer) writerOpen = false; throughWriter.delete(fd); strays.delete(fd); };
+		hooks.fstat = (fd) => { if (writer !== undefined && !writerOpen) checks.push(throughWriter.has(fd) && strays.size === 0); };
 		let error: unknown;
 		try { snapshot.undo(); } catch (thrown) { error = thrown; }
 		expect(touched).toEqual([]);
-		expect(pinned).toBe(true);
+		expect(checks.length).toBeGreaterThan(0);
+		expect(checks.every(Boolean)).toBe(true);
 		const previous = named(".previous"); const aside = named(".undo");
 		expect(String(error)).toMatch(/could not be put back/);
 		expect(String(error)).toContain(previous); expect(String(error)).toContain(aside);
