@@ -137,6 +137,28 @@ describe("working board: local ledger", () => {
 		expect(readBoard(home, "host-session").inquiries.map((item) => item.question)).toEqual(["waits"]);
 	});
 
+	it("refuses the write when the turn ended while the call waited for capture.lock", async () => {
+		const { store, fetcher, prompt, home } = fixture();
+		const call = await mcp(store, fetcher);
+		const { receipt } = await prompt();
+		await call("inquiry_open", { question: "first", receipt });
+		let release!: () => void;
+		let held!: () => void;
+		const holding = new Promise<void>((resolve) => { held = resolve; });
+		const lock = captureLock(home, () => { held(); return new Promise<void>((resolve) => { release = resolve; }); });
+		await holding;
+		const opening = call("inquiry_open", { question: "late", receipt });
+		const closing = call("inquiry_close", { id: "q1", answer: "late", receipt });
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		// The Stop hook that held the lock seals the turn's receipt.
+		store.db.prepare("UPDATE receipts SET state='unknown' WHERE id=?").run(receipt);
+		release(); await lock;
+		for (const result of [await opening, await closing]) {
+			expect(result.isError).toBe(true); expect(result.value.error).toContain("receipt is not active");
+		}
+		expect(readBoard(home, "host-session").inquiries.map((item) => [item.question, item.state])).toEqual([["first", "open"]]);
+	});
+
 	it("keeps the question closed last even when it was opened first", () => {
 		const { home } = fixture();
 		const ids = Array.from({ length: CLOSED_KEPT + 1 }, (_, i) => openInquiry(home, "s", `question ${i}`).id);

@@ -35062,8 +35062,8 @@ function writeBoard(home, session, board) {
   const next = { ...board, inquiries: board.inquiries.filter((item) => kept.has(item)) };
   const path = boardPath(home, session);
   const temp = `${path}.${randomUUID6()}.tmp`;
-  writeFileSync2(temp, JSON.stringify(next), { mode: 384 });
   try {
+    writeFileSync2(temp, JSON.stringify(next), { mode: 384 });
     renameSync2(temp, path);
   } catch (error51) {
     try {
@@ -44198,6 +44198,10 @@ function active(store, id) {
 function boardSession(store, receipt) {
   return active(store, receipt).session;
 }
+function lockedBoardSession(store, receipt, call) {
+  call.signal.throwIfAborted();
+  return boardSession(store, receipt);
+}
 var boardReceipt = external_exports.string().uuid().describe("Receipt from the current turn's Loom context. Without one (recall off or unavailable this turn) the board cannot tell which session it belongs to.");
 function expose(store, id, refs) {
   if (!id) return;
@@ -44342,9 +44346,8 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
     description: "Register a question whose answer will take a hunt \u2014 a grep, several files, tracing a call path. Open it before you start digging, or the moment you notice you are already digging; if you only realize afterwards, open it then and close it right away with what you found. You are expected to answer it yourself. Open questions are shown again with the next prompt until you close them. The board is local to this machine and session.",
     inputSchema: { question: external_exports.string().trim().min(1).max(QUESTION_MAX).describe("The question, one self-contained sentence"), why: external_exports.string().max(QUESTION_MAX).optional().describe("What it would decide / what you would do differently (optional)"), receipt: boardReceipt },
     annotations: { readOnlyHint: false, destructiveHint: false }
-  }, async ({ question, why, receipt }) => run(async (store) => {
-    const session = boardSession(store, receipt);
-    const item = await captureLock(store.home, () => openInquiry(store.home, session, question, why));
+  }, async ({ question, why, receipt }) => run(async (store, call) => {
+    const item = await captureLock(store.home, () => openInquiry(store.home, lockedBoardSession(store, receipt, call), question, why));
     return { id: item.id, question: item.question, next: `Close it with inquiry_close("${item.id}", answer) the moment you learn the answer.` };
   }, { receipt }));
   server.registerTool("inquiry_close", {
@@ -44356,9 +44359,9 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
       receipt: boardReceipt
     },
     annotations: { readOnlyHint: false, destructiveHint: false }
-  }, async ({ id, answer, status: status3, receipt }) => run(async (store) => {
-    const session = boardSession(store, receipt);
-    const result = await captureLock(store.home, () => closeInquiry(store.home, session, id, { answer, status: status3 }));
+  }, async ({ id, answer, status: status3, receipt }) => run(async (store, call) => {
+    let session = "";
+    const result = await captureLock(store.home, () => closeInquiry(store.home, session = lockedBoardSession(store, receipt, call), id, { answer, status: status3 }));
     if (!result.ok) {
       const open3 = openInquiries(readBoard(store.home, session)).map((item) => `"${item.id}" (${item.question.slice(0, 50)})`).join(", ");
       throw new Error(`inquiry_close failed: ${result.reason}. Open right now: ${open3 || "(none)"}.`);

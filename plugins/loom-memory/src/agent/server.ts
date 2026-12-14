@@ -32,6 +32,13 @@ function boardSession(store: Store, receipt: string): string {
 	// seals it, so an earlier turn's receipt, or another session's ended one, is refused.
 	return active(store, receipt).session;
 }
+/** For a board write, under capture.lock: a hook that sealed the receipt while the
+ * call waited for the lock, or a deadline the caller was already told about, stops
+ * the write. */
+function lockedBoardSession(store: Store, receipt: string, call: { signal: AbortSignal }): string {
+	call.signal.throwIfAborted();
+	return boardSession(store, receipt);
+}
 const boardReceipt = z.string().uuid().describe("Receipt from the current turn's Loom context. Without one (recall off or unavailable this turn) the board cannot tell which session it belongs to.");
 function expose(store: Store, id: string | undefined, refs: string[]): void {
 	if (!id) return;
@@ -194,9 +201,8 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 		description: "Register a question whose answer will take a hunt — a grep, several files, tracing a call path. Open it before you start digging, or the moment you notice you are already digging; if you only realize afterwards, open it then and close it right away with what you found. You are expected to answer it yourself. Open questions are shown again with the next prompt until you close them. The board is local to this machine and session.",
 		inputSchema: { question: z.string().trim().min(1).max(QUESTION_MAX).describe("The question, one self-contained sentence"), why: z.string().max(QUESTION_MAX).optional().describe("What it would decide / what you would do differently (optional)"), receipt: boardReceipt },
 		annotations: { readOnlyHint: false, destructiveHint: false },
-	}, async ({ question, why, receipt }) => run(async (store) => {
-		const session = boardSession(store, receipt);
-		const item = await captureLock(store.home, () => openInquiry(store.home, session, question, why));
+	}, async ({ question, why, receipt }) => run(async (store, call) => {
+		const item = await captureLock(store.home, () => openInquiry(store.home, lockedBoardSession(store, receipt, call), question, why));
 		return { id: item.id, question: item.question, next: `Close it with inquiry_close("${item.id}", answer) the moment you learn the answer.` };
 	}, { receipt }));
 	server.registerTool("inquiry_close", {
@@ -206,9 +212,9 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 			status: z.enum(["resolved", "abandoned"]).optional(), receipt: boardReceipt,
 		},
 		annotations: { readOnlyHint: false, destructiveHint: false },
-	}, async ({ id, answer, status, receipt }) => run(async (store) => {
-		const session = boardSession(store, receipt);
-		const result = await captureLock(store.home, () => closeInquiry(store.home, session, id, { answer, status }));
+	}, async ({ id, answer, status, receipt }) => run(async (store, call) => {
+		let session = "";
+		const result = await captureLock(store.home, () => closeInquiry(store.home, session = lockedBoardSession(store, receipt, call), id, { answer, status }));
 		if (!result.ok) {
 			const open = openInquiries(readBoard(store.home, session)).map((item) => `"${item.id}" (${item.question.slice(0, 50)})`).join(", ");
 			throw new Error(`inquiry_close failed: ${result.reason}. Open right now: ${open || "(none)"}.`);

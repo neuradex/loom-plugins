@@ -87,8 +87,8 @@ function writeBoard(home: string, session: string, board: Board): void {
 	const next: Board = { ...board, inquiries: board.inquiries.filter((item) => kept.has(item)) };
 	const path = boardPath(home, session);
 	const temp = `${path}.${randomUUID()}.tmp`;
-	writeFileSync(temp, JSON.stringify(next), { mode: 0o600 });
-	try { renameSync(temp, path); }
+	// A failed write or rename removes its temporary file and leaves the board as it was.
+	try { writeFileSync(temp, JSON.stringify(next), { mode: 0o600 }); renameSync(temp, path); }
 	catch (error) { try { unlinkSync(temp); } catch { /* already gone */ } throw error; }
 	prune(dir, path);
 }
