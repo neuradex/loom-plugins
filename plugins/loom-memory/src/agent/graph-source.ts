@@ -1,6 +1,6 @@
-import { realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
-import { findProject, type Project } from "./project.js";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, sep } from "node:path";
+import { findProject, readProjectFile, type Project } from "./project.js";
 
 /** Where a session's graph came from: LOOM_MEMORY_GRAPH, the nearest .loom.yml, or neither
  * (the account default in config.json, which is personal memory unless it names a graph). */
@@ -10,46 +10,95 @@ export interface GraphDecision extends Project { source: GraphSource; note?: str
 /** The slug format create_graph and .loom.yml accept (graphs.ts). */
 export const GRAPH_SLUG = /^[a-z0-9][a-z0-9-]{0,49}(\/[a-z0-9][a-z0-9-]{0,49})?$/;
 
-/** The real path, or the lexical one when it does not exist (yet). */
-function real(path: string): string {
-	try { return realpathSync.native(path); } catch { return resolve(path); }
+/** The physical path (every symlink and `..` resolved by the filesystem, in the order the
+ * kernel would), or undefined when it cannot be had: a missing path is never guessed at. */
+function physical(path: string): string | undefined {
+	try { return realpathSync.native(path); } catch { return undefined; }
 }
-function inside(cwd: string, root: string): boolean {
-	const rel = relative(real(root), real(cwd));
-	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+
+/** Whether `child` is `root` or below it. Both must be physical paths. The comparison is exact:
+ * realpath already gives a case-insensitive filesystem's own spelling, and on a case-sensitive
+ * one (Linux, a case-sensitive NTFS or APFS directory) `Team` and `team` are different folders. */
+export function contains(root: string, child: string, separator = sep): boolean {
+	if (child === root) return true;
+	return child.startsWith(root.endsWith(separator) ? root : root + separator);
+}
+
+/** One .loom.yml on a path's ancestry. `empty`: as the nearest file it binds personal memory
+ * (graph empty, a bare `graph:`, or no graph key). `pins`: it keeps memory personal for
+ * everything below it (a graph key that is empty), or it is a doubt: it could not be read, or
+ * its graph is not a string. */
+interface Found { file: string; hasGraph: boolean; empty: boolean; pins: boolean }
+function ancestry(start: string): Found[] {
+	const found: Found[] = [];
+	for (let dir = start; ; dir = dirname(dir)) {
+		const file = join(dir, ".loom.yml");
+		if (existsSync(file)) {
+			try {
+				const doc = readProjectFile(file);
+				const graph = doc.graph;
+				const doubt = graph != null && typeof graph !== "string";
+				const empty = doubt || !(typeof graph === "string" && graph.trim());
+				const hasGraph = Object.hasOwn(doc, "graph");
+				found.push({ file, hasGraph, empty, pins: doubt || (hasGraph && empty) });
+			} catch { found.push({ file, hasGraph: true, empty: true, pins: true }); }
+		}
+		if (dirname(dir) === dir) return found;
+	}
 }
 
 /**
  * The graph a new session in `cwd` captures to and recalls from. The Orca Loom plugin sets
  * LOOM_MEMORY_GRAPH (a slug; empty for personal memory) and LOOM_MEMORY_GRAPH_ROOT (the
- * workspace's absolute path) on the agents it launches. Policy:
+ * workspace's absolute path) on the agents it launches. Privacy wins on any doubt:
  *
- * - LOOM_MEMORY_GRAPH unset: exactly the .loom.yml routing of before.
- * - LOOM_MEMORY_GRAPH_ROOT set: the env pick applies only when cwd is inside that root (real
- *   paths compared), and there it wins over any .loom.yml. Outside it, .loom.yml routes as
- *   before: environment variables are inherited by subagents, `claude -p` and shells that cd
- *   elsewhere, and an inherited pick must not re-route a session in another project, least
- *   of all one whose .loom.yml says `graph: ""` to keep memory personal. A root that is not
- *   absolute cannot be compared, so the pick does not apply.
+ * - LOOM_MEMORY_GRAPH unset: exactly the .loom.yml routing of before (nearest file on the
+ *   lexical path).
+ * - LOOM_MEMORY_GRAPH_ROOT set: the pick applies only when cwd's physical path (realpath) is
+ *   inside the root's physical path, and there it wins over any .loom.yml. A path whose
+ *   realpath fails is not inside, nor is anything under a root that is not absolute or whose
+ *   realpath fails. Environment variables are inherited by subagents, `claude -p` and shells
+ *   that cd elsewhere, and an inherited pick must not re-route a session in another project.
  * - LOOM_MEMORY_GRAPH_ROOT unset or empty (a launcher that predates it): the pick applies only
- *   where no .loom.yml sets `graph` (no file, or a file without that key). An explicit
- *   .loom.yml choice, `graph: ""` included, is never overridden.
+ *   when no .loom.yml on cwd's lexical or physical ancestry pins it: the nearest file on
+ *   either path has no `graph` key, no file on either path keeps memory personal (`graph: ""`,
+ *   a bare `graph:`, or a file with no graph key above another), and every file could be
+ *   read. The physical path must resolve too.
+ * - Wherever the pick does not apply, routing is as without it, except that when the
+ *   physical path's nearest .loom.yml keeps memory personal and the lexical one would not
+ *   (a symlink out of a private project), the session is personal.
  *
  * Where the pick applies, a value that is not a valid slug throws (capture pauses, as for a
  * broken .loom.yml) rather than guess a destination. Where it does not apply, it is ignored.
- * `file` stays the nearest .loom.yml either way: its notification settings still apply.
+ * `file` is the .loom.yml whose settings apply.
  */
 export function decideGraph(cwd: string, env: NodeJS.ProcessEnv = process.env): GraphDecision {
 	const { pinned, ...project } = findProject(cwd);
-	const fromFile = (note?: string): GraphDecision => ({ ...project, source: project.file ? ".loom.yml" : "default", ...(note ? { note } : {}) });
 	const value = env.LOOM_MEMORY_GRAPH;
-	if (value === undefined) return fromFile();
+	if (value === undefined) return { ...project, source: project.file ? ".loom.yml" : "default" };
+	const real = physical(cwd);
+	const physicalChain = real ? ancestry(real) : [];
+	const fallback = (note: string): GraphDecision => {
+		const nearest = physicalChain[0];
+		if (nearest && nearest.file !== project.file && nearest.empty && (project.graph !== null || !project.file)) {
+			return { ...project, file: nearest.file, graph: null, source: ".loom.yml", note: `${note} The real path's ${nearest.file} keeps this directory personal.` };
+		}
+		return { ...project, source: project.file ? ".loom.yml" : "default", note };
+	};
 	const root = env.LOOM_MEMORY_GRAPH_ROOT;
 	if (root) {
-		if (!isAbsolute(root)) return fromFile("LOOM_MEMORY_GRAPH is set but not used: LOOM_MEMORY_GRAPH_ROOT is not an absolute path.");
-		if (!inside(project.cwd, root)) return fromFile(`LOOM_MEMORY_GRAPH is set but not used: this directory is outside LOOM_MEMORY_GRAPH_ROOT (${root}).`);
-	} else if (pinned) {
-		return fromFile(`LOOM_MEMORY_GRAPH is set but not used: ${project.file} sets graph, and without LOOM_MEMORY_GRAPH_ROOT the variable never overrides a .loom.yml.`);
+		if (!isAbsolute(root)) return fallback("LOOM_MEMORY_GRAPH is set but not used: LOOM_MEMORY_GRAPH_ROOT is not an absolute path.");
+		const realRoot = physical(root);
+		if (!realRoot) return fallback(`LOOM_MEMORY_GRAPH is set but not used: LOOM_MEMORY_GRAPH_ROOT (${root}) does not resolve.`);
+		if (!real) return fallback("LOOM_MEMORY_GRAPH is set but not used: this directory's real path does not resolve.");
+		if (!contains(realRoot, real)) return fallback(`LOOM_MEMORY_GRAPH is set but not used: this directory is outside LOOM_MEMORY_GRAPH_ROOT (${root}).`);
+	} else {
+		if (!real) return fallback("LOOM_MEMORY_GRAPH is set but not used: this directory's real path does not resolve.");
+		const lexicalChain = project.file ? ancestry(project.cwd) : [];
+		const pin = pinned ? project.file
+			: physicalChain[0]?.hasGraph ? physicalChain[0].file
+			: [...lexicalChain, ...physicalChain].find(found => found.pins)?.file;
+		if (pin) return fallback(`LOOM_MEMORY_GRAPH is set but not used: ${pin} pins this directory's graph, and without LOOM_MEMORY_GRAPH_ROOT the variable never overrides a .loom.yml.`);
 	}
 	const graph = value.trim();
 	if (graph && !GRAPH_SLUG.test(graph)) {

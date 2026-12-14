@@ -1,5 +1,5 @@
 import { accountKey, credentialKey, readConfig, type Config } from "./config.js";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { collectWaiting } from "./collector.js";
@@ -42,13 +42,18 @@ export function sourceOf(binding: { file: string | null; source?: GraphSource | 
 	return binding.source ?? (binding.file ? ".loom.yml" : "default");
 }
 
+/** The .loom.yml that pins `cwd` now, for describing an ambiguous directory; none when it cannot be read. */
+function livePin(cwd: string): Project | undefined {
+	try { return resolveProject(cwd); } catch { return undefined; }
+}
+
 function bind(base: Store, binding: Binding): void {
 	base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph,source) VALUES (?,?,?,?,?)").run(binding.session, binding.cwd, binding.file, binding.graph, binding.source ?? null);
 }
 
 export interface Scope { receipt?: string | undefined; cwd?: string | undefined; session?: string | undefined }
 /** `source` is null on a binding made before sources were recorded. */
-export interface Binding extends Project { session: string; source?: GraphSource | null }
+export interface Binding extends Project { session: string; source?: GraphSource | null; last_cwd?: string | null }
 interface Switch { id: string; session: string; from: string | null; graph: string | null; file: string; cwd: string; sources: Source[]; phase: "prepared" | "applied" }
 
 /** The enrollment store owns the routing ledger. Each graph still has its own
@@ -124,24 +129,36 @@ export class Routing {
 			const project = base.transaction(() => {
 				const { binding, existing } = this.binding(base, scope.session!, scope.cwd);
 				if (!existing) bind(base, binding);
+				else if (scope.cwd && isAbsolute(scope.cwd)) {
+					const now = resolve(scope.cwd);
+					if (now !== (binding.last_cwd ?? binding.cwd)) {
+						base.db.prepare("UPDATE project_sessions SET last_cwd=? WHERE session=?").run(now, binding.session);
+						binding.last_cwd = now;
+					}
+				}
 				return binding;
 			});
 			return { store: this.open({ ...base.config, graph: project.graph ?? undefined }), project };
 		}
 		if (scope.cwd) {
-			// A new session here would be routed this way (the MCP worker inherits the same
-			// environment as the hooks).
-			const decided = decideGraph(scope.cwd, this.env);
-			const { source: _source, note: _note, ...project } = decided;
-			// A cwd alone must not silently select a new graph for an existing session.
-			const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=?").all(project.cwd) as unknown as Binding[];
+			if (!isAbsolute(scope.cwd)) throw new Error("Loom needs an absolute project cwd.");
+			const cwd = resolve(scope.cwd);
+			// A cwd alone must not silently select a new graph for an existing session: the
+			// sessions that started here or whose latest hook ran here decide, with the graph
+			// their hooks use (the stored one, not today's .loom.yml, environment or config.json).
+			const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=? OR last_cwd=?").all(cwd, cwd) as unknown as Binding[];
 			const graphs = new Set(bindings.map(binding => binding.graph));
+			const recorded = bindings[0] && { cwd, file: bindings[0].file, graph: bindings[0].graph, source: sourceOf(bindings[0]) };
 			if (graphs.size > 1) throw new RoutingError("Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.", "ambiguous_cwd",
-				ambiguity(project, [...graphs]));
-			// The recorded binding wins; the decision's note describes it only when they agree.
-			const recorded = bindings[0] && { ...project, graph: bindings[0].graph, source: sourceOf(bindings[0]) };
-			const routed = recorded ? (recorded.source === decided.source && decided.note ? { ...recorded, note: decided.note } : recorded) : decided;
-			const config = { ...base.config, graph: routed.source === "default" ? base.config.graph : routed.graph ?? undefined };
+				ambiguity(livePin(cwd) ?? { cwd, file: recorded!.file, graph: recorded!.graph }, [...graphs]));
+			let routed: Project & { source: GraphSource; note?: string };
+			if (recorded) {
+				// The decision only explains the binding, when they agree; it cannot fail the call.
+				let decided: ReturnType<typeof decideGraph> | undefined;
+				try { decided = decideGraph(cwd, this.env); } catch { decided = undefined; }
+				routed = decided?.note && decided.source === recorded.source && decided.graph === recorded.graph ? { ...recorded, note: decided.note } : recorded;
+			} else routed = decideGraph(scope.cwd, this.env); // a new session here would be routed so
+			const config = { ...base.config, graph: !recorded && routed.source === "default" ? base.config.graph : routed.graph ?? undefined };
 			return { store: waiting ? await this.opening(config, waiting) : this.open(config), project: routed };
 		}
 		if ((await this.all(waiting)).some(store => store !== base)) {
@@ -158,7 +175,7 @@ export class Routing {
 		// A legacy session keeps the account default whatever the environment says.
 		const selected = !cwd ? undefined : legacy ? { ...resolveProject(cwd), source: "default" as const } : decideGraph(cwd, this.env);
 		const source: GraphSource = legacy || !selected ? "default" : selected.source;
-		return { existing: false, binding: { session, cwd: cwd ?? "", file: selected?.file ?? null, source,
+		return { existing: false, binding: { session, cwd: selected?.cwd ?? cwd ?? "", file: selected?.file ?? null, source,
 			graph: source === "default" ? base.config.graph ?? null : selected!.graph } };
 	}
 	/** Caller holds capture.lock. The journal makes partial cross-database progress

@@ -11210,49 +11210,49 @@ var require_fast_uri = __commonJS({
       schemelessOptions.skipEscape = true;
       return serialize(resolved, schemelessOptions);
     }
-    function resolveComponent(base, relative3, options, skipNormalization) {
+    function resolveComponent(base, relative2, options, skipNormalization) {
       const target = {};
       if (!skipNormalization) {
         base = parse5(serialize(base, options), options);
-        relative3 = parse5(serialize(relative3, options), options);
+        relative2 = parse5(serialize(relative2, options), options);
       }
       options = options || {};
-      if (!options.tolerant && relative3.scheme) {
-        target.scheme = relative3.scheme;
-        target.userinfo = relative3.userinfo;
-        target.host = relative3.host;
-        target.port = relative3.port;
-        target.path = removeDotSegments(relative3.path || "");
-        target.query = relative3.query;
+      if (!options.tolerant && relative2.scheme) {
+        target.scheme = relative2.scheme;
+        target.userinfo = relative2.userinfo;
+        target.host = relative2.host;
+        target.port = relative2.port;
+        target.path = removeDotSegments(relative2.path || "");
+        target.query = relative2.query;
       } else {
-        if (relative3.userinfo !== void 0 || relative3.host !== void 0 || relative3.port !== void 0) {
-          target.userinfo = relative3.userinfo;
-          target.host = relative3.host;
-          target.port = relative3.port;
-          target.path = removeDotSegments(relative3.path || "");
-          target.query = relative3.query;
+        if (relative2.userinfo !== void 0 || relative2.host !== void 0 || relative2.port !== void 0) {
+          target.userinfo = relative2.userinfo;
+          target.host = relative2.host;
+          target.port = relative2.port;
+          target.path = removeDotSegments(relative2.path || "");
+          target.query = relative2.query;
         } else {
-          if (!relative3.path) {
+          if (!relative2.path) {
             target.path = base.path;
-            if (relative3.query !== void 0) {
-              target.query = relative3.query;
+            if (relative2.query !== void 0) {
+              target.query = relative2.query;
             } else {
               target.query = base.query;
             }
           } else {
-            if (relative3.path[0] === "/") {
-              target.path = removeDotSegments(relative3.path);
+            if (relative2.path[0] === "/") {
+              target.path = removeDotSegments(relative2.path);
             } else {
               if ((base.userinfo !== void 0 || base.host !== void 0 || base.port !== void 0) && !base.path) {
-                target.path = "/" + relative3.path;
+                target.path = "/" + relative2.path;
               } else if (!base.path) {
-                target.path = relative3.path;
+                target.path = relative2.path;
               } else {
-                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative3.path;
+                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative2.path;
               }
               target.path = removeDotSegments(target.path);
             }
-            target.query = relative3.query;
+            target.query = relative2.query;
           }
           target.userinfo = base.userinfo;
           target.host = base.host;
@@ -11260,7 +11260,7 @@ var require_fast_uri = __commonJS({
         }
         target.scheme = base.scheme;
       }
-      target.fragment = relative3.fragment;
+      target.fragment = relative2.fragment;
       return target;
     }
     function equal(uriA, uriB, options) {
@@ -31634,9 +31634,9 @@ async function authLock(home, fn, waitMs = 1e4) {
 async function mountPoint(path) {
   if (process.platform !== "linux") return false;
   const text = (error51) => error51 instanceof Error ? error51.message : String(error51);
-  let real2, table;
+  let real, table;
   try {
-    real2 = await realpath(path);
+    real = await realpath(path);
   } catch (error51) {
     return `${path} could not be resolved to check whether it is a mount point: ${text(error51)}`;
   }
@@ -31648,7 +31648,7 @@ async function mountPoint(path) {
   const unescape2 = (field) => field.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
   return table.split("\n").some((line) => {
     const field = line.split(" ")[4];
-    return field !== void 0 && unescape2(field) === real2;
+    return field !== void 0 && unescape2(field) === real;
   });
 }
 async function connectionRequest(home = dataHome(), lockWaitMs) {
@@ -34158,6 +34158,7 @@ var Store = class _Store {
     this.addSourceColumn("session_identity", "TEXT");
     this.addColumn("segments", "session_identity", "TEXT");
     this.addColumn("project_sessions", "source", "TEXT");
+    this.addColumn("project_sessions", "last_cwd", "TEXT");
     this.db.exec("CREATE TABLE IF NOT EXISTS project_graphs (graph TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS graph_switches (session TEXT PRIMARY KEY, value TEXT NOT NULL)");
     this.db.exec(`PRAGMA busy_timeout=${WRITER_WAIT_MS}`);
   }
@@ -35845,7 +35846,7 @@ function sessionOrientation(store, project, settings, now = Date.now()) {
 // plugins/loom-memory/src/agent/runtime.ts
 import { createHash as createHash3 } from "node:crypto";
 import { mkdir as mkdir4, readdir, rm as rm5, stat as stat3, writeFile as writeFile4 } from "node:fs/promises";
-import { join as join11 } from "node:path";
+import { join as join12 } from "node:path";
 
 // plugins/loom-memory/src/memory.ts
 var MemoryApiError = class extends Error {
@@ -36127,36 +36128,69 @@ function registerGraphTools(server, routing, fetcher = fetch, notSignedIn, optio
 }
 
 // plugins/loom-memory/src/agent/routing.ts
-import { join as join9 } from "node:path";
+import { isAbsolute as isAbsolute4, join as join10, resolve as resolve3 } from "node:path";
 import { randomUUID as randomUUID8 } from "node:crypto";
-import { existsSync as existsSync3, statSync as statSync6 } from "node:fs";
+import { existsSync as existsSync4, statSync as statSync6 } from "node:fs";
 
 // plugins/loom-memory/src/agent/graph-source.ts
-import { realpathSync } from "node:fs";
-import { isAbsolute as isAbsolute3, relative as relative2, resolve as resolve3, sep } from "node:path";
+import { existsSync as existsSync3, realpathSync } from "node:fs";
+import { dirname as dirname3, isAbsolute as isAbsolute3, join as join9, sep } from "node:path";
 var GRAPH_SLUG = /^[a-z0-9][a-z0-9-]{0,49}(\/[a-z0-9][a-z0-9-]{0,49})?$/;
-function real(path) {
+function physical(path) {
   try {
     return realpathSync.native(path);
   } catch {
-    return resolve3(path);
+    return void 0;
   }
 }
-function inside2(cwd, root) {
-  const rel = relative2(real(root), real(cwd));
-  return rel === "" || rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute3(rel);
+function contains(root, child, separator = sep) {
+  if (child === root) return true;
+  return child.startsWith(root.endsWith(separator) ? root : root + separator);
+}
+function ancestry(start) {
+  const found = [];
+  for (let dir = start; ; dir = dirname3(dir)) {
+    const file2 = join9(dir, ".loom.yml");
+    if (existsSync3(file2)) {
+      try {
+        const doc = readProjectFile(file2);
+        const graph = doc.graph;
+        const doubt = graph != null && typeof graph !== "string";
+        const empty2 = doubt || !(typeof graph === "string" && graph.trim());
+        const hasGraph = Object.hasOwn(doc, "graph");
+        found.push({ file: file2, hasGraph, empty: empty2, pins: doubt || hasGraph && empty2 });
+      } catch {
+        found.push({ file: file2, hasGraph: true, empty: true, pins: true });
+      }
+    }
+    if (dirname3(dir) === dir) return found;
+  }
 }
 function decideGraph(cwd, env = process.env) {
   const { pinned, ...project } = findProject(cwd);
-  const fromFile = (note) => ({ ...project, source: project.file ? ".loom.yml" : "default", ...note ? { note } : {} });
   const value2 = env.LOOM_MEMORY_GRAPH;
-  if (value2 === void 0) return fromFile();
+  if (value2 === void 0) return { ...project, source: project.file ? ".loom.yml" : "default" };
+  const real = physical(cwd);
+  const physicalChain = real ? ancestry(real) : [];
+  const fallback = (note) => {
+    const nearest = physicalChain[0];
+    if (nearest && nearest.file !== project.file && nearest.empty && (project.graph !== null || !project.file)) {
+      return { ...project, file: nearest.file, graph: null, source: ".loom.yml", note: `${note} The real path's ${nearest.file} keeps this directory personal.` };
+    }
+    return { ...project, source: project.file ? ".loom.yml" : "default", note };
+  };
   const root = env.LOOM_MEMORY_GRAPH_ROOT;
   if (root) {
-    if (!isAbsolute3(root)) return fromFile("LOOM_MEMORY_GRAPH is set but not used: LOOM_MEMORY_GRAPH_ROOT is not an absolute path.");
-    if (!inside2(project.cwd, root)) return fromFile(`LOOM_MEMORY_GRAPH is set but not used: this directory is outside LOOM_MEMORY_GRAPH_ROOT (${root}).`);
-  } else if (pinned) {
-    return fromFile(`LOOM_MEMORY_GRAPH is set but not used: ${project.file} sets graph, and without LOOM_MEMORY_GRAPH_ROOT the variable never overrides a .loom.yml.`);
+    if (!isAbsolute3(root)) return fallback("LOOM_MEMORY_GRAPH is set but not used: LOOM_MEMORY_GRAPH_ROOT is not an absolute path.");
+    const realRoot = physical(root);
+    if (!realRoot) return fallback(`LOOM_MEMORY_GRAPH is set but not used: LOOM_MEMORY_GRAPH_ROOT (${root}) does not resolve.`);
+    if (!real) return fallback("LOOM_MEMORY_GRAPH is set but not used: this directory's real path does not resolve.");
+    if (!contains(realRoot, real)) return fallback(`LOOM_MEMORY_GRAPH is set but not used: this directory is outside LOOM_MEMORY_GRAPH_ROOT (${root}).`);
+  } else {
+    if (!real) return fallback("LOOM_MEMORY_GRAPH is set but not used: this directory's real path does not resolve.");
+    const lexicalChain = project.file ? ancestry(project.cwd) : [];
+    const pin = pinned ? project.file : physicalChain[0]?.hasGraph ? physicalChain[0].file : [...lexicalChain, ...physicalChain].find((found) => found.pins)?.file;
+    if (pin) return fallback(`LOOM_MEMORY_GRAPH is set but not used: ${pin} pins this directory's graph, and without LOOM_MEMORY_GRAPH_ROOT the variable never overrides a .loom.yml.`);
   }
   const graph = value2.trim();
   if (graph && !GRAPH_SLUG.test(graph)) {
@@ -36184,7 +36218,7 @@ var RoutingError = class extends Error {
 };
 function caughtUp(store, source, read2) {
   Object.assign(source, store.db.prepare("SELECT * FROM sources WHERE id=?").get(source.id));
-  if (!source.path || !existsSync3(source.path) || source.offset === statSync6(source.path).size) return true;
+  if (!source.path || !existsSync4(source.path) || source.offset === statSync6(source.path).size) return true;
   if (source.error !== "Catching up with transcript.") throw new Error("Complete or repair the current transcript before switching; its cursor is retained.");
   if (read2 >= 99) throw new Error("Transcript is still catching up. What was read so far is kept, so retrying the graph switch continues from there.");
   return false;
@@ -36198,6 +36232,13 @@ function ambiguity(project, graphs2) {
 }
 function sourceOf(binding) {
   return binding.source ?? (binding.file ? ".loom.yml" : "default");
+}
+function livePin(cwd) {
+  try {
+    return resolveProject(cwd);
+  } catch {
+    return void 0;
+  }
 }
 function bind(base, binding) {
   base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph,source) VALUES (?,?,?,?,?)").run(binding.session, binding.cwd, binding.file, binding.graph, binding.source ?? null);
@@ -36285,23 +36326,39 @@ var Routing = class {
       const project = base.transaction(() => {
         const { binding, existing } = this.binding(base, scope.session, scope.cwd);
         if (!existing) bind(base, binding);
+        else if (scope.cwd && isAbsolute4(scope.cwd)) {
+          const now = resolve3(scope.cwd);
+          if (now !== (binding.last_cwd ?? binding.cwd)) {
+            base.db.prepare("UPDATE project_sessions SET last_cwd=? WHERE session=?").run(now, binding.session);
+            binding.last_cwd = now;
+          }
+        }
         return binding;
       });
       return { store: this.open({ ...base.config, graph: project.graph ?? void 0 }), project };
     }
     if (scope.cwd) {
-      const decided = decideGraph(scope.cwd, this.env);
-      const { source: _source, note: _note, ...project } = decided;
-      const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=?").all(project.cwd);
+      if (!isAbsolute4(scope.cwd)) throw new Error("Loom needs an absolute project cwd.");
+      const cwd = resolve3(scope.cwd);
+      const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=? OR last_cwd=?").all(cwd, cwd);
       const graphs2 = new Set(bindings.map((binding) => binding.graph));
+      const recorded = bindings[0] && { cwd, file: bindings[0].file, graph: bindings[0].graph, source: sourceOf(bindings[0]) };
       if (graphs2.size > 1) throw new RoutingError(
         "Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.",
         "ambiguous_cwd",
-        ambiguity(project, [...graphs2])
+        ambiguity(livePin(cwd) ?? { cwd, file: recorded.file, graph: recorded.graph }, [...graphs2])
       );
-      const recorded = bindings[0] && { ...project, graph: bindings[0].graph, source: sourceOf(bindings[0]) };
-      const routed = recorded ? recorded.source === decided.source && decided.note ? { ...recorded, note: decided.note } : recorded : decided;
-      const config2 = { ...base.config, graph: routed.source === "default" ? base.config.graph : routed.graph ?? void 0 };
+      let routed;
+      if (recorded) {
+        let decided;
+        try {
+          decided = decideGraph(cwd, this.env);
+        } catch {
+          decided = void 0;
+        }
+        routed = decided?.note && decided.source === recorded.source && decided.graph === recorded.graph ? { ...recorded, note: decided.note } : recorded;
+      } else routed = decideGraph(scope.cwd, this.env);
+      const config2 = { ...base.config, graph: !recorded && routed.source === "default" ? base.config.graph : routed.graph ?? void 0 };
       return { store: waiting ? await this.opening(config2, waiting) : this.open(config2), project: routed };
     }
     if ((await this.all(waiting)).some((store) => store !== base)) {
@@ -36319,7 +36376,7 @@ var Routing = class {
     const source = legacy || !selected ? "default" : selected.source;
     return { existing: false, binding: {
       session,
-      cwd: cwd ?? "",
+      cwd: selected?.cwd ?? cwd ?? "",
       file: selected?.file ?? null,
       source,
       graph: source === "default" ? base.config.graph ?? null : selected.graph
@@ -36394,7 +36451,7 @@ var Routing = class {
       if (!binding.cwd && scope.cwd) Object.assign(binding, resolveProject(scope.cwd));
       if (!binding.cwd) throw new Error("Pass the absolute project cwd to establish .loom.yml before switching.");
       const current = await this.opening({ ...base.config, graph: binding.graph ?? void 0 }, proceed);
-      const file2 = binding.file ?? join9(binding.cwd, ".loom.yml");
+      const file2 = binding.file ?? join10(binding.cwd, ".loom.yml");
       const unchanged = () => {
         proceed();
         if (existing) return true;
@@ -44979,7 +45036,7 @@ import { createServer } from "node:http";
 import { spawn as spawn2 } from "node:child_process";
 import { createHash as createHash2, randomBytes as randomBytes2, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
 import { readFile as readFile4, rm as rm4 } from "node:fs/promises";
-import { join as join10 } from "node:path";
+import { join as join11 } from "node:path";
 var LOGIN_FILE = "login.json";
 var ALREADY_CONNECTED = "already_connected";
 var CLIENT_FILE = "oauth-client.json";
@@ -45036,7 +45093,7 @@ function pidAlive(pid) {
 }
 async function readLogin(home, now = Date.now()) {
   try {
-    const login = loginFileSchema.parse(JSON.parse(await readFile4(join10(home, LOGIN_FILE), "utf8")));
+    const login = loginFileSchema.parse(JSON.parse(await readFile4(join11(home, LOGIN_FILE), "utf8")));
     return now === null || login.expiresAt > now && login.expiresAt <= now + LOGIN_TTL_MS + 6e4 ? login : void 0;
   } catch {
     return void 0;
@@ -45198,7 +45255,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
   const ours = async () => (await readLogin(home, null))?.id === id;
   const publish = () => authLock(home, async () => {
     if (!await ours()) return false;
-    await atomicJson(join10(home, LOGIN_FILE), record2());
+    await atomicJson(join11(home, LOGIN_FILE), record2());
     return true;
   });
   const extend2 = async (until) => {
@@ -45212,12 +45269,12 @@ async function runLoginListener(home = dataHome(), options = {}) {
     const redirectUri = loopback(port, CALLBACK_PATH);
     let saved;
     try {
-      saved = clientSchema.parse(JSON.parse(await readFile4(join10(home, CLIENT_FILE), "utf8")));
+      saved = clientSchema.parse(JSON.parse(await readFile4(join11(home, CLIENT_FILE), "utf8")));
     } catch {
     }
     if (saved && saved.issuer === issuer && saved.redirectUri === redirectUri && saved.port === port) return saved;
     const fresh = { issuer, clientId: await register(issuer, redirectUri, fetcher), redirectUri, port };
-    await atomicJson(join10(home, CLIENT_FILE), fresh);
+    await atomicJson(join11(home, CLIENT_FILE), fresh);
     return fresh;
   })().catch((error51) => {
     registration = void 0;
@@ -45410,7 +45467,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
   try {
     let saved;
     try {
-      saved = clientSchema.parse(JSON.parse(await readFile4(join10(home, CLIENT_FILE), "utf8")));
+      saved = clientSchema.parse(JSON.parse(await readFile4(join11(home, CLIENT_FILE), "utf8")));
     } catch {
     }
     for (let attempt = 0; saved && saved.issuer === issuer && saved.port >= 1024 && !port && attempt < 4; attempt++) {
@@ -45433,7 +45490,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
           previous = record3;
         }
       }
-      await atomicJson(join10(home, LOGIN_FILE), record2());
+      await atomicJson(join11(home, LOGIN_FILE), record2());
       return true;
     });
     if (!claimed) return "busy";
@@ -45469,8 +45526,8 @@ async function runLoginListener(home = dataHome(), options = {}) {
     await authLock(home, async () => {
       await retireLoginKeys(home, [key, cliKey, ...unretired ?? []]);
       if (!await ours()) return;
-      if (previous && await status(previous)) await atomicJson(join10(home, LOGIN_FILE), previous);
-      else await rm4(join10(home, LOGIN_FILE), { force: true });
+      if (previous && await status(previous)) await atomicJson(join11(home, LOGIN_FILE), previous);
+      else await rm4(join11(home, LOGIN_FILE), { force: true });
     }).catch(() => {
     });
   }
@@ -45699,17 +45756,17 @@ function releaseNote(error51) {
 var NOTICE_DIR = "login-notice";
 var NOTICE_MAX_AGE_MS = 7 * 864e5;
 async function claimNotice(home, session, link) {
-  const dir = join11(home, NOTICE_DIR);
+  const dir = join12(home, NOTICE_DIR);
   const name = createHash3("sha256").update(JSON.stringify([session, link.url])).digest("hex").slice(0, 40);
   try {
     await mkdir4(dir, { recursive: true, mode: 448 });
-    await writeFile4(join11(dir, name), "", { flag: "wx", mode: 384 });
+    await writeFile4(join12(dir, name), "", { flag: "wx", mode: 384 });
   } catch (error51) {
     return error51.code !== "EEXIST";
   }
   const now = Date.now();
   for (const entry of await readdir(dir).catch(() => [])) {
-    const path = join11(dir, entry);
+    const path = join12(dir, entry);
     const age = await stat3(path).then((info) => now - info.mtimeMs, () => 0);
     if (age > NOTICE_MAX_AGE_MS) await rm5(path, { force: true }).catch(() => {
     });

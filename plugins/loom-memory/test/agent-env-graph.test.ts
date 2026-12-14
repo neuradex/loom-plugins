@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { saveConfig } from "../src/agent/config.js";
 import { createRuntime } from "../src/agent/runtime.js";
 import { handleHook } from "../src/agent/hooks.js";
-import { decideGraph } from "../src/agent/graph-source.js";
+import { contains, decideGraph } from "../src/agent/graph-source.js";
 import { sessionOrientation } from "../src/agent/orientation.js";
 
 const cleanup: Array<() => unknown> = [];
@@ -107,6 +107,109 @@ describe("decideGraph", () => {
 		expect(decideGraph(linkedRoot, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace })).toMatchObject({ source: "env" });
 		const escape = join(workspace, "escape"); symlinkSync(outside, escape);
 		expect(decideGraph(escape, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace })).toMatchObject({ source: ".loom.yml", graph: null });
+	});
+});
+
+describe("review round 1: privacy wins on any doubt", () => {
+	const env = (root?: string) => ({ LOOM_MEMORY_GRAPH: "acme/team", ...(root ? { LOOM_MEMORY_GRAPH_ROOT: root } : {}) });
+
+	it("without a root, a symlink into a private project still finds the real path's graph: \"\" (codex 1, grok 1)", async () => {
+		const { home, workspace } = await layout();
+		const priv = join(home, "private"); const src = join(priv, "src"); mkdirSync(src, { recursive: true });
+		writeFileSync(join(priv, ".loom.yml"), 'graph: ""\n');
+		const escape = join(workspace, "escape"); symlinkSync(src, escape);
+		expect(decideGraph(escape, env())).toMatchObject({ graph: null, source: ".loom.yml" });
+	});
+
+	it("with a root, a symlink out of it keeps the real path's privacy file over a lexical team file (codex 1, grok 1)", async () => {
+		const { home, workspace } = await layout();
+		const priv = join(home, "private"); const src = join(priv, "src"); mkdirSync(src, { recursive: true });
+		writeFileSync(join(priv, ".loom.yml"), 'graph: ""\n');
+		writeFileSync(join(workspace, ".loom.yml"), "graph: acme/other\n");
+		const escape = join(workspace, "escape"); symlinkSync(src, escape);
+		const decided = decideGraph(escape, env(workspace));
+		expect(decided).toMatchObject({ graph: null, source: ".loom.yml", file: join(priv, ".loom.yml") });
+	});
+
+	it("resolves ROOT/link/.. physically, not lexically (codex 2)", async () => {
+		const { workspace, outside } = await layout();
+		const sub = join(outside, "sub"); mkdirSync(sub);
+		writeFileSync(join(outside, ".loom.yml"), 'graph: ""\n');
+		symlinkSync(sub, join(workspace, "link"));
+		const tricky = `${workspace}/link/..`;
+		expect(decideGraph(tricky, env(workspace))).toMatchObject({ graph: null, source: ".loom.yml" });
+	});
+
+	it("compares paths exactly, so case-distinct siblings are distinct (codex 3)", async () => {
+		expect(contains("C:\\Team", "C:\\team\\x", "\\")).toBe(false);
+		expect(contains("C:\\Team", "C:\\Team\\x", "\\")).toBe(true);
+		expect(contains("/a/b", "/a/bc", "/")).toBe(false);
+		expect(contains("/a/b", "/a/b", "/")).toBe(true);
+		expect(contains("/", "/a", "/")).toBe(true);
+		const { home } = await layout();
+		const upper = join(home, "Team"); const lower = join(home, "team"); mkdirSync(upper); mkdirSync(lower);
+		expect(decideGraph(lower, env(upper))).toMatchObject({ source: "default" });
+	});
+
+	it("a path whose realpath fails is not inside the root (grok 2)", async () => {
+		const { workspace, outside } = await layout();
+		writeFileSync(join(outside, ".loom.yml"), 'graph: ""\n');
+		symlinkSync(outside, join(workspace, "escape"));
+		const missing = join(workspace, "escape", "missing");
+		expect(decideGraph(missing, env(workspace)).source).not.toBe("env");
+		expect(decideGraph(join(workspace, "missing"), env(workspace)).source).not.toBe("env");
+		expect(decideGraph(join(workspace, "missing"), env()).source).not.toBe("env");
+	});
+
+	it("without a root, an ancestor graph: \"\" pins a nearer .loom.yml that has no graph key (grok 3)", async () => {
+		const { home } = await layout();
+		const parent = join(home, "parent"); const child = join(parent, "child"); mkdirSync(child, { recursive: true });
+		writeFileSync(join(parent, ".loom.yml"), 'graph: ""\n');
+		writeFileSync(join(child, ".loom.yml"), "notifications:\n  recall_errors: true\n");
+		expect(decideGraph(child, env())).toMatchObject({ graph: null, source: ".loom.yml", file: join(child, ".loom.yml") });
+		// An unreadable ancestor is a doubt too.
+		writeFileSync(join(parent, ".loom.yml"), "graph: [unclosed\n");
+		expect(decideGraph(child, env()).source).not.toBe("env");
+	});
+
+	it("MCP follows a session's binding after it moves into the root (codex 4, grok 4)", async () => {
+		const { home, workspace, outside } = await layout();
+		writeFileSync(join(outside, ".loom.yml"), 'graph: ""\n');
+		const runtime = runtimeWith(home, env(workspace));
+		await runtime.routing.select({ session: "mover", cwd: outside });
+		// The hook keeps the session personal after it cds into the workspace.
+		expect((await runtime.routing.select({ session: "mover", cwd: workspace })).store.config.graph).toBeUndefined();
+		// A receiptless tool call there agrees with the hook.
+		expect((await runtime.routing.select({ cwd: workspace })).store.config.graph).toBeUndefined();
+		expect(await runtime.status({ cwd: workspace })).toMatchObject({ graph: "personal" });
+	});
+
+	it("a cwd-only call follows the binding when the variable later turns invalid (codex 5)", async () => {
+		const { home, workspace } = await layout();
+		const first = runtimeWith(home, env(workspace));
+		await first.routing.select({ session: "bound", cwd: workspace });
+		first.close();
+		const later = runtimeWith(home, { LOOM_MEMORY_GRAPH: "Not A Slug", LOOM_MEMORY_GRAPH_ROOT: workspace });
+		expect((await later.routing.select({ session: "bound", cwd: workspace })).store.config.graph).toBe("acme/team");
+		expect((await later.routing.select({ cwd: workspace })).store.config.graph).toBe("acme/team");
+		expect(await later.status({ cwd: workspace })).toMatchObject({ graph: "acme/team", graph_source: "env" });
+	});
+
+	it("hooks and a cwd-only call agree on a default binding, before and after config.json changes its graph (grok 4)", async () => {
+		const { home, outside } = await layout("acme/one");
+		const runtime = runtimeWith(home, {});
+		const hook = async () => (await runtime.routing.select({ session: "drift", cwd: outside })).store.config.graph;
+		const tool = async () => (await runtime.routing.select({ cwd: outside })).store.config.graph;
+		expect(await hook()).toBe("acme/one");
+		expect(await tool()).toBe("acme/one");
+		// config.json's graph is part of the enrollment ledger's identity: both sides move together.
+		await saveConfig({ token: "fixture", graph: "acme/two" }, home);
+		expect(await tool()).toBe(await hook());
+		// A default binding answers with its stored graph, not today's config.json.
+		const base = await runtime.routing.base();
+		base.db.prepare("UPDATE project_sessions SET graph='acme/stored' WHERE session='drift'").run();
+		expect(await hook()).toBe("acme/stored");
+		expect(await tool()).toBe("acme/stored");
 	});
 });
 
