@@ -7,7 +7,8 @@ import { z } from "zod";
 import { dataHome, NotConnectedError } from "./config.js";
 import { AlreadyConnectedError, AuthBusyError, AuthLockFaultError, AuthLockReleaseError, completeConnection, connectionRequest } from "./auth.js";
 import { Store } from "./store.js";
-import { Routing, RoutingError, type Scope } from "./routing.js";
+import { Routing, RoutingError, sourceOf, type RoutedSource, type Scope } from "./routing.js";
+import type { GraphSource } from "./graph-source.js";
 import { readSettings } from "./settings.js";
 import { createAgentServer, deliverUsage } from "./server.js";
 import { drain } from "./delivery.js";
@@ -20,6 +21,8 @@ export interface RuntimeOptions {
 	loginWaitMs?: number | undefined;
 	/** The shipped cli.js, named in the guidance for a browser on another machine. */
 	cliPath?: string | undefined;
+	/** Holds LOOM_MEMORY_GRAPH and LOOM_MEMORY_GRAPH_ROOT; process.env by default. */
+	env?: NodeJS.ProcessEnv | undefined;
 	/** For a hook: the moment (epoch ms) its output must be ready, well inside the host's
 	 * hook timeout. Waits for the listener and the auth lock are cut to fit. */
 	deadline?: number | undefined;
@@ -38,9 +41,20 @@ export async function adoptEnrollment(routing: Routing): Promise<void> {
 	}
 }
 
+/** Where the reported graph came from, for memory_status: `graph_source` is "env"
+ * (LOOM_MEMORY_GRAPH), ".loom.yml" or "default" (no pin; config.json's account default). */
+export function graphSource(project: { file: string | null; source?: RoutedSource | null; note?: string } | undefined): { graph_source: RoutedSource; graph_source_detail: string } {
+	if (project?.source === "receiptless") return { graph_source: "receiptless", graph_source_detail: project.note ?? "" };
+	const source: GraphSource = project ? sourceOf(project as { file: string | null; source?: GraphSource | null }) : "default";
+	const base = source === "env" ? "Chosen by the LOOM_MEMORY_GRAPH environment variable (set by the Orca workspace) when the session started; inside LOOM_MEMORY_GRAPH_ROOT it outranks .loom.yml."
+		: source === ".loom.yml" ? `Pinned by ${project!.file}.`
+		: "No .loom.yml or LOOM_MEMORY_GRAPH chose a graph: the account default (personal memory unless config.json names a graph).";
+	return { graph_source: source, graph_source_detail: project?.note ? `${base} ${project.note}` : base };
+}
+
 /** Keep stdio available before authentication and adopt enrollment without restarting. */
 export function createRuntime(home = dataHome(), fetcher = fetch, options: RuntimeOptions = {}) {
-	const routing = new Routing(home);
+	const routing = new Routing(home, options.env ?? process.env);
 	let busy = false;
 	async function getStore(scope: Scope = {}): Promise<Store> { return (await routing.select(scope)).store; }
 	/** The host path's input. Only a lock held elsewhere (a refresh) is worth retrying soon;
@@ -90,7 +104,7 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 			}
 			const current = selected.store;
 			if (current.config.oauth?.needsReconnect) return { ...current.status(), connection: "authentication_required", ...await signIn(start) };
-			return { ...current.status(), ...readSettings(home, selected.project?.file), project: selected.project,
+			return { ...current.status(), ...readSettings(home, selected.project?.file), project: selected.project, ...graphSource(selected.project),
 				pendingSwitches: base.db.prepare("SELECT session FROM graph_switches").all(),
 				graphs: (await routing.all()).map(store => ({ graph: store.config.graph ?? "personal", ...store.status() })), connection: "connected", account: current.config.userId, graph: current.config.graph ?? "personal" };
 		} catch (error) {

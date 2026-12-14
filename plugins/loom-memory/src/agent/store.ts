@@ -148,6 +148,11 @@ export class Store {
 		this.addSourceColumn("client_context", "TEXT");
 		this.addSourceColumn("session_identity", "TEXT");
 		this.addColumn("segments", "session_identity", "TEXT");
+		// Where a session's graph came from (graph-source.ts); NULL for bindings made before.
+		this.addColumn("project_sessions", "source", "TEXT");
+		// The session's cwd at its latest hook, when it moved from `cwd`: receiptless tool
+		// calls there follow the session's binding, as its hooks do.
+		this.addColumn("project_sessions", "last_cwd", "TEXT");
 		this.db.exec("CREATE TABLE IF NOT EXISTS project_graphs (graph TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS graph_switches (session TEXT PRIMARY KEY, value TEXT NOT NULL)");
 		this.db.exec(`PRAGMA busy_timeout=${WRITER_WAIT_MS}`);
 	}

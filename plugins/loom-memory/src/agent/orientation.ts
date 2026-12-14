@@ -1,4 +1,5 @@
 import type { Project } from "./project.js";
+import type { GraphSource } from "./graph-source.js";
 import type { Store } from "./store.js";
 
 /** What a session is told about Loom when it starts. The hook injects nothing
@@ -17,9 +18,13 @@ export function ago(ms: number): string {
 	return `${Math.floor(ms / DAY)} d ago`;
 }
 
-export function sessionOrientation(store: Store, project: Project | undefined, settings: Settings, now = Date.now()): SessionOrientation {
+export function sessionOrientation(store: Store, project: (Project & { source?: GraphSource | "receiptless" | null }) | undefined, settings: Settings, now = Date.now()): SessionOrientation {
 	const graph = store.config.graph ?? "personal";
 	const file = project?.file ?? null;
+	const env = project?.source === "env";
+	const pin = env ? " (LOOM_MEMORY_GRAPH)" : file ? " (.loom.yml)" : "";
+	const pinned = env ? ", chosen by the LOOM_MEMORY_GRAPH environment variable of this workspace (it outranks .loom.yml here)"
+		: file ? `, pinned by ${file}` : " (no .loom.yml; the person's personal memory)";
 	// Subagent sources carry the parent's id plus ":agent:"; count host sessions once.
 	const sessions = (store.db.prepare("SELECT count(DISTINCT session) n FROM sources WHERE last_seen > ? AND session NOT LIKE '%:agent:%'")
 		.get(now - DAY) as { n: number }).n;
@@ -31,9 +36,9 @@ export function sessionOrientation(store: Store, project: Project | undefined, s
 		: recall.status === "unavailable" ? `unavailable since ${ago(now - (recall.lastFailureAt ?? now))}${recall.lastError ? ` (${recall.lastError.kind})` : ""}`
 		: "not attempted yet";
 	const captured = `${sessions} session${sessions === 1 ? "" : "s"} captured`;
-	const systemMessage = `Loom → ${graph}${file ? " (.loom.yml)" : ""} · last 24h: ${captured} · ${upload} · queue ${queued} · recall ${recallLine}`;
+	const systemMessage = `Loom → ${graph}${pin} · last 24h: ${captured} · ${upload} · queue ${queued} · recall ${recallLine}`;
 	const additionalContext = [
-		`Loom memory for this session — graph: ${graph}${file ? `, pinned by ${file}` : " (no .loom.yml; the person's personal memory)"}.`,
+		`Loom memory for this session — graph: ${graph}${pinned}.`,
 		`Capture is automatic through hooks: ${captured} in the last 24 h, ${upload}, ${queued} queued; nothing needs to be saved by hand.`,
 		"Recall arrives with each prompt as cards (ref, kind, date, snippet) under a receipt; read a card's full text with memory_read (read_session reads a whole meeting or conversation in order) and call report_memory_use before finishing.",
 		"Graph tools on this server: memory_status, list_graphs, switch_graph, create_graph — or /loom-memory:graph, /loom-memory:switch, /loom-memory:create. The remote `loom` server searches the same memory directly (search, fetch, remember).",

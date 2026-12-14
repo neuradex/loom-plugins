@@ -18,3 +18,13 @@ jobs:
       - run: npm run check
       - name: Check committed runtime is current
         run: git diff --exit-code -- plugins/loom-memory/dist/cli.js plugins/loom-memory/THIRD_PARTY_NOTICES.txt
+  lean:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan v4.5.0 (pinned commit) and the toolchain named in lean-toolchain
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/36ddaff586712bd1b667caf5ee2a55137eb5a89a/elan-init.sh -o elan-init.sh
+          sh elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - run: plugins/loom-memory/verification/check.sh
