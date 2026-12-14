@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 /** What the data directory looks like to the holder: sticky and another user's, or with a
  * delete right (an ACL) that access() does not report, so renames in it are refused. */
-const dir = vi.hoisted(() => ({ home: "", foreignSticky: false, denyRename: false, lockRefuses: false, keep: "" }));
+const dir = vi.hoisted(() => ({ home: "", foreignSticky: false, denyRename: false, lockRefuses: false, keep: "", statFails: false, mounted: false }));
 vi.mock("node:fs/promises", async original => {
 	const fs = await original<typeof import("node:fs/promises")>();
 	return { ...fs,
@@ -19,7 +19,16 @@ vi.mock("node:fs/promises", async original => {
 		open: async (...args: Parameters<typeof fs.open>) => {
 			const handle = await fs.open(...args);
 			if (dir.lockRefuses && String(args[0]) === `${dir.home}/auth.lock`) handle.utimes = async () => { throw Object.assign(new Error("EPERM: operation not permitted, futime"), { code: "EPERM" }); };
+			if (dir.statFails && String(args[0]) === `${dir.home}/auth.lock`) handle.stat = async () => { throw Object.assign(new Error("EIO: i/o error, fstat"), { code: "EIO" }); };
 			return handle;
+		},
+		/** The mount table lists auth.lock as a mount point: a bind mount of it onto itself,
+		 * which keeps its device, inode and owner. */
+		readFile: async (...args: Parameters<typeof fs.readFile>) => {
+			const text = await fs.readFile(...args);
+			if (!dir.mounted || String(args[0]) !== "/proc/self/mountinfo") return text;
+			const lock = `${await fs.realpath(dir.home)}/auth.lock`.replace(/\\/g, "\\134").replace(/ /g, "\\040");
+			return `${String(text)}999 1 0:1 / ${lock} rw,relatime shared:1 - tmpfs tmpfs rw\n`;
 		},
 		/** A trial directory whose name ends with `keep` cannot be removed. */
 		rm: async (...args: Parameters<typeof fs.rm>) => {
@@ -36,7 +45,7 @@ const { AuthLockReleaseError, authLock, enroll } = await import("../src/agent/au
 const { SignJWT } = await import("jose");
 
 const cleanup: Array<() => void> = [];
-afterEach(() => { dir.home = dir.keep = ""; dir.foreignSticky = dir.denyRename = dir.lockRefuses = false; vi.restoreAllMocks(); for (const fn of cleanup.splice(0).reverse()) fn(); });
+afterEach(() => { dir.home = dir.keep = ""; dir.mounted = false; dir.foreignSticky = dir.denyRename = dir.lockRefuses = dir.statFails = false; vi.restoreAllMocks(); for (const fn of cleanup.splice(0).reverse()) fn(); });
 
 /** A release refused because the guard is busy: the lock is marked released, and whether a
  * takeover is promised rests on what the next waiter's rename can do. */
@@ -112,7 +121,8 @@ describe.skipIf(process.getuid?.() === 0 || process.platform === "win32")("promi
 			expect(existsSync(join(home, "auth.lock"))).toBe(true);
 		}
 	}, 15_000);
-	it("does not report a saved enrollment as plain success when a trial directory was left behind", async () => {
+	/** An enrollment whose lock release is refused because another process holds the guard. */
+	async function busyEnroll() {
 		const home = mkdtempSync(join(tmpdir(), "loom-rename-check-")); dir.home = home;
 		cleanup.push(() => { dir.keep = ""; rmSync(home, { recursive: true, force: true }); });
 		const user = "22222222-2222-4222-8222-222222222222";
@@ -122,9 +132,36 @@ describe.skipIf(process.getuid?.() === 0 || process.platform === "win32")("promi
 		const fetcher = (async () => new Response(JSON.stringify(graphs), { headers: { "content-type": "application/json" } })) as typeof fetch;
 		const other = new DatabaseSync(join(home, "auth.guard")); other.exec("BEGIN IMMEDIATE");
 		cleanup.push(() => { other.exec("ROLLBACK"); other.close(); });
+		return () => enroll(home, { access_token: token, refresh_token: "saved", expires_in: 3600, scope: "memory:read memory:write" }, user, fetcher, "https://api.neuradex.ai");
+	}
+	it("does not report a saved enrollment as plain success when a trial directory was left behind", async () => {
+		const run = await busyEnroll();
 		dir.keep = ".probe.moved";
-		const refused = enroll(home, { access_token: token, refresh_token: "saved", expires_in: 3600, scope: "memory:read memory:write" }, user, fetcher, "https://api.neuradex.ai");
+		const refused = run();
 		await expect(refused).rejects.toMatchObject({ marked: true });
 		await expect(refused).rejects.toThrow(".probe.moved");
+	}, 10_000);
+	it.skipIf(process.platform !== "linux")("does not promise it for auth.lock bind-mounted onto itself", async () => {
+		dir.mounted = true;
+		const { refused } = await busyRelease();
+		await expect(refused).rejects.toMatchObject({ marked: false, reason: "busy", result: "done" });
+		await expect(refused).rejects.toThrow("is a mount point");
+		await expect(refused).rejects.not.toThrow("takes it over at once");
+	}, 10_000);
+	it("reports a failure to inspect auth.lock as the release error, not as itself", async () => {
+		dir.statFails = true;
+		const { refused } = await busyRelease();
+		await expect(refused).rejects.toBeInstanceOf(AuthLockReleaseError);
+		await expect(refused).rejects.toMatchObject({ marked: false, reason: "busy", result: "done" });
+		await expect(refused).rejects.toThrow("EIO: i/o error, fstat");
+	}, 10_000);
+	it("says the takeover was not verified against a rule on auth.lock's name, and enroll passes that on with its success", async () => {
+		const { refused } = await busyRelease();
+		await expect(refused).rejects.toMatchObject({ marked: true });
+		await expect(refused).rejects.toThrow("that was not verified");
+		const run = await busyEnroll();
+		const released = await run();
+		expect(released).toBeInstanceOf(AuthLockReleaseError);
+		expect(released?.message).toContain("that was not verified");
 	}, 10_000);
 });

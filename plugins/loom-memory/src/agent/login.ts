@@ -343,8 +343,9 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		return authorize.toString();
 	}
 
-	/** Returns false when Loom was already connected and nothing was exchanged. */
-	async function exchange(code: string | null, state: string | null): Promise<boolean> {
+	/** Returns false when Loom was already connected and nothing was exchanged; when the
+	 * sign-in was saved but its lock only marked released, what that release error says. */
+	async function exchange(code: string | null, state: string | null): Promise<boolean | string> {
 		// Single use: a flow is gone as soon as a callback names it.
 		const digest = state ? digestOf(state) : "";
 		const flow = flows.get(digest); flows.delete(digest);
@@ -368,13 +369,14 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		if (!response.ok) throw new LoginError(`Loom did not accept this sign-in; the code is valid for ${CODE_TTL_TEXT} after signing in. Open the login link again.`);
 		const tokens = tokensSchema.parse(await response.json());
 		const userId = z.string().uuid().parse(decodeJwt(tokens.access_token).sub);
-		try { await enroll(home, tokens, userId, fetcher, issuer); }
+		let released: AuthLockReleaseError | undefined;
+		try { released = await enroll(home, tokens, userId, fetcher, issuer); }
 		catch (error) {
 			if (error instanceof AlreadyConnectedError) return false;
 			if (error instanceof AuthLockReleaseError) throw new LoginError(`Your Loom sign-in was saved, but ${error.message}`);
 			throw new LoginError(error instanceof Error && error.name === "Error" ? error.message : "Loom account verification failed.");
 		}
-		return true;
+		return released ? `Your Loom sign-in was saved, but ${released.message}` : true;
 	}
 
 	async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -445,7 +447,7 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		// runs, so a browser is always answered and only the first sign-in is saved.
 		exchanging++;
 		const run = callbacks.then(async () => {
-			let won: boolean;
+			let won: boolean | string;
 			try { won = await exchange(url.searchParams.get("code"), url.searchParams.get("state")); }
 			catch (error) {
 				const message = error instanceof LoginError ? error.message : "The sign-in could not be completed. Open the login link again.";
@@ -457,7 +459,8 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 			}
 			signedIn = true;
 			try { await options.onFinished?.(); } catch { /* the credential is saved; delivery resumes on its own schedule */ }
-			page(response, 200, "Loom is connected", "You can close this tab and return to your coding agent. Memory capture and recall start by themselves.", "signed_in");
+			page(response, 200, "Loom is connected", "You can close this tab and return to your coding agent. Memory capture and recall start by themselves."
+				+ (typeof won === "string" ? ` ${won}` : ""), "signed_in");
 			// Other tabs still open on a flow are answered (already connected) first.
 			if (!liveFlows()) resolveEnd("signed_in");
 		});

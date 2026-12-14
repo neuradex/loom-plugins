@@ -157,15 +157,16 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 			if (outcome === ALREADY_CONNECTED) return await done("Loom was already connected on this machine; nothing was changed.", false);
 			return await done();
 		}
+		let released: AuthLockReleaseError | undefined;
 		try {
-			await completeConnection(encrypted!, home, fetcher);
+			released = await completeConnection(encrypted!, home, fetcher);
 		} catch (error) {
 			if (error instanceof AlreadyConnectedError) return { isError: true, content: [{ type: "text" as const, text: error.message }] };
 			if (error instanceof AuthLockReleaseError) return { isError: true, content: [{ type: "text" as const, text: `The Loom credential was verified and saved, but ${error.message} Read memory_status to confirm the sign-in; do not call connect_collector again.` }] };
 			// Crypto/validation errors can embed key material. Never return them.
 			return { isError: true, content: [{ type: "text" as const, text: "Connection could not be completed. Read memory_status, call the authenticated Loom connect_collector with its request, and pass the fresh encrypted result here. Existing capture queues are retained." }] };
 		}
-		return await done();
+		return await done(released && `Signed in, but ${released.message}`);
 	});
 	return {
 		server, getStore, status, routing,

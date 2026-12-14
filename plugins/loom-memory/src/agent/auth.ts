@@ -1,4 +1,4 @@
-import { access, lstat, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { chmodSync, constants } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
@@ -62,7 +62,7 @@ export class AuthLockReleaseError extends Error {
 		super(`Loom's authentication lock could not be released (${reason === "busy" ? "another process held its guard busy"
 			: reason === "guard" ? `its guard, ${guard}, could not be opened`
 			: reason === "fault" ? `${lock} is not a lock directory, or could not be moved aside` : "it could not be checked"})${marked
-			? "; it is marked released, so the next attempt takes it over at once. Retry shortly."
+			? `; it is marked released, so the next attempt takes it over at once, unless a rule refuses renaming ${lock} by its name (a security policy on that path): that was not verified, since it cannot be seen without renaming the lock, and the trial rename used another name. Retry shortly.`
 			: reason === "guard" ? `; sign-in and token refresh stay unavailable until ${guard} is a file the current user can open, or is removed.`
 			: next.movable === false ? `${next.unmarked && !next.immediate ? `; it could not be marked released (${next.unmarked})` : ""}; the next attempt has to move it aside${reason === "fault"
 				? " too" : ", which the data directory does not allow,"} and ${next.immediate
@@ -281,7 +281,9 @@ export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 1
 		// process cannot write).
 		const found = published && !foreign && await takeover();
 		if (published && !foreign && !found && unmarked === undefined) unmarked = "its owner file no longer names this holder, or the marker is missing";
-		const { move, leftover } = fault ? { move: false } : await renamable();
+		// A check that itself fails is no promise: the release error still says what it knows.
+		const { move, leftover } = fault ? { move: false } : await renamable()
+			.catch((error: unknown) => ({ move: `it could not be checked: ${error instanceof Error ? error.message : String(error)}`, leftover: undefined }));
 		const movable = move === true;
 		throw new AuthLockReleaseError(reason !== "guard" && found && movable, result, reason, join(home, "auth.guard"),
 			{ immediate: foreign || found, ...(typeof move === "string" ? { unverified: move } : { movable: move }), unmarked: foreign ? undefined : unmarked, leftover });
@@ -302,11 +304,15 @@ export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 1
 	 * other user can write (the data directory this plugin creates is mode 0700 under the
 	 * user's home), never for root in another's, or for a directory others can write. What
 	 * would refuse auth.lock's own name but not a fresh one is looked at on auth.lock itself:
-	 * it has to be this holder's directory, of this user, not a mount point, and accept a
-	 * change of its own times back to themselves (an immutable or append-only attribute
-	 * refuses that, as it refuses the rename). A delete right that access() does not report
-	 * (an ACL) is tried: a directory of this process's own, made beside auth.lock, is renamed
-	 * and removed. */
+	 * it has to be this holder's directory, of this user, not a mount point (another device,
+	 * or on Linux a mount listed at its path: a bind mount of auth.lock onto itself keeps its
+	 * device and inode but cannot be renamed), and accept a change of its own times back to
+	 * themselves (an immutable or append-only attribute refuses that, as it refuses the
+	 * rename). A delete right that access() does not report (an ACL) is tried: a directory of
+	 * this process's own, made beside auth.lock, is renamed and removed. A rule that refuses
+	 * only the name auth.lock (a security policy on that path) cannot be seen without renaming
+	 * the lock, which is not done: a takeover promised here is not verified against one, and
+	 * AuthLockReleaseError says so. */
 	async function renamable(): Promise<{ move: boolean | string; leftover?: string }> {
 		const text = (error: unknown) => error instanceof Error ? error.message : String(error);
 		if (!await access(home, constants.W_OK | constants.X_OK).then(() => true, () => false)) return { move: false };
@@ -342,15 +348,33 @@ export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 1
 		try { handle = await open(path, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0)); }
 		catch (error) { return `${path} could not be opened to check it: ${error instanceof Error ? error.message : String(error)}`; }
 		try {
-			const lock = await handle.stat();
+			let lock;
+			try { lock = await handle.stat(); }
+			catch (error) { return `${path} could not be inspected: ${error instanceof Error ? error.message : String(error)}`; }
 			if (!lock.isDirectory() || (mine !== undefined && lock.ino !== mine)) return `${path} is no longer this holder's lock directory`;
 			if (lock.uid !== uid) return `${path} belongs to another user`;
 			if (lock.dev !== dev) return `${path} is a mount point, which cannot be renamed`;
+			const mounted = await mountPoint(path);
+			if (mounted !== false) return mounted === true ? `${path} is a mount point, which cannot be renamed` : mounted;
 			try { await handle.utimes(lock.atime, lock.mtime); }
 			catch (error) { return code(error) === "EPERM" || code(error) === "EACCES" ? false : `${path} could not be checked: ${error instanceof Error ? error.message : String(error)}`; }
 			return true;
 		} finally { await handle.close().catch(() => {}); }
 	}
+}
+
+/** Whether `path` is a mount point on Linux (a bind mount keeps the device of what it
+ * mounts, so only the mount table tells): true, false, or why that could not be told. */
+async function mountPoint(path: string): Promise<boolean | string> {
+	if (process.platform !== "linux") return false;
+	const text = (error: unknown) => error instanceof Error ? error.message : String(error);
+	let real: string, table: string;
+	try { real = await realpath(path); } catch (error) { return `${path} could not be resolved to check whether it is a mount point: ${text(error)}`; }
+	try { table = await readFile("/proc/self/mountinfo", "utf8"); }
+	catch (error) { return `whether ${path} is a mount point could not be checked: ${text(error)}`; }
+	// The fifth field is the mount point, with space, tab, newline and backslash escaped in octal.
+	const unescape = (field: string) => field.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+	return table.split("\n").some(line => { const field = line.split(" ")[4]; return field !== undefined && unescape(field) === real; });
 }
 
 export async function connectionRequest(home = dataHome(), lockWaitMs?: number): Promise<{ nonce: string; public_key: JWK }> {
@@ -410,8 +434,11 @@ function refuseOtherAccount(previous: Config | undefined, userId: string): void 
  * collector hand-off and the plugin's own browser login end here. The network check
  * runs outside authLock (other processes wait on that lock for at most 10 s); the
  * account is re-checked under the lock before saving. A completed enrollment also
- * ends the other path's pending request, so a late result cannot overwrite it. */
-export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>, userId: string, fetcher = fetch, issuer?: string): Promise<void> {
+ * ends the other path's pending request, so a late result cannot overwrite it. Returns
+ * nothing when the lock was released too; when it could only be marked released, the
+ * sign-in still succeeded and the AuthLockReleaseError is returned, for the caller to pass
+ * on: what it says about the next waiter was not verified against every rule. */
+export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>, userId: string, fetcher = fetch, issuer?: string): Promise<AuthLockReleaseError | undefined> {
 	checkIdentity(tokens.access_token, userId);
 	const before = await currentEnrollment(home);
 	if (connectedOAuth(before)) throw new AlreadyConnectedError();
@@ -431,7 +458,7 @@ export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>,
 	const result = JSON.parse(text) as { graphs?: Array<{ kind: string; id: string }> };
 	if (!result.graphs?.some(g => g.kind === "personal" && g.id === userId)) throw new Error("Loom account verification did not match.");
 	let saved = false;
-	await authLock(home, async () => {
+	return authLock(home, async () => {
 		const previous = await currentEnrollment(home);
 		// A working sign-in is never replaced, even for the same account: whichever
 		// enrollment saves first (browser link or /mcp hand-off) wins, and an enrollment
@@ -446,16 +473,19 @@ export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>,
 		// reported failure. A pending hand-off request ends here; the browser login's
 		// listener sees the enrollment and winds itself down.
 		await rm(join(home, "connection.json"), { force: true }).catch(() => {});
-	}).catch((error: unknown) => {
+	}).then(() => undefined, (error: unknown) => {
 		// The credential is saved and the lock is marked released for the next waiter, so
 		// sign-in succeeded. A lock left unmarked keeps authentication busy for up to 30 s:
 		// that is not reported as success, and neither is a trial directory left behind.
-		// A trial directory left behind is reported too, never swallowed with the success.
+		// A marked lock is returned, not swallowed: its takeover was not verified against a
+		// rule on auth.lock's own name, and the caller passes that on with the success.
 		if (!saved || !(error instanceof AuthLockReleaseError) || !error.marked || error.next.leftover) throw error;
+		return error;
 	});
 }
 
-export async function completeConnection(encrypted: string, home = dataHome(), fetcher = fetch): Promise<void> {
+/** Returns, as enroll does, the release error of a saved sign-in whose lock is marked released. */
+export async function completeConnection(encrypted: string, home = dataHome(), fetcher = fetch): Promise<AuthLockReleaseError | undefined> {
 	let pending: Pending;
 	try { pending = JSON.parse(await readFile(join(home, "connection.json"), "utf8")); }
 	catch { throw new Error("No pending Loom connection. Read memory_status to start one."); }
@@ -465,7 +495,7 @@ export async function completeConnection(encrypted: string, home = dataHome(), f
 	const payload = z.object({ nonce: z.literal(pending.nonce), user_id: z.string().uuid(), expires_at: z.number() })
 		.and(tokensSchema).parse(JSON.parse(new TextDecoder().decode(plaintext)));
 	if (payload.expires_at < Date.now() || payload.expires_at > Date.now() + 180_000) throw new Error("Loom connection response expired.");
-	await enroll(home, payload, payload.user_id, fetcher);
+	return enroll(home, payload, payload.user_id, fetcher);
 }
 
 /** Never race two rotating refreshes or replay a queue under a newly signed-in user. */
