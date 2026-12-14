@@ -181,8 +181,8 @@ function placeLink(target: string, file: string): PutBack {
  * first and then replaced: every step that creates the path fails on one that exists.
  * What was put there is checked afterwards to still be at the path, while an anchor keeps
  * it alive: a scratch hard link of `from` made before the link to the path, or, for an
- * exclusive copy, a second descriptor opened on the path while the writing one still held
- * the copy. `from` is never deleted here (see PutBack). */
+ * exclusive copy, a second descriptor opened through the writing one (never by the path)
+ * while it still held the copy. `from` is never deleted here (see PutBack). */
 function putBack(from: string, file: string): PutBack {
 	let info;
 	try { info = lstatSync(from, { bigint: true }); } catch (error) { return { result: "failed", error }; }
@@ -215,7 +215,10 @@ function putBack(from: string, file: string): PutBack {
  * the anchor. That one is opened through the writing descriptor itself (/proc/self/fd on
  * Linux, /dev/fd elsewhere), never by the path, so whatever replaced the copy at the path (a
  * FIFO or a device, which an open could wait on even with O_NONBLOCK) is never opened; the
- * path is then checked by lstat to still name that copy. */
+ * path is then checked by lstat to still name that copy. Opening through /proc/self/fd checks
+ * the copy's permissions again, so the writing descriptor first gives it 0600 whatever the
+ * umask left (a umask can leave the owner without read); `mode` is set only once the anchor
+ * is open. A failure to set either mode is named in the "partial" result. */
 const PIN_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0);
 const fdPath = (fd: number) => process.platform === "linux" ? `/proc/self/fd/${fd}` : `/dev/fd/${fd}`;
 function copy(from: string, file: string, mode: number): PutBack {
@@ -229,6 +232,7 @@ function copy(from: string, file: string, mode: number): PutBack {
 	// so no one is told to move a saved copy onto it. `from` stays whole.
 	let failure: unknown, id: Id | undefined, pin: number | undefined, unpinned: unknown;
 	try {
+		fchmodSync(fd, 0o600);
 		writeFileSync(fd, readFileSync(from));
 		const info = fstatSync(fd, { bigint: true });
 		id = { dev: info.dev, ino: info.ino };

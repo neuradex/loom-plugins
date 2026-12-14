@@ -504,13 +504,13 @@ describe("undoing a .loom.yml write against a concurrent change or a failing fil
 	});
 	it.skipIf(process.platform === "win32")("never waits on a FIFO that replaced the exclusive copy: keeps and names both copies", () => {
 		const fifoAt = (path: string) => { fs.rmSync(path); execFileSync("mkfifo", [path]); };
-		/** An open that would wait for a writer: read-only on a FIFO without O_NONBLOCK. Opening
-		 * it for real would freeze the worker, so it is recorded and refused here. */
+		/** Any open of a FIFO, with O_NONBLOCK or without: one without could wait for a writer
+		 * and freeze the worker, and one with it still opens the path. Recorded and refused. */
 		let waited = false;
-		const guard = (path: string, flags: unknown) => {
+		const guard = (path: string) => {
 			let fifo = false;
 			try { fifo = fs.lstatSync(path).isFIFO(); } catch { /* absent */ }
-			if (fifo && (typeof flags !== "number" || (flags & fs.constants.O_NONBLOCK) === 0)) { waited = true; throw fail("EWOULDWAIT"); }
+			if (fifo) { waited = true; throw fail("EWOULDWAIT"); }
 		};
 		// Replaced while the copy is written, and between the check of what it is and the open.
 		for (const when of ["written", "checked"] as const) {
@@ -537,34 +537,45 @@ describe("undoing a .loom.yml write against a concurrent change or a failing fil
 		}
 	});
 	it.skipIf(process.platform === "win32")("never opens the path again after the exclusive copy is written, so a device swapped in cannot stall it", () => {
-		// A special file swapped in for the copy just after the first look at the path once it
-		// was written. Opening it is taken to stall even with O_NONBLOCK, as a device's open can.
+		// A special file swapped in for the copy as soon as the writing descriptor is open, so it
+		// is at the path before the anchor is opened. Any open of the path from then on, with
+		// O_NONBLOCK or without, is taken to stall, as a device's open can; an open through the
+		// writing descriptor's own path does not touch the project path and goes ahead.
 		const { file, snapshot, named } = switched();
-		let writer: number | undefined, stalled = false;
+		let writer: number | undefined, stalled = false, pinned = false;
 		hooks.link = () => { throw fail("EPERM"); };
 		hooks.open = (path) => {
-			if (path !== file || writer === undefined) return;
-			let special = false;
-			try { special = !fs.lstatSync(path).isFile(); } catch { /* absent */ }
-			if (special) { stalled = true; throw fail("EWOULDSTALL"); }
+			if (writer === undefined) return;
+			if (path === file) { stalled = true; throw fail("EWOULDSTALL"); }
 		};
 		hooks.opened = (path, fd) => {
-			if (path !== file || writer !== undefined) return;
+			if (writer !== undefined) { if (path !== file) pinned = true; return; }
+			if (path !== file) return;
 			writer = fd;
-			hooks.lstat = (path, info, real) => {
-				if (path === file) { delete hooks.lstat; real.rmSync(file); execFileSync("mkfifo", [file]); }
-				return info;
-			};
+			fs.rmSync(file); execFileSync("mkfifo", [file]);
 		};
 		let error: unknown;
 		try { snapshot.undo(); } catch (thrown) { error = thrown; }
 		expect(stalled).toBe(false);
+		expect(pinned).toBe(true);
 		const previous = named(".previous"); const aside = named(".undo");
 		expect(String(error)).toMatch(/could not be put back/);
 		expect(String(error)).toContain(previous); expect(String(error)).toContain(aside);
 		expect(fs.readFileSync(previous!, "utf8")).toBe("# mine\ngraph: a\n");
 		expect(fs.readFileSync(aside!, "utf8")).toBe("# mine\ngraph: b\n");
 		expect(fs.lstatSync(file).isFIFO()).toBe(true);
+	});
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("restores through an exclusive copy that a restrictive umask left unreadable to its owner", () => {
+		// The umask leaves the new copy write-only (0200), so the anchor's open through
+		// /proc/self/fd would be refused for read; undo must still finish and keep no copy.
+		const { file, snapshot, left } = switched();
+		let writer: number | undefined;
+		hooks.link = () => { throw fail("EPERM"); };
+		hooks.opened = (path, fd) => { if (path === file && writer === undefined) { writer = fd; fs.fchmodSync(fd, 0o200); } };
+		snapshot.undo();
+		expect(fs.readFileSync(file, "utf8")).toBe("# mine\ngraph: a\n");
+		expect(left()).toEqual([".loom.yml"]);
+		expect(fs.statSync(file).mode & 0o600).toBe(0o600);
 	});
 	it("does not take a file on another device with the same inode number for what was put back", () => {
 		for (const links of [true, false]) {

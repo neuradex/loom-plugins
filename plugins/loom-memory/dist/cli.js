@@ -33754,6 +33754,7 @@ function copy(from, file2, mode) {
   }
   let failure, id, pin, unpinned;
   try {
+    fchmodSync(fd, 384);
     writeFileSync(fd, readFileSync2(from));
     const info = fstatSync(fd, { bigint: true });
     id = { dev: info.dev, ino: info.ino };
