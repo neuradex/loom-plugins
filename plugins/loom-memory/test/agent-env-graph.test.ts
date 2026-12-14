@@ -247,6 +247,39 @@ describe("review round 2: hooks and tools agree", () => {
 	});
 });
 
+describe("grok re-review 1: pins win for receiptless calls and unresolved paths", () => {
+	const env = (root: string) => ({ LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: root });
+
+	it("a receiptless call in a graph: \"\" folder never answers a team session that moved there (grok r2 1)", async () => {
+		const { home, workspace, outside } = await layout();
+		writeFileSync(join(outside, ".loom.yml"), 'graph: ""\n');
+		const runtime = runtimeWith(home, env(workspace));
+		await runtime.routing.select({ session: "team", cwd: workspace });
+		// Bind once: its capture stays on the team graph after it moves.
+		expect((await runtime.routing.select({ session: "team", cwd: outside })).store.config.graph).toBe("acme/team");
+		expect((await runtime.routing.select({ cwd: outside })).store.config.graph).toBeUndefined();
+		// A personal session there does not make it ambiguous.
+		await runtime.routing.select({ session: "private", cwd: outside });
+		expect((await runtime.routing.select({ cwd: outside })).store.config.graph).toBeUndefined();
+		expect(await runtime.status({ cwd: outside })).toMatchObject({ graph: "personal" });
+	});
+
+	it("an unresolved path is placed by its nearest existing ancestor's real path, never a lexical team file past a symlink (grok r2 2)", async () => {
+		const { home, workspace } = await layout();
+		const priv = join(home, "private"); const src = join(priv, "src"); mkdirSync(src, { recursive: true });
+		writeFileSync(join(priv, ".loom.yml"), 'graph: ""\n');
+		writeFileSync(join(workspace, ".loom.yml"), "graph: acme/other\n");
+		symlinkSync(src, join(workspace, "escape"));
+		const missing = join(workspace, "escape", "missing");
+		for (const variables of [env(workspace), { LOOM_MEMORY_GRAPH: "acme/team" }]) {
+			expect(decideGraph(missing, variables)).toMatchObject({ graph: null, source: ".loom.yml", file: join(priv, ".loom.yml") });
+		}
+		const runtime = runtimeWith(home, env(workspace));
+		expect((await runtime.routing.select({ session: "m", cwd: missing })).store.config.graph).toBeUndefined();
+		expect((await runtime.routing.select({ cwd: missing })).store.config.graph).toBeUndefined();
+	});
+});
+
 describe("session routing with LOOM_MEMORY_GRAPH", () => {
 	it("binds a new session to the env graph and records where it came from", async () => {
 		const { home, workspace } = await layout();

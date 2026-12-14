@@ -36134,7 +36134,7 @@ import { existsSync as existsSync4, statSync as statSync6 } from "node:fs";
 
 // plugins/loom-memory/src/agent/graph-source.ts
 import { existsSync as existsSync3, realpathSync } from "node:fs";
-import { dirname as dirname3, isAbsolute as isAbsolute3, join as join9, resolve as resolve3, sep } from "node:path";
+import { basename, dirname as dirname3, isAbsolute as isAbsolute3, join as join9, resolve as resolve3, sep } from "node:path";
 var GRAPH_SLUG = /^[a-z0-9][a-z0-9-]{0,49}(\/[a-z0-9][a-z0-9-]{0,49})?$/;
 function physical(path) {
   try {
@@ -36143,8 +36143,17 @@ function physical(path) {
     return void 0;
   }
 }
+function located(path) {
+  const real = physical(path);
+  if (real) return real;
+  const parent = dirname3(path);
+  return parent === path ? resolve3(path) : join9(located(parent), basename(path));
+}
 function ledgerKey2(cwd) {
-  return physical(cwd) ?? resolve3(cwd);
+  return located(cwd);
+}
+function pinsPersonal(decision) {
+  return decision.graph === null && decision.source === ".loom.yml";
 }
 function contains(root, child, separator = sep) {
   if (child === root) return true;
@@ -36174,7 +36183,7 @@ function decideGraph(cwd, env = process.env) {
   const value2 = env.LOOM_MEMORY_GRAPH;
   if (value2 === void 0) return { ...project, source: project.file ? ".loom.yml" : "default" };
   const real = physical(cwd);
-  const physicalChain = real ? ancestry(real) : [];
+  const physicalChain = ancestry(located(cwd));
   const fallback = (note) => {
     const nearest = physicalChain[0];
     if (nearest && nearest.file !== project.file && nearest.empty && (project.graph !== null || !project.file)) {
@@ -36343,7 +36352,19 @@ var Routing = class {
     if (scope.cwd) {
       if (!isAbsolute4(scope.cwd)) throw new Error("Loom needs an absolute project cwd.");
       const cwd = ledgerKey2(scope.cwd);
-      const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=? OR last_cwd=?").all(cwd, cwd);
+      let decided, failure, pinned;
+      try {
+        decided = decideGraph(scope.cwd, this.env);
+        pinned = pinsPersonal(decided);
+      } catch (error51) {
+        failure = error51;
+        try {
+          pinned = this.env.LOOM_MEMORY_GRAPH === void 0 || pinsPersonal(decideGraph(scope.cwd, { ...this.env, LOOM_MEMORY_GRAPH: "" }));
+        } catch {
+          pinned = true;
+        }
+      }
+      const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=? OR last_cwd=?").all(cwd, cwd).filter((binding) => !pinned || binding.graph === null);
       const graphs2 = new Set(bindings.map((binding) => binding.graph));
       const recorded = bindings[0] && { cwd, file: bindings[0].file, graph: bindings[0].graph, source: sourceOf(bindings[0]) };
       if (graphs2.size > 1) throw new RoutingError(
@@ -36353,14 +36374,9 @@ var Routing = class {
       );
       let routed;
       if (recorded) {
-        let decided;
-        try {
-          decided = decideGraph(cwd, this.env);
-        } catch {
-          decided = void 0;
-        }
         routed = decided?.note && decided.source === recorded.source && decided.graph === recorded.graph ? { ...recorded, note: decided.note } : recorded;
-      } else routed = decideGraph(scope.cwd, this.env);
+      } else if (decided) routed = decided;
+      else throw failure;
       const config2 = { ...base.config, graph: !recorded && routed.source === "default" ? base.config.graph : routed.graph ?? void 0 };
       return { store: waiting ? await this.opening(config2, waiting) : this.open(config2), project: routed };
     }

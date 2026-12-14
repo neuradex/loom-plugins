@@ -6,7 +6,7 @@ import { collectWaiting } from "./collector.js";
 import { captureLock } from "./capture-lock.js";
 import { Store, type Source } from "./store.js";
 import { projectFileSnapshot, resolveProject, writeProjectGraph, type Project } from "./project.js";
-import { decideGraph, ledgerKey, type GraphSource } from "./graph-source.js";
+import { decideGraph, ledgerKey, pinsPersonal, type GraphDecision, type GraphSource } from "./graph-source.js";
 
 /** A tool could not tell which graph it is for. The message tells the agent what to pass;
  * it holds no credentials or content, so callers may show it as it is. */
@@ -143,21 +143,33 @@ export class Routing {
 		if (scope.cwd) {
 			if (!isAbsolute(scope.cwd)) throw new Error("Loom needs an absolute project cwd.");
 			const cwd = ledgerKey(scope.cwd);
+			// What a new session here would get. A variable that is not a slug does not change
+			// where pins are, so the pins are still found with an empty (valid) value; any other
+			// failure (a broken .loom.yml) is a doubt, and doubt keeps the folder personal.
+			let decided: GraphDecision | undefined, failure: unknown, pinned: boolean;
+			try { decided = decideGraph(scope.cwd, this.env); pinned = pinsPersonal(decided); }
+			catch (error) {
+				failure = error;
+				try { pinned = this.env.LOOM_MEMORY_GRAPH === undefined || pinsPersonal(decideGraph(scope.cwd, { ...this.env, LOOM_MEMORY_GRAPH: "" })); }
+				catch { pinned = true; }
+			}
 			// A cwd alone must not silently select a new graph for an existing session: the
 			// sessions that started here or whose latest hook ran here decide, with the graph
 			// their hooks use (the stored one, not today's .loom.yml, environment or config.json).
-			const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=? OR last_cwd=?").all(cwd, cwd) as unknown as Binding[];
+			// In a folder a .loom.yml keeps personal, only personal sessions count: a session
+			// that moved here keeps capturing to its graph, but a tool call here never opens it.
+			const bindings = (base.db.prepare("SELECT * FROM project_sessions WHERE cwd=? OR last_cwd=?").all(cwd, cwd) as unknown as Binding[])
+				.filter(binding => !pinned || binding.graph === null);
 			const graphs = new Set(bindings.map(binding => binding.graph));
 			const recorded = bindings[0] && { cwd, file: bindings[0].file, graph: bindings[0].graph, source: sourceOf(bindings[0]) };
 			if (graphs.size > 1) throw new RoutingError("Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.", "ambiguous_cwd",
 				ambiguity(livePin(cwd) ?? { cwd, file: recorded!.file, graph: recorded!.graph }, [...graphs]));
 			let routed: Project & { source: GraphSource; note?: string };
 			if (recorded) {
-				// The decision only explains the binding, when they agree; it cannot fail the call.
-				let decided: ReturnType<typeof decideGraph> | undefined;
-				try { decided = decideGraph(cwd, this.env); } catch { decided = undefined; }
+				// The decision only explains the binding, when they agree.
 				routed = decided?.note && decided.source === recorded.source && decided.graph === recorded.graph ? { ...recorded, note: decided.note } : recorded;
-			} else routed = decideGraph(scope.cwd, this.env); // a new session here would be routed so
+			} else if (decided) routed = decided; // a new session here would be routed so
+			else throw failure;
 			const config = { ...base.config, graph: !recorded && routed.source === "default" ? base.config.graph : routed.graph ?? undefined };
 			return { store: waiting ? await this.opening(config, waiting) : this.open(config), project: routed };
 		}

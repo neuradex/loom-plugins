@@ -1,5 +1,5 @@
 import { existsSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { findProject, readProjectFile, type Project } from "./project.js";
 
 /** Where a session's graph came from: LOOM_MEMORY_GRAPH, the nearest .loom.yml, or neither
@@ -16,11 +16,27 @@ function physical(path: string): string | undefined {
 	try { return realpathSync.native(path); } catch { return undefined; }
 }
 
-/** The routing ledger's key for a cwd: its real path, so that hooks and receiptless tool
- * calls name one folder the same way however it was reached (a symlink, `link/..`). A path
- * whose realpath fails is keyed lexically, by hooks and tools alike. */
+/** Where a path really is: its realpath, or, when that fails (a folder that does not exist),
+ * the realpath of its nearest existing ancestor (found by dropping trailing components of the
+ * path as given, so `link/missing` follows the link) with the rest appended. Used to find the
+ * .loom.yml files above a path; never to decide that a path is inside the root. */
+export function located(path: string): string {
+	const real = physical(path);
+	if (real) return real;
+	const parent = dirname(path);
+	return parent === path ? resolve(path) : join(located(parent), basename(path));
+}
+
+/** The routing ledger's key for a cwd, so that hooks and receiptless tool calls name one folder
+ * the same way however it was reached (a symlink, `link/..`, a folder that does not exist). */
 export function ledgerKey(cwd: string): string {
-	return physical(cwd) ?? resolve(cwd);
+	return located(cwd);
+}
+
+/** The decision keeps this folder personal because of a .loom.yml (not the variable, not the
+ * account default): no receiptless tool call there may answer another graph. */
+export function pinsPersonal(decision: GraphDecision): boolean {
+	return decision.graph === null && decision.source === ".loom.yml";
 }
 
 /** Whether `child` is `root` or below it. Both must be physical paths. The comparison is exact:
@@ -84,7 +100,7 @@ export function decideGraph(cwd: string, env: NodeJS.ProcessEnv = process.env): 
 	const value = env.LOOM_MEMORY_GRAPH;
 	if (value === undefined) return { ...project, source: project.file ? ".loom.yml" : "default" };
 	const real = physical(cwd);
-	const physicalChain = real ? ancestry(real) : [];
+	const physicalChain = ancestry(located(cwd));
 	const fallback = (note: string): GraphDecision => {
 		const nearest = physicalChain[0];
 		if (nearest && nearest.file !== project.file && nearest.empty && (project.graph !== null || !project.file)) {
