@@ -6,8 +6,8 @@
 // message below is a fixed sentence (at most with a file path or a slug in it).
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createHash } from 'node:crypto'
-import { existsSync, statSync, watch, type FSWatcher } from 'node:fs'
-import { dirname } from 'node:path'
+import { existsSync, lstatSync, readlinkSync, statSync, watch, type FSWatcher } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import {
   dataHome,
   exposes,
@@ -183,6 +183,11 @@ export default function activate(orca: OrcaWorkerApi): void {
    * nothing. */
   let requests = 0
   const owner = new Map<string, number>()
+  /** Per pick key, tokens a cleanup (removeIfSecret) saw before its read: while it runs, and for
+   * good if it could not remove the pick, a stored slug that reveals one of them is never shown
+   * or launched, even after the token has rotated away. */
+  const suspect = new Map<string, string[]>()
+  const withSuspect = (key: string, credentials: readonly string[]) => [...credentials, ...(suspect.get(key) ?? [])]
   const keyLocks = new Map<string, Promise<unknown>>()
   async function withKey<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const prev = keyLocks.get(key) ?? Promise.resolve()
@@ -323,7 +328,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     let picked: LoomStatus['picked'] = null
     const account = enrollment.connection === 'connected' || enrollment.connection === 'expired' ? accountOf(secret) : null
-    if (workspace?.listed) picked = storedPick(await orca.storage.get(pickKey(workspace.id)).catch(() => null), account, credentials)
+    if (workspace?.listed) {
+      const key = pickKey(workspace.id)
+      const value = await orca.storage.get(key).catch(() => null)
+      picked = storedPick(value, account, withSuspect(key, credentials))
+    }
     const graphMode = await mode()
     const result: LoomStatus = {
       seq: mine,
@@ -436,12 +445,20 @@ export default function activate(orca: OrcaWorkerApi): void {
    * (delete, else overwrite with a value storedPick never accepts). */
   async function removeIfSecret(key: string): Promise<void> {
     // A token seen before the read counts too: rotating it away mid-read must not keep a pick that was a secret.
-    const before = credentialsNow()
-    const value = await orca.storage.get(key).catch(() => null)
-    const graph = value && typeof value === 'object' && 'graph' in value ? (value as { graph: unknown }).graph : null
-    if (typeof graph !== 'string' || !exposes(graph, [...before, ...credentialsNow()])) return
-    if (await orca.storage.delete(key).then(() => true, () => false)) return
-    await orca.storage.set(key, { revoked: true }).catch(() => undefined)
+    // They also guard launches and status while the read is held, since the pick is still stored.
+    const before = withSuspect(key, credentialsNow())
+    suspect.set(key, before)
+    let removed = true
+    try {
+      const value = await orca.storage.get(key).catch(() => null)
+      const graph = value && typeof value === 'object' && 'graph' in value ? (value as { graph: unknown }).graph : null
+      if (typeof graph !== 'string' || !exposes(graph, [...before, ...credentialsNow()])) return
+      if (await orca.storage.delete(key).then(() => true, () => false)) return
+      removed = await orca.storage.set(key, { revoked: true }).then(() => true, () => false)
+    } finally {
+      // Kept only when the secret pick may still be stored.
+      if (removed) suspect.delete(key)
+    }
   }
 
   orca.panels.handle('loom.pickGraph', async ({ workspaceId, graph, clear, named: byName }): Promise<Picked> => {
@@ -556,13 +573,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!event.workspaceId) return next(event)
     let pick: { graph: string | null } | null = null
     let current: { account: string; credentials: string[] } | null = null
+    let key = ''
     try {
       if ((await mode()) !== 'env') return next(event)
       current = currentAccount()
       if (!current) return next(event)
       const row = resolveRow(await orca.host.call('workspace.list', {}), event.workspaceId)
       if (!row) return next(event)
-      pick = storedPick(await orca.storage.get(pickKey(row.id)), current.account, current.credentials)
+      key = pickKey(row.id)
+      pick = storedPick(await orca.storage.get(key), current.account, current.credentials)
     } catch {
       return next(event)
     }
@@ -571,7 +590,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     // storage answered, and a slug that now reveals a credential must not reach the agent.
     const now = currentAccount()
     if (!now || now.account !== current.account) return next(event)
-    if (pick.graph !== null && exposes(pick.graph, now.credentials)) return next(event)
+    // Also the tokens a cleanup of this pick saw: its read may still be held, so the slug that
+    // was a token is still stored, though the token has rotated away.
+    if (pick.graph !== null && exposes(pick.graph, withSuspect(key, [...current.credentials, ...now.credentials]))) return next(event)
     return next({ ...event, env: { ...event.env, [GRAPH_ENV]: pick.graph ?? '' } })
   })
 
@@ -599,8 +620,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   // If the folder does not exist yet, its nearest existing parent is watched until it appears;
   // then the folder itself is watched and the bar checked at once (a sign-in may have written
   // config.json before the folder's watch began).
-  // Watch the data folder and its parent. The parent sees the folder renamed, removed or recreated; the
-  // folder's inode tells a recreated folder from the old one, so the new one is watched again.
+  // Watch the data folder and its parent, and, when the path goes through a symlink, its target and
+  // the target's parent. A parent sees its child renamed, removed or recreated; the folder's inode
+  // tells a recreated folder from the old one. Whenever what should be watched changes, it is
+  // watched again. A missing folder is watched from its nearest existing parent.
   let watchers: FSWatcher[] = []
   let stopped = false
   const inodeOf = (path: string): number | null => {
@@ -610,20 +633,47 @@ export default function activate(orca: OrcaWorkerApi): void {
       return null
     }
   }
+  const nearest = (path: string): string => {
+    let dir = path
+    while (!existsSync(dir) && dirname(dir) !== dir) dir = dirname(dir)
+    return dir
+  }
+  const watchPlan = (): { paths: string[]; key: string } => {
+    const home = dataHome()
+    const paths = new Set<string>()
+    const add = (path: string) => {
+      paths.add(nearest(path))
+      if (existsSync(path) && dirname(path) !== path) paths.add(dirname(path))
+    }
+    add(home)
+    // Follow a symlinked folder (even a dangling one) to its target, a few links deep.
+    let link = home
+    for (let depth = 0; depth < 8; depth++) {
+      let target: string
+      try {
+        if (!lstatSync(link).isSymbolicLink()) break
+        target = resolve(dirname(link), readlinkSync(link))
+      } catch {
+        break
+      }
+      add(target)
+      add(dirname(target))
+      link = target
+    }
+    const list = [...paths].sort()
+    return { paths: list, key: JSON.stringify([list, inodeOf(home)]) }
+  }
   const watchHome = (): void => {
     if (stopped) return
     for (const w of watchers) w.close()
     watchers = []
-    const home = dataHome()
-    let dir = home
-    while (!existsSync(dir) && dirname(dir) !== dir) dir = dirname(dir)
-    const ino = dir === home ? inodeOf(home) : null
+    const plan = watchPlan()
     const onEvent = () => {
       if (stopped) return
-      if (dir !== home || inodeOf(home) !== ino) watchHome()
+      if (watchPlan().key !== plan.key) watchHome()
       barChanged()
     }
-    for (const path of dir === home && dirname(home) !== home ? [home, dirname(home)] : [dir]) {
+    for (const path of plan.paths) {
       try {
         const w = watch(path, onEvent)
         w.on('error', () => undefined)
@@ -633,7 +683,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         // Best effort; the poll still re-checks the bar.
       }
     }
-    if (dir === home) barChanged()
+    barChanged()
   }
   watchHome()
   stopTimer = () => {

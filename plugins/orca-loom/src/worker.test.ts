@@ -1,8 +1,8 @@
 // Runs src/worker.ts's activate(orca) over a mock host, against a throwaway loom-memory home.
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { addStore, FAKE_REFRESH, FAKE_TOKEN, fakeLoom, makeHome, USER_ID, writeConfig, type Seen } from './fixtures/home.ts'
 import { exposes } from './loom.ts'
 import * as main from './worker.ts'
@@ -1375,4 +1375,66 @@ test('a token that rotates away during the cleanup read does not keep or launch 
   assert.equal(replaced.applied, 'none')
   assert.ok(![...store.values()].some((v) => JSON.stringify(v).includes('"acme"')), 'the pick that was a secret stayed stored')
   assert.deepEqual(await launchEnv(worker, 'wt-1'), {})
+})
+
+test('a launch while a cleanup read is held never injects the slug that was a token', async () => {
+  let home = ''
+  let cleanup = false
+  let held = false
+  let release = () => {}
+  const { store, results } = pickStorage({
+    set: (value) => {
+      if ((value as { graph?: string }).graph === 'acme-research') {
+        rotate(home, { token: 'acme' })
+        cleanup = true
+        throw new Error('storage unavailable')
+      }
+    }
+  })
+  const get = results['storage.get']
+  const env = setup({
+    results: () => ({
+      ...results,
+      'storage.get': (args: { key: string }) => {
+        if (!cleanup) return get(args)
+        cleanup = false
+        // The cleanup read is held while the token rotates away from the stored slug.
+        rotate(home, { token: 'rotated-access-token-0005' })
+        held = true
+        return new Promise((r) => (release = () => r(get(args))))
+      }
+    })
+  })
+  home = env.home
+  worker = await mountWorker(main, { host: env.host })
+  await worker.request('loom.status', { refresh: true })
+  assert.equal((await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })).applied, 'env')
+  const replaced = worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme-research' })
+  assert.ok(await waitFor(() => held, 1500), 'the cleanup read never started')
+  const during = launchEnv(worker, 'wt-1')
+  // A host that answers in order holds the launch's read too; let the cleanup go after a while.
+  await new Promise((r) => setTimeout(r, 100))
+  release()
+  assert.deepEqual(await during, {}, 'a launch during the held cleanup read injected the old slug')
+  assert.equal((await replaced).applied, 'none')
+  assert.ok(![...store.values()].some((v) => JSON.stringify(v).includes('"acme"')), 'the pick that was a secret stayed stored')
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), {})
+})
+
+test('a symlinked loom-memory folder whose target is replaced is watched again', async () => {
+  const { root, home, host } = setup({ loomYml: 'graph: acme\n' })
+  // The data home is a symlink to a folder outside the symlink's own parent.
+  const target = join(root, 'elsewhere', 'agent-memory')
+  mkdirSync(dirname(target), { recursive: true })
+  renameSync(home, target)
+  symlinkSync(target, home)
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', { refresh: true })
+  assert.ok(shows(effectiveBar(host), 'acme'))
+  renameSync(target, `${target}-old`)
+  await new Promise((r) => setTimeout(r, 100))
+  mkdirSync(target)
+  await new Promise((r) => setTimeout(r, 100))
+  rotate(target, { token: 'acme' })
+  assert.ok(await waitFor(() => !shows(effectiveBar(host), 'acme'), 1500), `the bar kept ${JSON.stringify(effectiveBar(host))}`)
 })
