@@ -35565,14 +35565,16 @@ ${block}` : block;
 // plugins/loom-memory/src/agent/repo-key.ts
 var MAX_REPO_KEY_LENGTH = 200;
 var URL_SCHEME = /^(?:git\+)?(?:ssh|https?|git|ftps?):\/\//i;
-var SCP_LIKE = /^(?:[^@/\s]+@)?([^:/\s@]+):(.+)$/;
+var ANY_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
+var SCP_LIKE = /^(?:[^@/?#\s]+@)?([^:/?#\s@]+):(.+)$/;
 var HOST = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/;
-var DRIVE_PATH = /^[a-z]:[\\/]/i;
+var DRIVE_PATH = /^[a-z]:/i;
 function repoKey(remote) {
   const value2 = remote.trim();
   if (!value2 || /\s/.test(value2) || value2.includes("\\") || DRIVE_PATH.test(value2) || /^file:/i.test(value2)) return null;
   let host;
   let path;
+  if (!URL_SCHEME.test(value2) && ANY_SCHEME.test(value2)) return null;
   if (URL_SCHEME.test(value2)) {
     let url2;
     try {
@@ -35585,6 +35587,7 @@ function repoKey(remote) {
   } else {
     const scp = SCP_LIKE.exec(value2);
     if (!scp) return null;
+    if (scp[2].includes("@")) return null;
     host = scp[1];
     path = scp[2].split(/[?#]/, 1)[0];
   }
