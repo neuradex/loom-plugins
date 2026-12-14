@@ -28,9 +28,9 @@ function active(store: Store, id: string): Receipt {
  * from an MCP call to its host session: a guess from live capture sources can name
  * another session in the same graph and change its board, so there is none. */
 function boardSession(store: Store, receipt: string): string {
-	const row = store.db.prepare("SELECT session FROM receipts WHERE id=?").get(receipt) as { session: string } | undefined;
-	if (!row) throw new Error("This Loom receipt was not found. Use the receipt from the current turn's Loom context.");
-	return row.session;
+	// Only an open receipt is the current turn's: the next prompt or the turn's end
+	// seals it, so an earlier turn's receipt, or another session's ended one, is refused.
+	return active(store, receipt).session;
 }
 const boardReceipt = z.string().uuid().describe("Receipt from the current turn's Loom context. Without one (recall off or unavailable this turn) the board cannot tell which session it belongs to.");
 function expose(store: Store, id: string | undefined, refs: string[]): void {

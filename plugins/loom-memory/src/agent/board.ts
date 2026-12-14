@@ -50,11 +50,28 @@ export function readBoard(home: string, session: string): Board {
 	let raw: string;
 	try { raw = readFileSync(boardPath(home, session), "utf8"); }
 	catch { return empty(); }
-	try {
-		const parsed = JSON.parse(raw) as Partial<Board>;
-		if (parsed?.version !== 1 || !Array.isArray(parsed.inquiries)) return empty();
-		return { version: 1, next: Number.isSafeInteger(parsed.next) && parsed.next! > 0 ? parsed.next! : 1, touched: parsed.touched === true, inquiries: parsed.inquiries };
-	} catch { return empty(); }
+	let parsed: Partial<Board> | null;
+	try { parsed = JSON.parse(raw) as Partial<Board> | null; } catch { return empty(); }
+	if (!parsed || typeof parsed !== "object" || parsed.version !== 1 || !Array.isArray(parsed.inquiries)) return empty();
+	// A file edited by hand or cut short keeps its well-formed rows; the rest are dropped.
+	const inquiries = parsed.inquiries.map(validInquiry).filter((item): item is Inquiry => item !== null);
+	const highest = Math.max(0, ...inquiries.map((item) => Number(/^q(\d+)$/.exec(item.id)?.[1] ?? 0)));
+	const next = Number.isSafeInteger(parsed.next) && parsed.next! > highest ? parsed.next! : highest + 1;
+	return { version: 1, next, touched: parsed.touched === true, inquiries };
+}
+
+const STATES: readonly InquiryState[] = ["open", "resolved", "abandoned"];
+function validInquiry(value: unknown): Inquiry | null {
+	if (!value || typeof value !== "object") return null;
+	const row = value as Record<string, unknown>;
+	if (typeof row.id !== "string" || !row.id || typeof row.question !== "string" || !row.question.trim()
+		|| !STATES.includes(row.state as InquiryState) || typeof row.opened_at !== "number") return null;
+	const text = (field: unknown) => typeof field === "string" && field ? field : null;
+	const time = (field: unknown) => typeof field === "number" && Number.isFinite(field) ? field : null;
+	return {
+		id: row.id, question: row.question, why: text(row.why), state: row.state as InquiryState, answer: text(row.answer),
+		opened_at: row.opened_at, closed_at: time(row.closed_at), ...(time(row.closed_seq) !== null ? { closed_seq: row.closed_seq as number } : {}),
+	};
 }
 
 /** The caller holds capture.lock. */
@@ -88,10 +105,15 @@ function prune(dir: string, keep: string): void {
 	}
 }
 
+/** One line of at most `max` code points: a cut never splits a surrogate pair. */
 function gist(value: unknown, max: number): string {
 	const one = String(value ?? "").replace(/\s+/g, " ").trim();
-	return one.length > max ? `${one.slice(0, max - 1)}…` : one;
+	const chars = Array.from(one);
+	return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : one;
 }
+/** Text the model wrote cannot open or close the board block it is shown in. */
+const BOARD_TAG = /<\s*\/?\s*loom\.system\.board\s*>/gi;
+function shown(value: unknown, max: number): string { return gist(String(value ?? "").replace(BOARD_TAG, "[loom.system.board]"), max); }
 
 export function openInquiry(home: string, session: string, question: string, why?: string): Inquiry {
 	const text = gist(question, QUESTION_MAX);
@@ -124,27 +146,32 @@ export function openInquiries(board: Board): Inquiry[] { return board.inquiries.
 // prompt and immediately from the user-message position; after the user message
 // 88%, before it 50%. UserPromptSubmit's additionalContext is the winning position.
 export const OPEN_TRIGGER = "About to grep or read around to settle something? Open it first: inquiry_open(\"...\") — then dig, and inquiry_close it yourself the moment you know.";
-export const CLOSE_GUIDANCE = "Answered one of these? Close it now with inquiry_close(id, answer); one you could not settle closes with status \"abandoned\" and what you ruled out. Do not carry an answered question into another turn.";
+export const CLOSE_GUIDANCE = "Answered one of these? Close it now with inquiry_close(id, answer, receipt); one you could not settle closes with status \"abandoned\" and what you ruled out. Do not carry an answered question into another turn.";
+/** On a turn without a receipt the board tools refuse, so the board asks for nothing. */
+export const NO_RECEIPT = "No Loom receipt this turn, so the board tools are unavailable; close answered ones on the next turn that has one.";
 
 /** Pure: the same board renders the same bytes. Null when there is nothing to say.
- * The whole block, tags and notices included, stays within BUDGET_CHARS. */
-export function renderBoardBlock(board: Board): string | null {
+ * The whole block, tags and notices included, stays within BUDGET_CHARS. Without a
+ * receipt on the turn the tools cannot be called: open questions are still shown,
+ * with no request to call them. */
+export function renderBoardBlock(board: Board, opts: { receipt: boolean } = { receipt: true }): string | null {
 	const open = openInquiries(board);
 	// Nudge to open only once the session has worked with files and nothing is open:
 	// asking again on top of a waiting question, or in a session that reads nothing, is noise.
-	if (open.length === 0) return board.touched ? [BOARD_TAG_OPEN, OPEN_TRIGGER, BOARD_TAG_CLOSE].join("\n") : null;
+	if (open.length === 0) return board.touched && opts.receipt ? [BOARD_TAG_OPEN, OPEN_TRIGGER, BOARD_TAG_CLOSE].join("\n") : null;
+	const guidance = opts.receipt ? CLOSE_GUIDANCE : NO_RECEIPT;
 	const header = `open inquiries (${open.length})`;
 	const more = (dropped: number) => `    (+${dropped} more — inquiry_list)`;
-	const fixed = [BOARD_TAG_OPEN, header, CLOSE_GUIDANCE, more(open.length), BOARD_TAG_CLOSE];
+	const fixed = [BOARD_TAG_OPEN, header, guidance, more(open.length), BOARD_TAG_CLOSE];
 	let room = BUDGET_CHARS - fixed.reduce((n, line) => n + line.length + 1, 0);
 	const rows: string[] = [];
 	for (const item of open) {
-		const line = `    ${item.id} ${gist(item.question, LINE_MAX)}${item.why ? ` — ${gist(item.why, 60)}` : ""}`;
+		const line = `    ${shown(item.id, 16)} ${shown(item.question, LINE_MAX)}${item.why ? ` — ${shown(item.why, 60)}` : ""}`;
 		if (line.length + 1 > room) break;
 		rows.push(line); room -= line.length + 1;
 	}
 	const dropped = open.length - rows.length;
-	return [BOARD_TAG_OPEN, header, ...rows, ...(dropped ? [more(dropped)] : []), CLOSE_GUIDANCE, BOARD_TAG_CLOSE].join("\n");
+	return [BOARD_TAG_OPEN, header, ...rows, ...(dropped ? [more(dropped)] : []), guidance, BOARD_TAG_CLOSE].join("\n");
 }
 
 // ── Hook ───────────────────────────────────────────────────────────────────────
@@ -153,8 +180,9 @@ const FILE_TOOLS = new Set(["Read", "Edit", "Write", "MultiEdit", "NotebookEdit"
 	"read", "edit", "write", "str_replace", "create", "grep", "glob", "apply_patch"]);
 
 /** Runs inside capture.lock and touches the board file only; it never blocks a
- * turn. Returns the prompt's board block, if any. */
-export function boardHook(home: string, input: JsonRecord): string | undefined {
+ * turn. Returns the board to show with the prompt; it is rendered once the turn's
+ * receipt is known. */
+export function boardHook(home: string, input: JsonRecord): Board | undefined {
 	const event = String(input.hook_event_name ?? "");
 	const session = String(input.session_id ?? "");
 	if (!session) return undefined;
@@ -171,14 +199,15 @@ export function boardHook(home: string, input: JsonRecord): string | undefined {
 			const now = new Date();
 			try { utimesSync(boardPath(home, session), now, now); } catch { /* removed meanwhile */ }
 		}
-		return renderBoardBlock(board) ?? undefined;
+		return board;
 	}
 	return undefined;
 }
 
 /** Appends the board block to a hook reply's additionalContext, after the recall
  * cards: recency within the context is the position that fired best in Loom CLI. */
-export function withBoard(output: JsonRecord, block: string | undefined, event: string): JsonRecord {
+export function withBoard(output: JsonRecord, board: Board | undefined, event: string, receipt: boolean): JsonRecord {
+	const block = board ? renderBoardBlock(board, { receipt }) : null;
 	if (!block) return output;
 	const existing = (output.hookSpecificOutput as JsonRecord | undefined)?.additionalContext;
 	const additionalContext = typeof existing === "string" && existing ? `${existing}\n${block}` : block;

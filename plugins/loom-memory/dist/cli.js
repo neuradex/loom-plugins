@@ -101,7 +101,7 @@ var require_visit = __commonJS({
   "node_modules/yaml/dist/visit.js"(exports) {
     "use strict";
     var identity = require_identity();
-    var BREAK = /* @__PURE__ */ Symbol("break visit");
+    var BREAK2 = /* @__PURE__ */ Symbol("break visit");
     var SKIP = /* @__PURE__ */ Symbol("skip children");
     var REMOVE = /* @__PURE__ */ Symbol("remove node");
     function visit(node, visitor) {
@@ -113,7 +113,7 @@ var require_visit = __commonJS({
       } else
         visit_(null, node, visitor_, Object.freeze([]));
     }
-    visit.BREAK = BREAK;
+    visit.BREAK = BREAK2;
     visit.SKIP = SKIP;
     visit.REMOVE = REMOVE;
     function visit_(key, node, visitor, path) {
@@ -129,8 +129,8 @@ var require_visit = __commonJS({
             const ci = visit_(i, node.items[i], visitor, path);
             if (typeof ci === "number")
               i = ci - 1;
-            else if (ci === BREAK)
-              return BREAK;
+            else if (ci === BREAK2)
+              return BREAK2;
             else if (ci === REMOVE) {
               node.items.splice(i, 1);
               i -= 1;
@@ -139,13 +139,13 @@ var require_visit = __commonJS({
         } else if (identity.isPair(node)) {
           path = Object.freeze(path.concat(node));
           const ck = visit_("key", node.key, visitor, path);
-          if (ck === BREAK)
-            return BREAK;
+          if (ck === BREAK2)
+            return BREAK2;
           else if (ck === REMOVE)
             node.key = null;
           const cv = visit_("value", node.value, visitor, path);
-          if (cv === BREAK)
-            return BREAK;
+          if (cv === BREAK2)
+            return BREAK2;
           else if (cv === REMOVE)
             node.value = null;
         }
@@ -161,7 +161,7 @@ var require_visit = __commonJS({
       } else
         await visitAsync_(null, node, visitor_, Object.freeze([]));
     }
-    visitAsync.BREAK = BREAK;
+    visitAsync.BREAK = BREAK2;
     visitAsync.SKIP = SKIP;
     visitAsync.REMOVE = REMOVE;
     async function visitAsync_(key, node, visitor, path) {
@@ -177,8 +177,8 @@ var require_visit = __commonJS({
             const ci = await visitAsync_(i, node.items[i], visitor, path);
             if (typeof ci === "number")
               i = ci - 1;
-            else if (ci === BREAK)
-              return BREAK;
+            else if (ci === BREAK2)
+              return BREAK2;
             else if (ci === REMOVE) {
               node.items.splice(i, 1);
               i -= 1;
@@ -187,13 +187,13 @@ var require_visit = __commonJS({
         } else if (identity.isPair(node)) {
           path = Object.freeze(path.concat(node));
           const ck = await visitAsync_("key", node.key, visitor, path);
-          if (ck === BREAK)
-            return BREAK;
+          if (ck === BREAK2)
+            return BREAK2;
           else if (ck === REMOVE)
             node.key = null;
           const cv = await visitAsync_("value", node.value, visitor, path);
-          if (cv === BREAK)
-            return BREAK;
+          if (cv === BREAK2)
+            return BREAK2;
           else if (cv === REMOVE)
             node.value = null;
         }
@@ -5566,7 +5566,7 @@ var require_cst_stringify = __commonJS({
 var require_cst_visit = __commonJS({
   "node_modules/yaml/dist/parse/cst-visit.js"(exports) {
     "use strict";
-    var BREAK = /* @__PURE__ */ Symbol("break visit");
+    var BREAK2 = /* @__PURE__ */ Symbol("break visit");
     var SKIP = /* @__PURE__ */ Symbol("skip children");
     var REMOVE = /* @__PURE__ */ Symbol("remove item");
     function visit(cst, visitor) {
@@ -5574,7 +5574,7 @@ var require_cst_visit = __commonJS({
         cst = { start: cst.start, value: cst.value };
       _visit(Object.freeze([]), cst, visitor);
     }
-    visit.BREAK = BREAK;
+    visit.BREAK = BREAK2;
     visit.SKIP = SKIP;
     visit.REMOVE = REMOVE;
     visit.itemAtPath = (cst, path) => {
@@ -5607,8 +5607,8 @@ var require_cst_visit = __commonJS({
             const ci = _visit(Object.freeze(path.concat([[field, i]])), token.items[i], visitor);
             if (typeof ci === "number")
               i = ci - 1;
-            else if (ci === BREAK)
-              return BREAK;
+            else if (ci === BREAK2)
+              return BREAK2;
             else if (ci === REMOVE) {
               token.items.splice(i, 1);
               i -= 1;
@@ -31074,7 +31074,9 @@ var VALUE = "[A-Za-z0-9_.~+/%-]";
 var END = String.raw`(?=$|[\s&"'\\,;)\]}#\x60:|<>!])`;
 var CLOSE = String.raw`(?=\\*["'])`;
 var FIELD_SPACE = 64;
-var QUOTED_FIELD = new RegExp(String.raw`((?:refresh|access)_?token|client_?secret)(\\*["'][ \t]{0,${FIELD_SPACE}}:[ \t]{0,${FIELD_SPACE}}\\*["'])((?:bearer[ \t]{1,8})?)${VALUE}{8,}=*${CLOSE}`, "gi");
+var BREAK = String.raw`(?:(?:\\{1,8}r)?\\{1,8}n|\r?\n)`;
+var GAP = String.raw`[ \t]{0,${FIELD_SPACE}}(?:${BREAK}[ \t]{0,${FIELD_SPACE}}){0,2}`;
+var QUOTED_FIELD = new RegExp(String.raw`((?:refresh|access)_?token|client_?secret)(\\*["']${GAP}:${GAP}\\*["'])((?:bearer[ \t]{1,8})?)${VALUE}{8,}=*${CLOSE}`, "gi");
 var FORM_FIELD = new RegExp(String.raw`((?:refresh|access)_token|client_secret)=(?!=)(${VALUE}{16,}=*)${END}`, "gi");
 var BEARER = new RegExp(String.raw`(authorization\\*["']?[ \t]{0,8}[:=][ \t]{0,8}(?:\\*["'][ \t]{0,8})?bearer[ \t]{1,8})${VALUE}{8,}=*${END}`, "gi");
 var SLASH = String.raw`(?:\\{0,8}(?:\/|(?<=\\)u002[fF])|%2F)`;
@@ -34968,14 +34970,14 @@ function buildRecallBlock(result, options = {}) {
     if (remaining < 100) break;
     const card = compactCandidateLine(line, options.snippetChars);
     if (!card || !allowed2.has(card.ref)) continue;
-    let shown2 = card.line;
-    if (shown2.length + 1 > remaining) {
+    let shown3 = card.line;
+    if (shown3.length + 1 > remaining) {
       if (lines.length) break;
-      shown2 = `${shown2.slice(0, remaining - 2)}\u2026`;
+      shown3 = `${shown3.slice(0, remaining - 2)}\u2026`;
     }
-    lines.push(shown2);
+    lines.push(shown3);
     offered.push(card.ref);
-    remaining -= shown2.length + 1;
+    remaining -= shown3.length + 1;
   }
   return { lines, offered };
 }
@@ -35021,13 +35023,35 @@ function readBoard(home, session) {
   } catch {
     return empty();
   }
+  let parsed;
   try {
-    const parsed = JSON.parse(raw);
-    if (parsed?.version !== 1 || !Array.isArray(parsed.inquiries)) return empty();
-    return { version: 1, next: Number.isSafeInteger(parsed.next) && parsed.next > 0 ? parsed.next : 1, touched: parsed.touched === true, inquiries: parsed.inquiries };
+    parsed = JSON.parse(raw);
   } catch {
     return empty();
   }
+  if (!parsed || typeof parsed !== "object" || parsed.version !== 1 || !Array.isArray(parsed.inquiries)) return empty();
+  const inquiries = parsed.inquiries.map(validInquiry).filter((item) => item !== null);
+  const highest = Math.max(0, ...inquiries.map((item) => Number(/^q(\d+)$/.exec(item.id)?.[1] ?? 0)));
+  const next = Number.isSafeInteger(parsed.next) && parsed.next > highest ? parsed.next : highest + 1;
+  return { version: 1, next, touched: parsed.touched === true, inquiries };
+}
+var STATES = ["open", "resolved", "abandoned"];
+function validInquiry(value2) {
+  if (!value2 || typeof value2 !== "object") return null;
+  const row = value2;
+  if (typeof row.id !== "string" || !row.id || typeof row.question !== "string" || !row.question.trim() || !STATES.includes(row.state) || typeof row.opened_at !== "number") return null;
+  const text = (field) => typeof field === "string" && field ? field : null;
+  const time3 = (field) => typeof field === "number" && Number.isFinite(field) ? field : null;
+  return {
+    id: row.id,
+    question: row.question,
+    why: text(row.why),
+    state: row.state,
+    answer: text(row.answer),
+    opened_at: row.opened_at,
+    closed_at: time3(row.closed_at),
+    ...time3(row.closed_seq) !== null ? { closed_seq: row.closed_seq } : {}
+  };
 }
 function writeBoard(home, session, board) {
   const dir = boardDir(home);
@@ -35069,7 +35093,12 @@ function prune(dir, keep) {
 }
 function gist(value2, max) {
   const one = String(value2 ?? "").replace(/\s+/g, " ").trim();
-  return one.length > max ? `${one.slice(0, max - 1)}\u2026` : one;
+  const chars = Array.from(one);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}\u2026` : one;
+}
+var BOARD_TAG = /<\s*\/?\s*loom\.system\.board\s*>/gi;
+function shown(value2, max) {
+  return gist(String(value2 ?? "").replace(BOARD_TAG, "[loom.system.board]"), max);
 }
 function openInquiry(home, session, question, why) {
   const text = gist(question, QUESTION_MAX);
@@ -35096,23 +35125,25 @@ function openInquiries(board) {
   return board.inquiries.filter((item) => item.state === "open");
 }
 var OPEN_TRIGGER = 'About to grep or read around to settle something? Open it first: inquiry_open("...") \u2014 then dig, and inquiry_close it yourself the moment you know.';
-var CLOSE_GUIDANCE = 'Answered one of these? Close it now with inquiry_close(id, answer); one you could not settle closes with status "abandoned" and what you ruled out. Do not carry an answered question into another turn.';
-function renderBoardBlock(board) {
+var CLOSE_GUIDANCE = 'Answered one of these? Close it now with inquiry_close(id, answer, receipt); one you could not settle closes with status "abandoned" and what you ruled out. Do not carry an answered question into another turn.';
+var NO_RECEIPT = "No Loom receipt this turn, so the board tools are unavailable; close answered ones on the next turn that has one.";
+function renderBoardBlock(board, opts = { receipt: true }) {
   const open3 = openInquiries(board);
-  if (open3.length === 0) return board.touched ? [BOARD_TAG_OPEN, OPEN_TRIGGER, BOARD_TAG_CLOSE].join("\n") : null;
+  if (open3.length === 0) return board.touched && opts.receipt ? [BOARD_TAG_OPEN, OPEN_TRIGGER, BOARD_TAG_CLOSE].join("\n") : null;
+  const guidance = opts.receipt ? CLOSE_GUIDANCE : NO_RECEIPT;
   const header = `open inquiries (${open3.length})`;
   const more = (dropped2) => `    (+${dropped2} more \u2014 inquiry_list)`;
-  const fixed = [BOARD_TAG_OPEN, header, CLOSE_GUIDANCE, more(open3.length), BOARD_TAG_CLOSE];
+  const fixed = [BOARD_TAG_OPEN, header, guidance, more(open3.length), BOARD_TAG_CLOSE];
   let room = BUDGET_CHARS - fixed.reduce((n, line) => n + line.length + 1, 0);
   const rows = [];
   for (const item of open3) {
-    const line = `    ${item.id} ${gist(item.question, LINE_MAX)}${item.why ? ` \u2014 ${gist(item.why, 60)}` : ""}`;
+    const line = `    ${shown(item.id, 16)} ${shown(item.question, LINE_MAX)}${item.why ? ` \u2014 ${shown(item.why, 60)}` : ""}`;
     if (line.length + 1 > room) break;
     rows.push(line);
     room -= line.length + 1;
   }
   const dropped = open3.length - rows.length;
-  return [BOARD_TAG_OPEN, header, ...rows, ...dropped ? [more(dropped)] : [], CLOSE_GUIDANCE, BOARD_TAG_CLOSE].join("\n");
+  return [BOARD_TAG_OPEN, header, ...rows, ...dropped ? [more(dropped)] : [], guidance, BOARD_TAG_CLOSE].join("\n");
 }
 var FILE_TOOLS = /* @__PURE__ */ new Set([
   "Read",
@@ -35149,11 +35180,12 @@ function boardHook(home, input) {
       } catch {
       }
     }
-    return renderBoardBlock(board) ?? void 0;
+    return board;
   }
   return void 0;
 }
-function withBoard(output, block, event) {
+function withBoard(output, board, event, receipt) {
+  const block = board ? renderBoardBlock(board, { receipt }) : null;
   if (!block) return output;
   const existing = output.hookSpecificOutput?.additionalContext;
   const additionalContext = typeof existing === "string" && existing ? `${existing}
@@ -35232,10 +35264,11 @@ function captureHook(store, input) {
   return captureError;
 }
 async function recallHook(store, input, fetcher = fetch, projectFile, captureError, board) {
-  const reply = await recallReply(store, input, fetcher, projectFile, captureError);
-  return withBoard(reply, board, String(input.hook_event_name ?? ""));
+  const turn = {};
+  const reply = await recallReply(store, input, fetcher, projectFile, captureError, turn);
+  return withBoard(reply, board, String(input.hook_event_name ?? ""), turn.receipt !== void 0);
 }
-async function recallReply(store, input, fetcher, projectFile, captureError) {
+async function recallReply(store, input, fetcher, projectFile, captureError, turn) {
   const event = String(input.hook_event_name ?? "");
   const session = String(input.session_id ?? "");
   if (!session) return {};
@@ -35266,6 +35299,7 @@ async function recallReply(store, input, fetcher, projectFile, captureError) {
     store.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,?,?)").run(receipt, session, prompt.slice(0, 4e3), JSON.stringify(offered));
     store.set(`recallSession:${receipt}`, remoteSession);
     recordRecall(store);
+    turn.receipt = receipt;
     const context = `${USAGE_GUIDANCE}
 Receipt: ${receipt}
 ${lines.length ? lines.join("\n") : "No memories were offered on this turn."}`;
@@ -44162,9 +44196,7 @@ function active(store, id) {
   return receipt;
 }
 function boardSession(store, receipt) {
-  const row = store.db.prepare("SELECT session FROM receipts WHERE id=?").get(receipt);
-  if (!row) throw new Error("This Loom receipt was not found. Use the receipt from the current turn's Loom context.");
-  return row.session;
+  return active(store, receipt).session;
 }
 var boardReceipt = external_exports.string().uuid().describe("Receipt from the current turn's Loom context. Without one (recall off or unavailable this turn) the board cannot tell which session it belongs to.");
 function expose(store, id, refs) {
@@ -44897,11 +44929,11 @@ function shellQuote(value2) {
   return `'${value2.replace(/'/g, `'\\''`)}'`;
 }
 var LINK_SHAPE = /^http:\/\/127\.0\.0\.1:(\d{4,5})\/login\/[A-Za-z0-9_-]{32,64}$/;
-function shown(link) {
+function shown2(link) {
   return link && LINK_SHAPE.test(link.url) && link.url.match(LINK_SHAPE)[1] === String(link.port) ? link : void 0;
 }
 function loginGuidance(given, cliPath, requestReady = true) {
-  const link = shown(given);
+  const link = shown2(given);
   if (!link) {
     return "Loom memory is not signed in, so automatic capture and recall are off. A login link could not be prepared right now (read memory_status to try again). Meanwhile the person can sign in through the host: open /mcp, choose the remote Loom server (plugin:loom-memory:loom), Authenticate, then " + (requestReady ? "call its connect_collector with memory_status's request and pass the encrypted result to the local complete_connection." : "call its connect_collector only once memory_status returns a request (none could be prepared now; request_error says why), and pass the encrypted result to the local complete_connection.");
   }
@@ -44909,7 +44941,7 @@ function loginGuidance(given, cliPath, requestReady = true) {
   const cli = cliPath ? `node ${shellQuote(cliPath)} login` : "the plugin's `node dist/cli.js login`";
   return `Loom memory is not signed in, so automatic capture and recall are off. Give the person this link to open in a browser on this machine: ${link.url} \u2014 after they sign in, capture and recall start by themselves; there is no /mcp step, restart or tool call to make. Do not open or fetch the link yourself: it only works as the person's own browser visit. If their browser is on another machine, they forward the port first (ssh -L ${port}:127.0.0.1:${port} <this host>) and open the same link there. Without port forwarding, the person runs ${cli} in a terminal on this host: it prints a direct link and the port its sign-in returns to (usually ${port}, but the command's own output is what counts). After signing in through that link, the page at http://127.0.0.1:<that port>${CALLBACK_PATH}?\u2026 fails to load; its full address, pasted within ${CODE_TTL_TEXT}, goes unchanged to the local complete_connection as callback_url (or to the command it printed).`;
 }
-var loginLine = (link) => shown(link) ? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent). If /mcp says the \`loom\` server needs authentication, that is a separate optional connection: this sign-in alone turns on capture and recall.` : "Loom memory is off until you sign in: ask the agent for a login link.";
+var loginLine = (link) => shown2(link) ? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent). If /mcp says the \`loom\` server needs authentication, that is a separate optional connection: this sign-in alone turns on capture and recall.` : "Loom memory is off until you sign in: ask the agent for a login link.";
 
 // plugins/loom-memory/src/agent/runtime.ts
 var HEARTBEAT_LOCK_WAIT_MS = 2e3;

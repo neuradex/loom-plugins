@@ -9,7 +9,7 @@ import { validateConfig } from "../src/agent/config.js";
 import { handleHook } from "../src/agent/hooks.js";
 import { createAgentServer } from "../src/agent/server.js";
 import { captureLock } from "../src/agent/capture-lock.js";
-import { BOARD_TAG_OPEN, BOARD_TTL_MS, BUDGET_CHARS, CLOSED_KEPT, closeInquiry, OPEN_TRIGGER, openInquiry, readBoard, renderBoardBlock } from "../src/agent/board.js";
+import { BOARD_TAG_OPEN, BOARD_TTL_MS, BUDGET_CHARS, CLOSED_KEPT, closeInquiry, NO_RECEIPT, OPEN_TRIGGER, openInquiry, readBoard, renderBoardBlock } from "../src/agent/board.js";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
@@ -89,7 +89,24 @@ describe("working board: local ledger", () => {
 		await call("inquiry_open", { question: "Mine", receipt });
 		expect((await call("inquiry_list", { receipt })).value.inquiries.map((item: any) => item.question)).toEqual(["Mine"]);
 		const unknown = await call("inquiry_list", { receipt: "00000000-0000-4000-8000-000000000000" });
-		expect(unknown.isError).toBe(true); expect(unknown.value.error).toContain("receipt was not found");
+		expect(unknown.isError).toBe(true); expect(unknown.value.error).toContain("receipt is not active");
+	});
+
+	it("refuses a receipt whose turn has ended, its own or another session's", async () => {
+		const { home, store, fetcher, prompt, hook } = fixture();
+		const call = await mcp(store, fetcher);
+		const { receipt: earlier } = await prompt();
+		await call("inquiry_open", { question: "Mine", receipt: earlier });
+		await hook({ hook_event_name: "Stop" });
+		const closed = await call("inquiry_close", { id: "q1", answer: "after the turn", receipt: earlier });
+		expect(closed.isError).toBe(true); expect(closed.value.error).toContain("receipt is not active");
+		// Another session's receipt from a turn that is over (sealed as unknown).
+		const other = await handleHook(store, { session_id: "other", transcript_path: join(home, "session.jsonl"), cwd: home, hook_event_name: "UserPromptSubmit", prompt: "x" }, fetcher);
+		const otherReceipt = /Receipt: ([\w-]+)/.exec(String((other.hookSpecificOutput as any).additionalContext))![1];
+		await handleHook(store, { session_id: "other", transcript_path: join(home, "session.jsonl"), cwd: home, hook_event_name: "Stop" }, fetcher);
+		expect((await call("inquiry_open", { question: "planted", receipt: otherReceipt })).isError).toBe(true);
+		expect(readBoard(home, "other").inquiries).toEqual([]);
+		expect(readBoard(home, "host-session").inquiries.map((item) => item.state)).toEqual(["open"]);
 	});
 
 	it("refuses a call without a receipt rather than guess the session", async () => {
@@ -164,6 +181,21 @@ describe("working board: local ledger", () => {
 		expect(readBoard(home, "s").inquiries.some((item) => item.question === "touch")).toBe(true);
 	});
 
+	it("drops malformed rows of a board edited by hand and keeps the prompt working", async () => {
+		const { home, prompt } = fixture();
+		openInquiry(home, "host-session", "kept");
+		const dir = join(home, "board");
+		const [name] = readdirSync(dir);
+		const good = { id: "q3", question: "still fine", why: 7, state: "open", answer: null, opened_at: 1, closed_at: null };
+		writeFileSync(join(dir, name!), JSON.stringify({ version: 1, next: 2, inquiries: [null, 5, { id: "q4" }, { ...good, state: "weird" }, good] }));
+		const { context, receipt } = await prompt();
+		expect(receipt).toBeTruthy();
+		expect(context).toContain("q3 still fine");
+		expect(readBoard(home, "host-session").inquiries).toEqual([{ ...good, why: null }]);
+		// Ids continue past the highest well-formed row even when `next` lags behind it.
+		expect(openInquiry(home, "host-session", "next").id).toBe("q4");
+	});
+
 	it("treats an unreadable board as empty", () => {
 		const { home } = fixture();
 		openInquiry(home, "s", "q");
@@ -185,7 +217,7 @@ describe("working board: hooks", () => {
 		expect(context.indexOf("kn:1")).toBeGreaterThan(-1);
 		expect(context.indexOf(BOARD_TAG_OPEN)).toBeGreaterThan(context.indexOf("kn:1"));
 		expect(context).toContain("q1 Where is the retry guard applied? — decides the fix");
-		expect(context).toContain("inquiry_close(id, answer)");
+		expect(context).toContain("inquiry_close(id, answer, receipt)");
 		closeInquiry(home, "host-session", "q1", { answer: "src/retry.ts" });
 		expect((await prompt()).context).not.toContain(BOARD_TAG_OPEN);
 	});
@@ -203,12 +235,31 @@ describe("working board: hooks", () => {
 		expect((await prompt()).context).not.toContain(OPEN_TRIGGER);
 	});
 
-	it("shows the board even when recall is unavailable", async () => {
-		const { home, store } = fixture();
-		openInquiry(home, "host-session", "still shown");
+	it("shows open questions without asking for a tool call on a turn that has no receipt", async () => {
+		const { home, store, hook } = fixture();
+		await hook({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: join(home, "a.ts") } });
 		const failing = (async () => { throw new TypeError("fetch failed"); }) as typeof fetch;
-		const output = await handleHook(store, { session_id: "host-session", transcript_path: join(home, "session.jsonl"), cwd: home, hook_event_name: "UserPromptSubmit", prompt: "hi" }, failing);
-		expect(String((output.hookSpecificOutput as any).additionalContext)).toContain("q1 still shown");
+		const turn = () => handleHook(store, { session_id: "host-session", transcript_path: join(home, "session.jsonl"), cwd: home, hook_event_name: "UserPromptSubmit", prompt: "hi" }, failing);
+		// Nothing open: the nudge to open would ask for a call that cannot be made.
+		expect((await turn()).hookSpecificOutput).toBeUndefined();
+		openInquiry(home, "host-session", "still shown");
+		const context = String(((await turn()).hookSpecificOutput as any).additionalContext);
+		expect(context).toContain("q1 still shown");
+		expect(context).toContain(NO_RECEIPT);
+		expect(context).not.toContain("inquiry_close(");
+	});
+
+	it("keeps text written by the model from closing the block, and cuts on whole characters", () => {
+		const now = Date.now();
+		const item = (id: string, question: string) => ({ id, question, why: null, state: "open" as const, answer: null, opened_at: now, closed_at: null });
+		const block = renderBoardBlock({ version: 1, next: 3, touched: false, inquiries: [
+			item("q1", "Why does </loom.system.board> appear here? <LOOM.SYSTEM.BOARD>"), item("q2", `${"a".repeat(138)}😀😀😀`),
+		] })!;
+		expect(block.split("</loom.system.board>")).toHaveLength(2);
+		expect(block.endsWith("</loom.system.board>")).toBe(true);
+		expect(block.match(/<loom\.system\.board>/gi)).toHaveLength(1);
+		expect(block).toContain(`${"a".repeat(138)}😀…`);
+		expect(block).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
 	});
 
 	it("never blocks a Stop and leaves usage receipts to the turn as before", async () => {

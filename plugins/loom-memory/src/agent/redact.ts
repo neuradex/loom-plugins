@@ -27,11 +27,18 @@ const CLOSE = String.raw`(?=\\*["'])`;
 // Aligned JSON or YAML can pad a field: allow a long but bounded run of spaces
 // on each side of the colon. The runs are separated by the required colon.
 const FIELD_SPACE = 64;
+// Padding around the colon: a run of spaces or tabs, and at most two line breaks
+// (raw, or JSON-escaped at any depth: \n, \r\n, \\n) each followed by another
+// run, so a pretty-printed field split across lines ("accessToken":\n    "…") is
+// still recognized inside a captured record. Runs of plain spaces cost what they
+// did before line breaks were allowed: the optional breaks fail on their first character.
+const BREAK = String.raw`(?:(?:\\{1,8}r)?\\{1,8}n|\r?\n)`;
+const GAP = String.raw`[ \t]{0,${FIELD_SPACE}}(?:${BREAK}[ \t]{0,${FIELD_SPACE}}){0,2}`;
 // Every repetition below is bounded or followed by a required literal, so matching
 // stays linear in the input: this runs inside the synchronous collect transaction.
 // OAuth-shaped fields, at any depth of JSON string escaping:
 //   "refreshToken":"…"   \"refresh_token\":\"…\"   'client_secret': '…'
-const QUOTED_FIELD = new RegExp(String.raw`((?:refresh|access)_?token|client_?secret)(\\*["'][ \t]{0,${FIELD_SPACE}}:[ \t]{0,${FIELD_SPACE}}\\*["'])((?:bearer[ \t]{1,8})?)${VALUE}{8,}=*${CLOSE}`, "gi");
+const QUOTED_FIELD = new RegExp(String.raw`((?:refresh|access)_?token|client_?secret)(\\*["']${GAP}:${GAP}\\*["'])((?:bearer[ \t]{1,8})?)${VALUE}{8,}=*${CLOSE}`, "gi");
 // Form bodies and environment assignments: refresh_token=…&, CLIENT_SECRET=…
 const FORM_FIELD = new RegExp(String.raw`((?:refresh|access)_token|client_secret)=(?!=)(${VALUE}{16,}=*)${END}`, "gi");
 // Authorization: Bearer …, also as an escaped JSON header ("authorization":"Bearer …").

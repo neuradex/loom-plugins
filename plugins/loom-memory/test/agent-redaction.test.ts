@@ -125,6 +125,18 @@ describe("Redactor", () => {
 		expect(plain.text(`"refreshToken":${far}"${other}"`)).toBe(`"refreshToken":${far}"${other}"`);
 	});
 
+	it("redacts a field split across lines, raw and inside a captured JSON record", () => {
+		const other = synthetic("other"); const plain = new Redactor([]);
+		expect(plain.text(`{\n  "accessToken":\n    "${other}"\n}`)).toBe(`{\n  "accessToken":\n    "${REDACTED}"\n}`);
+		expect(plain.text(`"refreshToken"\r\n: "${other}"`)).toBe(`"refreshToken"\r\n: "${REDACTED}"`);
+		const printed = JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", content: `{\n  "oauth": {\n    "refreshToken":\n      "${other}"\n  }\n}` }] } });
+		const scrubbed = plain.json(printed);
+		expect(scrubbed).not.toContain(other);
+		expect(() => JSON.parse(scrubbed)).not.toThrow();
+		const twice = JSON.stringify(printed);
+		expect(plain.text(twice)).not.toContain(other);
+	});
+
 	it("leaves placeholder and prose values of OAuth fields alone", () => {
 		const plain = new Redactor([]);
 		for (const text of ['"refresh_token": "string"', "{'client_secret': 'see docs for value'}", '"has_access_token": "yes"',
@@ -145,6 +157,7 @@ describe("Redactor", () => {
 			`"refreshToken"${" ".repeat(64)}:${" ".repeat(64)}`.repeat(5_000),
 			`${"`refresh_token=".repeat(20_000)}${"a".repeat(100_000)}é`,
 			`authorization:${" ".repeat(8)}"${" ".repeat(8)}`.repeat(20_000),
+			`"refreshToken"${`${" ".repeat(64)}\\\\\\\\r\\\\\\\\n`.repeat(3)}:${`${" ".repeat(64)}\n`.repeat(3)}`.repeat(1_000),
 		];
 		for (const input of inputs) {
 			const started = performance.now(); redactor.json(JSON.stringify({ content: input })); redactor.text(input);
@@ -182,6 +195,17 @@ describe("capture scrubs the plugin's own credentials before queueing", () => {
 		expect(episodes[0].metadata.input.description).toBe(`print ${REDACTED}`);
 		const result = JSON.parse(episodes[1].content);
 		expect(JSON.parse(result.message.content[0].content)).toEqual({ token: REDACTED, oauth: { refreshToken: REDACTED, expiresAt: 1 } });
+	});
+
+	it("scrubs an unknown credential printed across lines before it reaches the outbox", async () => {
+		const { store, path, source } = await fixture();
+		const other = synthetic("dummy");
+		const printed = `{\n  "oauth": {\n    "refreshToken":\n      "${other}",\n    "accessToken"\r\n      : "${other}"\n  }\n}`;
+		writeFileSync(path, JSON.stringify({ type: "user", uuid: "u9", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t9", content: printed }] } }) + "\n");
+		expect(collect(store, source.id)).toBe(1);
+		const bodies = store.db.prepare("SELECT body FROM outbox").all().map((row) => String(row.body)).join("\n");
+		expect(bodies).not.toContain(other);
+		expect(bodies).toContain(REDACTED);
 	});
 
 	it("does not let a credential straddle two parts of a split record", async () => {
