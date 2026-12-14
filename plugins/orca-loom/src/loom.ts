@@ -87,7 +87,8 @@ export interface Enrollment {
   userId: string | null
   /** Origin of the validated API URL; null when config.json has none loom-memory accepts. */
   apiOrigin: string | null
-  /** The installation-wide graph (rare; normally .loom.yml decides). */
+  /** The installation-wide graph as it may be shown (rare; normally .loom.yml decides): null
+   * when it could be a credential. The real one, for routing, is `Secret.graph`. */
   graph: string | null
   /** When the access token stops working; loom-memory renews it on its next call. */
   tokenExpiresAt: number | null
@@ -98,45 +99,72 @@ export interface Secret {
   token: string
   url: string
   userId: string | null
+  /** The installation graph exactly as config.json holds it: what loom-memory routes by. */
+  graph: string | null
 }
 
-export function readEnrollment(home: string, now = Date.now()): { enrollment: Enrollment; secret: Secret | null } {
+/** Whether `text` could reveal one of `credentials`: it contains one, or is a slice of at least
+ * 8 characters of one, ignoring case (a hostname or a slug may be lowercased). */
+export function exposes(text: string, credentials: readonly string[]): boolean {
+  const t = text.toLowerCase()
+  for (const credential of credentials) {
+    const c = credential.toLowerCase()
+    if (!c) continue
+    if (t.includes(c) || (t.length >= 8 && c.includes(t))) return true
+  }
+  return false
+}
+
+/** Every credential string in a parsed config.json, accepted or not: the access token and the
+ * refresh token. Used only to hide text that could reveal them; never sent or shown. */
+function credentialsOf(config: Record<string, unknown>): string[] {
+  const oauth = isRecord(config.oauth) ? config.oauth : {}
+  return [config.token, oauth.refreshToken].filter((v): v is string => typeof v === 'string' && v.length > 0)
+}
+
+export function readEnrollment(
+  home: string,
+  now = Date.now()
+): { enrollment: Enrollment; secret: Secret | null; credentials: string[] } {
   const empty: Enrollment = { connection: 'not_connected', userId: null, apiOrigin: null, graph: null, tokenExpiresAt: null }
   let value: unknown
   try {
     value = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'))
   } catch (error) {
     const missing = (error as NodeJS.ErrnoException).code === 'ENOENT'
-    return { enrollment: { ...empty, connection: missing ? 'not_connected' : 'config_error' }, secret: null }
+    return { enrollment: { ...empty, connection: missing ? 'not_connected' : 'config_error' }, secret: null, credentials: [] }
   }
   const config = isRecord(value) ? value : {}
   const oauth = isRecord(config.oauth) ? config.oauth : null
   const token = typeof config.token === 'string' && config.token ? config.token : null
   const url = validApiUrl(config.url ?? DEFAULT_API_URL)
   const userId = typeof config.userId === 'string' ? config.userId : null
-  // What reaches the panel from a config loom-memory may refuse: a userId only when it is a
-  // UUID other than the token (a broken config can hold the token in any field).
-  const publicUserId = userId && UUID.test(userId) && userId !== token ? userId : null
+  const credentials = credentialsOf(config)
+  // What reaches the panel, from any config (a refused one can hold a token in any field): a
+  // userId only when it is a UUID that reveals no credential, in any case; an origin likewise.
+  const publicUserId = userId && UUID.test(userId) && !exposes(userId, credentials) ? userId : null
+  const origin = url ? new URL(url).origin : null
   const enrollment: Enrollment = {
     connection: 'config_error',
     userId: publicUserId,
-    apiOrigin: url ? new URL(url).origin : null,
+    apiOrigin: origin && !exposes(origin, credentials) ? origin : null,
     graph: null,
     tokenExpiresAt: oauth && typeof oauth.expiresAt === 'number' ? oauth.expiresAt : null
   }
   // loom-memory refuses this config (validateConfig), so it captures nothing and so do we.
-  if (!token || !url || !acceptedConfig(value)) return { enrollment, secret: null }
-  // The installation graph is shown (panel, status bar), so only from a config loom-memory
-  // accepts, and never when it holds the token.
-  if (typeof config.graph === 'string' && config.graph && !config.graph.includes(token)) enrollment.graph = config.graph
+  if (!token || !url || !acceptedConfig(value)) return { enrollment, secret: null, credentials }
+  // Routing uses the graph as written; the panel and status bar get it only when it reveals no
+  // credential (the access token in any case, a slice of it, or the refresh token).
+  const graph = typeof config.graph === 'string' && config.graph ? config.graph : null
+  if (graph && !exposes(graph, credentials)) enrollment.graph = graph
   if (oauth?.needsReconnect === true) enrollment.connection = 'reconnect_needed'
   else if (enrollment.tokenExpiresAt !== null && enrollment.tokenExpiresAt <= now) enrollment.connection = 'expired'
   else enrollment.connection = 'connected'
-  return { enrollment, secret: { token, url, userId } }
+  return { enrollment, secret: { token, url, userId, graph }, credentials }
 }
 
 /** loom-memory's accountKey(): the queue directory of one account and graph. */
-export function accountKey(secret: Secret, graph: string | null): string {
+export function accountKey(secret: Pick<Secret, 'token' | 'url' | 'userId'>, graph: string | null): string {
   const owner = secret.userId ? `user:${secret.userId}` : secret.token
   return createHash('sha256')
     .update(JSON.stringify([secret.url, graph ?? '', owner]))
@@ -144,12 +172,13 @@ export function accountKey(secret: Secret, graph: string | null): string {
 }
 
 /** Text from a Loom answer, or null when it is not safe to show: not a one-line string of at
- * most `max` characters, or it could be a credential (the token itself, a bearer, a JWT). */
-export function safeText(value: unknown, secret: Secret | null, max = 200): string | null {
+ * most `max` characters, or it could be a credential (see exposes; a bearer, a JWT). */
+export function safeText(value: unknown, credentials: Secret | readonly string[] | null, max = 200): string | null {
   if (typeof value !== 'string') return null
   const text = value.trim()
   if (!text || text.length > max || /[\u0000-\u001f\u007f\u2028\u2029]/.test(text)) return null
-  if (secret && (text.includes(secret.token) || (secret.token.length >= 16 && secret.token.includes(text) && text.length >= 16))) return null
+  const known = credentials === null ? [] : Array.isArray(credentials) ? credentials : [(credentials as Secret).token]
+  if (exposes(text, known)) return null
   if (/bearer\s/i.test(text) || /eyJ[\w-]{4,}\.[\w-]{4,}/.test(text)) return null
   return text
 }
@@ -354,7 +383,11 @@ export class GraphsError extends Error {
 
 /** list_graphs through Loom's public MCP endpoint, as loom-memory's graphs.ts does. Never
  * refreshes the token: a refresh rotates the refresh token, which only loom-memory may do. */
-export async function fetchGraphs(secret: Secret, fetcher: typeof fetch = fetch): Promise<Graphs> {
+export async function fetchGraphs(
+  secret: Secret,
+  fetcher: typeof fetch = fetch,
+  credentials: readonly string[] = [secret.token]
+): Promise<Graphs> {
   let response: Response
   try {
     response = await fetcher(`${secret.url}/mcp`, {
@@ -392,12 +425,12 @@ export async function fetchGraphs(secret: Secret, fetcher: typeof fetch = fetch)
     if (!item || typeof item !== 'object') continue
     const g = item as Record<string, unknown>
     if (g.kind === 'personal') {
-      accountName = safeText(g.name, secret, 254)
+      accountName = safeText(g.name, credentials, 254)
       graphs.push({ slug: null, label: 'Personal', isOrgDefault: false })
-    } else if (typeof g.slug === 'string' && GRAPH_SLUG.test(g.slug) && safeText(g.slug, secret, 101) === g.slug) {
+    } else if (typeof g.slug === 'string' && GRAPH_SLUG.test(g.slug) && safeText(g.slug, credentials, 101) === g.slug) {
       // A slug is shown, stored and put into agents' environments, so one that could be the
       // credential (a legacy bearer can look like a slug) is dropped like any other such text.
-      const label = safeText(g.label, secret) ?? safeText(g.name, secret) ?? g.slug
+      const label = safeText(g.label, credentials) ?? safeText(g.name, credentials) ?? g.slug
       graphs.push({ slug: g.slug, label, isOrgDefault: g.isOrgDefault === true })
     }
   }

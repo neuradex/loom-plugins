@@ -12,7 +12,11 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
   under exactly its id (Orca 1.4.302 lists a folder workspace as `folder:<id>`, the id
   readContext and launches give it). A truncated list, two rows with that id, or a `folder:` id
   on a non-folder row leave it unknown: no other row is borrowed by name, bare id or suffix.
-  A pick is stored under that listed id only, and clearing it removes it.
+  A raw worktree id `<repo>::<path>` (what a launch carries) resolves only through its own
+  `identity:` row: the one row on any host at that path, an identity-keyed worktree whose id
+  no other row shares. It may be on SSH or a WSL path (then it is shown as not readable from
+  here). A pick is stored only under an id `workspace.list` returned, clearing it removes it,
+  and a launch reads only the pick under its resolved row's id.
 - **Last upload, any graph** is the newest upload across the graphs loom-memory drains for
   this account, the same whichever workspace is shown, and "unknown" if any of those stores
   could not be read.
@@ -24,7 +28,11 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
   read-only), and asks Loom for `list_graphs` with loom-memory's access token, only at a URL
   loom-memory itself accepts. The token stays in the worker's memory: it is never returned to
   the panel, stored, logged or put into an error, and text from Loom's answers is shown only
-  when it cannot be a credential. An expired token is not refreshed here (only loom-memory
+  when it cannot be a credential. Nothing shown (account id, API origin, `.loom.yml` or
+  installation graph, graph slugs, picks) may contain the access or refresh token in any
+  case, or be a slice of 8 or more characters of one: such a value is hidden, and a hidden
+  installation graph still routes the queue. The graph list is cached per token, so a rotated
+  token is checked against a fresh list. An expired token is not refreshed here (only loom-memory
   rotates it); the panel says it has expired.
 - **Graph pick** (setting `graphMode`):
   - `env` (default): an `agent.launch.before` hook starts new agents in that workspace with

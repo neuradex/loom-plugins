@@ -1,5 +1,6 @@
 // Runs src/worker.ts's activate(orca) over a mock host, against a throwaway loom-memory home.
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { addStore, FAKE_REFRESH, FAKE_TOKEN, fakeLoom, makeHome, USER_ID, writeConfig, type Seen } from './fixtures/home.ts'
@@ -417,10 +418,11 @@ test('identity-keyed: a truncated list leaves the launch unchanged (codex 3.4)',
   assert.deepEqual(await launchEnv(worker!, `repo-1::${workspace}`), {})
 })
 
-test('identity-keyed: the same path on another host leaves the launch unchanged (codex 3.4)', async () => {
-  // The launch's own row is not listed; another host's row has the same checkout path.
+test('identity-keyed: the same path on two hosts leaves the launch unchanged (codex 3.4)', async () => {
+  // A raw id names no host: with a row at that path on two hosts, neither is assumed.
   const { workspace } = await pickAs((path) => [
-    { id: 'identity:abc', kind: 'worktree', name: 'web', path, branch: 'main', hostId: 'ssh-1' }
+    { id: 'identity:abc', kind: 'worktree', name: 'web', path, branch: 'main', hostId: 'ssh-1' },
+    { id: 'identity:local', kind: 'worktree', name: 'web', path, branch: 'main', hostId: 'local' }
   ])
   assert.deepEqual(await launchEnv(worker!, `repo-1::${workspace}`), {})
 })
@@ -589,4 +591,113 @@ test('a configured login URL never reaches the panel', async () => {
   await worker.request('loom.status', {})
   assert.ok(!JSON.stringify(worker.posts).includes('evil.test'))
   assert.ok(!JSON.stringify(worker.posts).includes('withloom.ai'))
+})
+
+// --- Review of 535f220 ---
+
+const oauth = () => ({ refreshToken: FAKE_REFRESH, expiresAt: Date.now() + 3_600_000 })
+const identityAt = (path: string, extra: Partial<Row> = {}): Row => ({
+  id: 'identity:abc', kind: 'worktree', name: 'api', path, branch: 'main', hostId: 'local', ...extra
+})
+
+test('raw ids: a folder: id never resolves through launchRow to an identity row', async () => {
+  const { host, workspace } = setup({ rows: (path) => [...folderRows('/folders/notes'), identityAt(path)] })
+  worker = await mountWorker(main, { host })
+  const id = `folder:repo-1::${workspace}`
+  assert.equal((await worker.request('loom.status', { workspaceId: id })).workspace, null)
+  const picked = await worker.request('loom.pickGraph', { workspaceId: id, graph: 'acme', named: true })
+  assert.equal(picked.applied, 'none')
+  assert.deepEqual(host.data().storage, {})
+})
+
+test('raw ids: a row listed under the raw id does not override its identity row', async () => {
+  const { host, workspace } = setup({
+    rows: (path) => [{ id: `repo-1::${path}`, kind: 'worktree', name: 'raw', path: '/elsewhere', branch: 'main', hostId: 'local' }, identityAt(path)]
+  })
+  worker = await mountWorker(main, { host })
+  const status = await worker.request('loom.status', { workspaceId: `repo-1::${workspace}` })
+  assert.equal(status.workspace?.id, 'identity:abc')
+  assert.equal(status.workspace?.path, workspace)
+})
+
+test('raw ids: two rows that share an identity id resolve to neither', async () => {
+  const { host, workspace } = setup({ rows: (path) => [identityAt(path), identityAt('/other/api')] })
+  worker = await mountWorker(main, { host })
+  assert.equal((await worker.request('loom.status', { workspaceId: `repo-1::${workspace}` })).workspace, null)
+  assert.deepEqual(await launchEnv(worker, `repo-1::${workspace}`), {})
+})
+
+test('raw ids: the only identity row resolves on an SSH host and on a WSL path', async () => {
+  const wsl = '\\\\wsl$\\Ubuntu\\home\\me\\api'
+  for (const [path, row] of [
+    ['/home/me/api', identityAt('/home/me/api', { hostId: 'ssh:box' })],
+    [wsl, identityAt(wsl, { hostId: 'local' })]
+  ] as const) {
+    const { host } = setup({ rows: () => [row] })
+    worker = await mountWorker(main, { host })
+    const status = await worker.request('loom.status', { workspaceId: `repo-1::${path}` })
+    assert.equal(status.workspace?.id, 'identity:abc')
+    assert.equal(status.workspace?.local, false)
+    const picked = await worker.request('loom.pickGraph', { workspaceId: `repo-1::${path}`, graph: 'acme', named: true })
+    assert.equal(picked.applied, 'env')
+    assert.deepEqual(Object.keys(host.data().storage), ['pick:identity:abc'])
+    assert.deepEqual(await launchEnv(worker, `repo-1::${path}`), { LOOM_MEMORY_GRAPH: 'acme' })
+    await worker.deactivate()
+    worker = undefined
+  }
+})
+
+test('an unlisted focused workspace cannot keep a pick, and an unlisted launch never uses one', async () => {
+  const account = createHash('sha256').update(JSON.stringify(['loom-orca pick account', 'https://loom.test', USER_ID])).digest('hex')
+  const { host } = setup({
+    focus: 'folder:zzz',
+    displayName: 'notes',
+    rows: folderRows,
+    storage: { 'pick:folder:zzz': { graph: 'acme', account } }
+  })
+  worker = await mountWorker(main, { host })
+  const status = await worker.request('loom.status', { refresh: true })
+  assert.equal(status.workspace?.listed, false)
+  assert.equal(status.picked, null)
+  const picked = await worker.request('loom.pickGraph', { workspaceId: 'folder:zzz', graph: 'acme-research' })
+  assert.equal(picked.applied, 'none')
+  assert.deepEqual(host.data().storage, { 'pick:folder:zzz': { graph: 'acme', account } })
+  assert.deepEqual(await launchEnv(worker, 'folder:zzz'), {}, 'a pick under an id Orca does not list reached a launch')
+})
+
+test('a refused config never shows a token from .loom.yml', async () => {
+  const token = 'fake-project-token-0123'
+  const { home, host } = setup({ loomYml: `graph: ${token}\n` })
+  writeConfig(home, { token, userId: USER_ID, url: 'https://loom.test', unknownKey: true })
+  worker = await mountWorker(main, { host })
+  const status = await worker.request('loom.status', { refresh: true })
+  assert.equal(status.connection, 'config_error')
+  const shown = JSON.stringify([status, worker.posts, host.callsOf('statusBar.update')])
+  assert.ok(!shown.toLowerCase().includes(token), 'the token reached the panel or the status bar')
+})
+
+test('an installation graph that holds the token is hidden, but still routes the queue', async () => {
+  const { home, host } = setup()
+  const graph = `team-${FAKE_TOKEN}`
+  writeConfig(home, { token: FAKE_TOKEN, userId: USER_ID, oauth: oauth(), url: 'https://loom.test', graph })
+  addStore(home, graph, { events: 2, lastSuccess: 8000 })
+  worker = await mountWorker(main, { host })
+  const status = await worker.request('loom.status', { refresh: true })
+  assert.equal(status.destination.known, false)
+  assert.equal(status.queue.events, 2)
+  assert.equal(status.queue.lastUpload, 8000)
+  assert.equal(status.queue.allEvents, 2)
+  assert.ok(!leaks(worker, status))
+})
+
+test('a rotated token never reuses the cached list: a slug equal to the new token is not picked', async () => {
+  const { home, host } = setup()
+  worker = await mountWorker(main, { host })
+  assert.ok((await worker.request('loom.status', { refresh: true })).graphs?.some((g) => g.slug === 'acme'))
+  writeConfig(home, { token: 'acme', userId: USER_ID, oauth: oauth(), url: 'https://loom.test' })
+  const picked = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
+  assert.equal(picked.applied, 'none')
+  assert.deepEqual(host.data().storage, {})
+  assert.ok(!picked.status.graphs?.some((g) => g.slug === 'acme'))
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), {})
 })

@@ -7,7 +7,7 @@ export const SIGNED_OUT: LoomStatus = {
   accountName: null,
   userId: null,
   apiOrigin: null,
-  workspace: { id: 'wt-1', name: 'web', path: '/src/web', hostId: 'local', local: true },
+  workspace: { id: 'wt-1', name: 'web', path: '/src/web', hostId: 'local', local: true, listed: true },
   loomYml: { file: null, graph: null },
   destination: { known: true, graph: null, source: 'installation' },
   picked: null,
@@ -46,7 +46,7 @@ export const EXPIRED: LoomStatus = {
 export const REMOTE: LoomStatus = {
   ...SIGNED_IN,
   seq: 4,
-  workspace: { id: 'identity:r-1', name: 'remote', path: '/home/me/src', hostId: 'runtime:bmax', local: false },
+  workspace: { id: 'identity:r-1', name: 'remote', path: '/home/me/src', hostId: 'runtime:bmax', local: false, listed: true },
   loomYml: null,
   destination: { known: false, reason: 'This workspace is not on this machine, so its .loom.yml cannot be read from here.' },
   queue: { events: null, allEvents: 7, lastUpload: null, lastUploadAny: 1_700_000_000_000 }

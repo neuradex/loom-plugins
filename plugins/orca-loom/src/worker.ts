@@ -8,6 +8,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { createHash } from 'node:crypto'
 import {
   dataHome,
+  exposes,
   fetchGraphs,
   GRAPH_SLUG,
   GraphsError,
@@ -44,21 +45,23 @@ function accountOf(secret: Secret | null): string | null {
   return createHash('sha256').update(JSON.stringify(['loom-orca pick account', secret.url, secret.userId])).digest('hex')
 }
 
-/** The stored pick, only when it is well formed and was made by `account`. */
-function storedPick(value: unknown, account: string | null): { graph: string | null } | null {
+/** The stored pick, only when it is well formed, was made by `account`, and its graph reveals
+ * none of the current `credentials` (a slug stored before the token changed to it). */
+function storedPick(value: unknown, account: string | null, credentials: readonly string[]): { graph: string | null } | null {
   if (!account || !value || typeof value !== 'object' || !('graph' in value)) return null
   if ((value as { account?: unknown }).account !== account) return null
   const graph = (value as { graph: unknown }).graph
   if (graph === null) return { graph: null }
-  return typeof graph === 'string' && GRAPH_SLUG.test(graph) ? { graph } : null
+  return typeof graph === 'string' && GRAPH_SLUG.test(graph) && !exposes(graph, credentials) ? { graph } : null
 }
 
 /** The account whose picks apply now: loom-memory accepts its config and will use it (an
  * expired access token renews on the agent's next call; a reconnect does not). */
-function currentAccount(): string | null {
-  const { enrollment, secret } = readEnrollment(dataHome())
+function currentAccount(): { account: string; credentials: string[] } | null {
+  const { enrollment, secret, credentials } = readEnrollment(dataHome())
   if (enrollment.connection !== 'connected' && enrollment.connection !== 'expired') return null
-  return accountOf(secret)
+  const account = accountOf(secret)
+  return account ? { account, credentials } : null
 }
 
 type Row = { id: string; kind?: 'worktree' | 'folder'; name: string; path: string; hostId: string | null }
@@ -78,20 +81,36 @@ export function workspaceRow(list: List, id: string): Row | null {
   return row
 }
 
-/** The identity-keyed workspace.list row a launch belongs to, or null. Orca gives launches the
- * raw worktree id (`<repo id>::<path>`, Orca 1.4.302) and no host; the list names an
- * identity-keyed workspace `identity:<key>`. The row is used only when nothing is in doubt:
- * the list is complete, the raw id holds exactly one `::`, exactly one row anywhere has that
- * path, and that row is identity-keyed and on this machine. Anything else: null, and the
- * launch is left unchanged. */
+/** The path in a raw worktree id (`<repo id>::<path>`), or null when `id` is not one: it holds
+ * exactly one `::` with something on both sides, and is not a `folder:` or `identity:` id. */
+function rawWorktreePath(id: string): string | null {
+  if (id.startsWith('folder:') || id.startsWith('identity:')) return null
+  const parts = id.split('::')
+  return parts.length === 2 && parts[0] && parts[1] ? parts[1] : null
+}
+
+/** The identity-keyed workspace.list row a raw worktree id belongs to, or null. Orca gives
+ * launches the raw id (`<repo id>::<path>`, Orca 1.4.302) and no host; the list names the
+ * workspace `identity:<key>`. Used only when nothing is in doubt: the list is complete,
+ * exactly one row on any host has that path, it is an identity-keyed worktree, and no other
+ * row shares its id. A row listed under the raw id itself is not its identity row, so it is
+ * never used. The host may be SSH or WSL: the row is still that workspace (fromRow marks it
+ * not readable here). */
 export function launchRow(list: List, launchId: string): Row | null {
   if (list.truncated) return null
-  const parts = launchId.split('::')
-  if (parts.length !== 2 || !parts[0] || !parts[1]) return null
-  const same = list.workspaces.filter((r) => r.path === parts[1])
+  const path = rawWorktreePath(launchId)
+  if (path === null) return null
+  const same = list.workspaces.filter((r) => r.path === path)
   if (same.length !== 1) return null
   const row = same[0]!
-  return row.id.startsWith('identity:') && isLocal(row) ? row : null
+  if (!row.id.startsWith('identity:') || row.kind === 'folder') return null
+  return list.workspaces.filter((r) => r.id === row.id).length === 1 ? row : null
+}
+
+/** The row for any id Orca gives a workspace: a raw worktree id only through its identity row
+ * (launchRow), anything else only as listed (workspaceRow). */
+export function resolveRow(list: List, id: string): Row | null {
+  return rawWorktreePath(id) === null ? workspaceRow(list, id) : launchRow(list, id)
 }
 
 /** A path Orca's desktop worker can read: the workspace is on this machine. */
@@ -100,10 +119,11 @@ function isLocal(row: { hostId: string | null; path: string }): boolean {
   return !/^(\\\\wsl\.localhost\\|\\\\wsl\$\\|\/\/wsl\.localhost\/)/i.test(row.path)
 }
 
-/** Which credential a cached graph list belongs to. */
+/** Which credential a cached graph list belongs to: the token too, so a rotated token never
+ * reuses a list read (and filtered) for the previous one. */
 function credentialOf(secret: Secret): string {
   return createHash('sha256')
-    .update(JSON.stringify([secret.url, secret.userId ?? secret.token]))
+    .update(JSON.stringify(['loom-orca graphs', secret.url, secret.userId, secret.token]))
     .digest('hex')
 }
 
@@ -143,7 +163,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  const fromRow = (row: Row): Workspace => ({ id: row.id, name: row.name, path: row.path, hostId: row.hostId, local: isLocal(row) })
+  const fromRow = (row: Row): Workspace => ({ id: row.id, name: row.name, path: row.path, hostId: row.hostId, local: isLocal(row), listed: true })
 
   /** The focused workspace, by the exact id readContext and workspace.list both give it (Orca
    * 1.4.259+; a folder workspace is `folder:<id>` in both). Not listed exactly once in a complete
@@ -157,7 +177,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     if (!context?.workspaceId) return null
     const row = workspaceRow(await list(), context.workspaceId)
-    return row ? fromRow(row) : { id: context.workspaceId, name: context.displayName, path: null, hostId: null, local: false }
+    return row ? fromRow(row) : { id: context.workspaceId, name: context.displayName, path: null, hostId: null, local: false, listed: false }
   }
 
   /** The workspace a dev request names, from workspace.list alone (focus is neither read nor
@@ -165,19 +185,18 @@ export default function activate(orca: OrcaWorkerApi): void {
    * what a launch carries) its identity-keyed row (launchRow). Its `id` is always the listed
    * id, the one key its pick is stored under. null when Orca does not list it. */
   async function named(id: string): Promise<Workspace | null> {
-    const rows = await list()
-    const row = workspaceRow(rows, id) ?? launchRow(rows, id)
+    const row = resolveRow(await list(), id)
     return row ? fromRow(row) : null
   }
 
   /** The graph list for this credential. A failure drops the cached list, so an old answer (or
    * another account's) is never shown or used. */
-  async function graphs(secret: Secret, refresh: boolean): Promise<{ value: Graphs | null; error: GraphsError | null }> {
+  async function graphs(secret: Secret, credentials: readonly string[], refresh: boolean): Promise<{ value: Graphs | null; error: GraphsError | null }> {
     const credential = credentialOf(secret)
     if (graphsCache && graphsCache.credential !== credential) graphsCache = null
     if (!refresh && graphsCache && Date.now() - graphsCache.at < GRAPHS_TTL_MS) return { value: graphsCache.value, error: null }
     try {
-      graphsCache = { credential, at: Date.now(), value: await fetchGraphs(secret) }
+      graphsCache = { credential, at: Date.now(), value: await fetchGraphs(secret, fetch, credentials) }
       return { value: graphsCache.value, error: null }
     } catch (error) {
       graphsCache = null
@@ -210,15 +229,22 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function status(refresh = false, target?: { workspace: Workspace | null }): Promise<LoomStatus> {
     const mine = target ? seq : ++seq
     const home = dataHome()
-    const { enrollment, secret } = readEnrollment(home)
+    const { enrollment, secret, credentials } = readEnrollment(home)
     const workspace = target ? target.workspace : await focused()
-    const loomYml = workspace?.local && workspace.path ? resolveProject(workspace.path) : null
-    const destination = destinationOf(workspace, loomYml, enrollment.graph, target !== undefined)
+    const project = workspace?.local && workspace.path ? resolveProject(workspace.path) : null
+    // The real destination routes the queue; what is shown hides a graph that could reveal a
+    // credential (a .loom.yml or installation graph that holds the token or a slice of it).
+    const real = destinationOf(workspace, project, secret?.graph ?? null, target !== undefined)
+    const hidden = (g: string | null) => g !== null && exposes(g, credentials)
+    const loomYml: LoomStatus['loomYml'] =
+      project && hidden(project.graph) ? { file: project.file, graph: null, error: 'The graph in .loom.yml looks like a credential, so it is not shown.' } : project
+    const destination: LoomStatus['destination'] =
+      real.known && hidden(real.graph) ? { known: false, reason: 'The graph this workspace captures to looks like a credential, so it is not shown.' } : real
     let connection: LoomStatus['connection'] = enrollment.connection
     let listed: Graphs | null = null
     let graphsError: string | null = null
     if (secret && connection === 'connected') {
-      const answer = await graphs(secret, refresh)
+      const answer = await graphs(secret, credentials, refresh)
       listed = answer.value
       if (answer.error) {
         graphsError = answer.error.message
@@ -229,7 +255,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     let picked: LoomStatus['picked'] = null
     const account = enrollment.connection === 'connected' || enrollment.connection === 'expired' ? accountOf(secret) : null
-    if (workspace) picked = storedPick(await orca.storage.get(pickKey(workspace.id)).catch(() => null), account)
+    if (workspace?.listed) picked = storedPick(await orca.storage.get(pickKey(workspace.id)).catch(() => null), account, credentials)
     const graphMode = await mode()
     const result: LoomStatus = {
       seq: mine,
@@ -246,7 +272,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       graphMode,
       graphs: listed?.graphs ?? null,
       graphsError,
-      queue: await readQueue(home, secret, enrollment.graph, destination.known ? destination.graph : undefined)
+      queue: await readQueue(home, secret, secret?.graph ?? null, real.known ? real.graph : undefined)
     }
     // A slower, older read must not replace a newer one on screen: checked again after the
     // status bar call, since a newer read can start and post while that call is pending.
@@ -304,22 +330,31 @@ export default function activate(orca: OrcaWorkerApi): void {
       await orca.storage.delete(pickKey(workspace.id))
       return { applied: 'none', message: 'The pick for this workspace was cleared.', status: await after() }
     }
+    // A pick is kept only under an id workspace.list returned: an unlisted id's launches cannot
+    // be told apart from another workspace's, so its pick could reach the wrong agents.
+    if (!workspace.listed) return refuse('Orca does not list this workspace, so a pick for it cannot be kept; nothing was changed.')
     if ((await mode()) === 'off') return refuse("Graph selection is off in this plugin's settings; nothing was changed.")
     if (graph !== null && !GRAPH_SLUG.test(graph)) return refuse('That is not a graph slug; nothing was changed.')
     // Only a graph Loom lists for the signed-in account, checked against a fresh-enough list.
-    const { secret, enrollment } = readEnrollment(dataHome())
+    const { secret, enrollment, credentials } = readEnrollment(dataHome())
     if (!secret || enrollment.connection !== 'connected') return refuse('Loom is not signed in; nothing was changed.')
     const account = accountOf(secret)
     if (!account) {
       return refuse('This sign-in has no Loom account id (an older token-only setup). Log in again to pick a graph; nothing was changed.')
     }
-    const listed = (await graphs(secret, false)).value
+    if (graph !== null && exposes(graph, credentials)) return refuse('That graph looks like a credential; nothing was changed.')
+    const listed = (await graphs(secret, credentials, false)).value
     if (!listed) return refuse('The graph list could not be loaded, so the pick cannot be checked; nothing was changed.')
     if (!listed.graphs.some((g) => g.slug === graph)) return refuse('That graph is not in your Loom graph list; nothing was changed.')
     // The list took a moment: the sign-in may have changed meanwhile (another account, a sign-out).
     const still = () => {
       const now = readEnrollment(dataHome())
-      return now.enrollment.connection === 'connected' && accountOf(now.secret) === account
+      return (
+        now.enrollment.connection === 'connected' &&
+        accountOf(now.secret) === account &&
+        now.secret?.token === secret.token &&
+        (graph === null || !exposes(graph, now.credentials))
+      )
     }
     if (!still()) return refuse('The Loom sign-in changed while the graph list loaded; nothing was changed.')
     // Stored only once it is checked, so a refused pick never reaches a later launch.
@@ -332,21 +367,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   // Adds the picked graph to the launch environment, for the account that picked it. The pick
-  // is found by the launch's own id, else by its workspace.list row (launchRow). Whenever
-  // anything is missing or fails, the launch goes on unchanged.
+  // is read only under the launch's workspace.list row id (resolveRow): the id itself when it
+  // is listed, a raw worktree id's identity row. Whenever anything is missing or fails, the
+  // launch goes on unchanged.
   orca.hooks.on('agent.launch.before', async (event, next) => {
     if (!event.workspaceId) return next(event)
     let pick: { graph: string | null } | null = null
     try {
       if ((await mode()) !== 'env') return next(event)
-      const account = currentAccount()
-      if (!account) return next(event)
-      pick = storedPick(await orca.storage.get(pickKey(event.workspaceId)), account)
-      if (!pick) {
-        // A raw worktree id: its identity-keyed row's id is the key the pick was stored under.
-        const row = launchRow(await orca.host.call('workspace.list', {}), event.workspaceId)
-        if (row && row.id !== event.workspaceId) pick = storedPick(await orca.storage.get(pickKey(row.id)), account)
-      }
+      const current = currentAccount()
+      if (!current) return next(event)
+      const row = resolveRow(await orca.host.call('workspace.list', {}), event.workspaceId)
+      if (!row) return next(event)
+      pick = storedPick(await orca.storage.get(pickKey(row.id)), current.account, current.credentials)
     } catch {
       return next(event)
     }

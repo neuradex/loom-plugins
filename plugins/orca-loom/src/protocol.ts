@@ -26,6 +26,8 @@ declare global {
       hostId: string | null
       /** False when the workspace is on another host (SSH, WSL, runtime:) or not listed. */
       local: boolean
+      /** Whether workspace.list returned this id; a pick is kept only for a listed one. */
+      listed: boolean
     } | null
     /** Nearest .loom.yml at or above the workspace, as loom-memory finds it. Shown only; the
      * plugin never writes it. */

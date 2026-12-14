@@ -118,7 +118,7 @@ test('a 401 or 403 reads as a refused sign-in', async () => {
 })
 
 test('safeText drops credential-shaped and multi-line text', () => {
-  const secret = { token: FAKE_TOKEN, url: 'https://loom.test', userId: null }
+  const secret = { token: FAKE_TOKEN, url: 'https://loom.test', userId: null, graph: null }
   assert.equal(safeText('someone@example.com', secret), 'someone@example.com')
   assert.equal(safeText(FAKE_TOKEN.slice(5, 40), secret), null)
   assert.equal(safeText('a\nb', secret), null)
@@ -280,5 +280,37 @@ test('an unreadable accounts folder is an error, not an empty queue (codex 2.9)'
     assert.ok(queue.error)
   } finally {
     chmodSync(join(home, 'accounts'), 0o700)
+  }
+})
+
+// --- Review of 535f220 ---
+
+test('a refused config shows no userId that is the token in another case, and no origin that holds it', () => {
+  const { home } = makeHome()
+  const uuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+  writeConfig(home, { token: uuid.toUpperCase(), userId: uuid, unknownKey: true })
+  assert.equal(readEnrollment(home).enrollment.connection, 'config_error')
+  assert.equal(readEnrollment(home).enrollment.userId, null)
+  const token = 'Hostile-Token-0123abcd'
+  writeConfig(home, { token, userId: USER_ID, url: `https://${token}.example.com`, unknownKey: true })
+  const { enrollment } = readEnrollment(home)
+  assert.equal(enrollment.apiOrigin, null)
+  assert.ok(!JSON.stringify(enrollment).toLowerCase().includes(token.toLowerCase()))
+})
+
+test('an accepted config never shows a graph that is the token in any case, a slice of it, or the refresh token', () => {
+  const { home } = makeHome()
+  const bearer = 'legacy-bearer-0123456789abcdef'
+  const cases: [string, string][] = [
+    [FAKE_TOKEN, FAKE_TOKEN.toUpperCase()],
+    [bearer, 'legacy-bearer-0123'],
+    [FAKE_TOKEN, FAKE_REFRESH]
+  ]
+  for (const [token, graph] of cases) {
+    writeConfig(home, { token, userId: USER_ID, oauth: { refreshToken: FAKE_REFRESH, expiresAt: Date.now() + 60_000 }, url: 'https://loom.test', graph })
+    const { enrollment, secret } = readEnrollment(home)
+    assert.equal(enrollment.connection, 'connected')
+    assert.equal(enrollment.graph, null, `graph ${graph} was shown`)
+    assert.equal(secret?.graph, graph, 'routing must use the real graph')
   }
 })
