@@ -50,9 +50,10 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
   draws fixed text in both text and tooltip instead (Orca keeps a field an update leaves out).
   A write to a pick that fails also removes the pick already stored if its slug has meanwhile
   become a token, counting a token seen before that removal's read, so rotating it away
-  mid-read does not keep (or launch) the pick. While that removal runs (and for good if it
-  could not remove the pick), a launch or status never uses a stored slug that reveals a token
-  it saw, though the token has rotated away. A pick's reply never names the
+  mid-read does not keep (or launch) the pick. From the moment that removal starts, and
+  for as long as the worker runs, a launch never uses a slug of that pick (stored, or read before
+  the removal) that reveals a token it saw, though the token has rotated away; other slugs are
+  not affected. A pick's reply never names the
   slug; a pick taken back is deleted, or overwritten if the delete fails, and the reply says
   plainly when neither worked. Requests are numbered as they start and writes to one pick run
   one at a time: a request never writes over, or takes back, a pick a newer request (or a

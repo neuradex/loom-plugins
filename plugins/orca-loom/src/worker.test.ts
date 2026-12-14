@@ -1438,3 +1438,89 @@ test('a symlinked loom-memory folder whose target is replaced is watched again',
   rotate(target, { token: 'acme' })
   assert.ok(await waitFor(() => !shows(effectiveBar(host), 'acme'), 1500), `the bar kept ${JSON.stringify(effectiveBar(host))}`)
 })
+
+/** pickStorage whose write of `acme-research` first rotates the token (to `to`, if given) and
+ * fails, so the pick already stored is cleaned up (removeIfSecret). */
+function failingReplacement(get: () => string, to: string | null) {
+  const s = pickStorage({
+    set: (value) => {
+      if ((value as { graph?: string }).graph === 'acme-research') {
+        if (to) rotate(get(), { token: to })
+        throw new Error('storage unavailable')
+      }
+    }
+  })
+  return s
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+test('a launch read taken before a cleanup that replies after it and a rotation injects nothing', async () => {
+  let home = ''
+  let hold = false
+  let held = false
+  let release = () => {}
+  const { store, results } = failingReplacement(() => home, 'acme')
+  const env = setup({
+    results: () => ({
+      ...results,
+      'storage.get': (args: { key: string }) => {
+        const answer = results['storage.get'](args)
+        if (!hold) return answer
+        hold = false
+        held = true
+        // The launch's read is taken now (acme is stored) and replies only later.
+        return new Promise((r) => (release = () => r(answer)))
+      }
+    })
+  })
+  home = env.home
+  worker = await mountWorker(main, { host: env.host })
+  await worker.request('loom.status', { refresh: true })
+  assert.equal((await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })).applied, 'env')
+  hold = true
+  const launched = launchEnv(worker, 'wt-1')
+  assert.ok(await waitFor(() => held, 1500), 'the launch never read its pick')
+  const replaced = worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme-research' })
+  // A host that answers in order holds the cleanup behind the launch's read: wait for whichever.
+  await Promise.race([replaced, sleep(300)])
+  rotate(home, { token: 'rotated-access-token-0006' })
+  release()
+  assert.deepEqual(await launched, {}, 'a launch read taken before the cleanup injected the old slug')
+  assert.equal((await replaced).applied, 'none')
+  assert.ok(![...store.values()].some((v) => JSON.stringify(v).includes('"acme"')), 'the pick that was a secret stayed stored')
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), {})
+})
+
+test('a cleanup whose read fails keeps the slug from being launched, and a safe pick still works', async () => {
+  let home = ''
+  let cleanup = false
+  const { results } = failingReplacement(() => home, 'acme')
+  const env = setup({
+    results: () => ({
+      ...results,
+      'storage.set': (args: { key: string; value: unknown }) => {
+        try {
+          return results['storage.set'](args)
+        } catch (error) {
+          cleanup = true
+          throw error
+        }
+      },
+      'storage.get': (args: { key: string }) => {
+        if (!cleanup) return results['storage.get'](args)
+        cleanup = false
+        throw new Error('storage unavailable')
+      }
+    })
+  })
+  home = env.home
+  worker = await mountWorker(main, { host: env.host })
+  await worker.request('loom.status', { refresh: true })
+  assert.equal((await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })).applied, 'env')
+  assert.equal((await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme-research' })).applied, 'none')
+  rotate(home, { token: 'rotated-access-token-0008' })
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), {}, 'the slug a failed cleanup read left stored was launched')
+  assert.equal((await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'personal' })).applied, 'env')
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'personal' })
+})
+

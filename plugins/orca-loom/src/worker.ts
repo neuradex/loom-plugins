@@ -183,9 +183,10 @@ export default function activate(orca: OrcaWorkerApi): void {
    * nothing. */
   let requests = 0
   const owner = new Map<string, number>()
-  /** Per pick key, tokens a cleanup (removeIfSecret) saw before its read: while it runs, and for
-   * good if it could not remove the pick, a stored slug that reveals one of them is never shown
-   * or launched, even after the token has rotated away. */
+  /** Per pick key, tokens a cleanup (removeIfSecret) of that key saw before its read, kept for the
+   * life of the worker: a stored slug, or a launch's read of it taken before the cleanup removed it,
+   * that reveals one of them is never launched, even after the token has rotated away. A slug that
+   * reveals none of them is not affected. */
   const suspect = new Map<string, string[]>()
   const withSuspect = (key: string, credentials: readonly string[]) => [...credentials, ...(suspect.get(key) ?? [])]
   const keyLocks = new Map<string, Promise<unknown>>()
@@ -446,19 +447,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function removeIfSecret(key: string): Promise<void> {
     // A token seen before the read counts too: rotating it away mid-read must not keep a pick that was a secret.
     // They also guard launches and status while the read is held, since the pick is still stored.
-    const before = withSuspect(key, credentialsNow())
+    // Kept even after a removal: a launch may have read the pick before it was removed and get
+    // that read back only after the token rotated away.
+    const before = [...new Set(withSuspect(key, credentialsNow()))]
     suspect.set(key, before)
-    let removed = true
-    try {
-      const value = await orca.storage.get(key).catch(() => null)
-      const graph = value && typeof value === 'object' && 'graph' in value ? (value as { graph: unknown }).graph : null
-      if (typeof graph !== 'string' || !exposes(graph, [...before, ...credentialsNow()])) return
-      if (await orca.storage.delete(key).then(() => true, () => false)) return
-      removed = await orca.storage.set(key, { revoked: true }).then(() => true, () => false)
-    } finally {
-      // Kept only when the secret pick may still be stored.
-      if (removed) suspect.delete(key)
-    }
+    const value = await orca.storage.get(key).catch(() => null)
+    const graph = value && typeof value === 'object' && 'graph' in value ? (value as { graph: unknown }).graph : null
+    if (typeof graph !== 'string' || !exposes(graph, [...before, ...credentialsNow()])) return
+    if (await orca.storage.delete(key).then(() => true, () => false)) return
+    await orca.storage.set(key, { revoked: true }).catch(() => undefined)
   }
 
   orca.panels.handle('loom.pickGraph', async ({ workspaceId, graph, clear, named: byName }): Promise<Picked> => {
