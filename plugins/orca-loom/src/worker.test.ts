@@ -1,7 +1,7 @@
 // Runs src/worker.ts's activate(orca) over a mock host, against a throwaway loom-memory home.
 import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { addStore, FAKE_REFRESH, FAKE_TOKEN, fakeLoom, makeHome, USER_ID, writeConfig, type Seen } from './fixtures/home.ts'
 import { exposes } from './loom.ts'
@@ -1292,5 +1292,87 @@ test('a pick that becomes a secret during a rejected replacement is removed and 
   assert.equal(replaced.applied, 'none')
   assert.ok(![...store.values()].some((v) => JSON.stringify(v).includes('"acme"')), 'the slug that became a secret stayed stored')
   rotate(home, { token: 'rotated-access-token-0003' })
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), {})
+})
+
+test('a redraw after the token became the bar label draws a safe label in both fields', async () => {
+  let home = ''
+  let armed = false
+  let release = () => {}
+  const env = setup({
+    loomYml: 'graph: acme\n',
+    results: () => ({
+      'statusBar.update': () => {
+        if (!armed) return { ok: true }
+        armed = false
+        return new Promise((r) => (release = () => r({ ok: true })))
+      }
+    })
+  })
+  home = env.home
+  worker = await mountWorker(main, { host: env.host })
+  await worker.request('loom.status', { refresh: true })
+  rotate(home, { token: 'Loom' })
+  const reveals = () => {
+    const bar = effectiveBar(env.host)
+    return exposes(bar.text ?? '', ['Loom']) || exposes(bar.tooltip ?? '', ['Loom'])
+  }
+  assert.ok(await waitFor(() => !reveals(), 1500), `the watcher left ${JSON.stringify(effectiveBar(env.host))}`)
+  armed = true
+  const pending = worker.request('loom.status', {})
+  await waitFor(() => !armed, 1500)
+  // The redraw is applied (recorded) while its reply is held back.
+  const bar = effectiveBar(env.host)
+  release()
+  await pending
+  assert.ok(!exposes(bar.text ?? '', ['Loom']) && !exposes(bar.tooltip ?? '', ['Loom']), `the redraw showed ${JSON.stringify(bar)}`)
+})
+
+test('a loom-memory folder replaced at the same path is watched again', async () => {
+  const { home, host } = setup({ loomYml: 'graph: acme\n' })
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', { refresh: true })
+  assert.ok(shows(effectiveBar(host), 'acme'))
+  renameSync(home, `${home}-old`)
+  await new Promise((r) => setTimeout(r, 100))
+  mkdirSync(home, { recursive: true })
+  await new Promise((r) => setTimeout(r, 100))
+  rotate(home, { token: 'acme' })
+  assert.ok(await waitFor(() => !shows(effectiveBar(host), 'acme'), 1500), `the bar kept ${JSON.stringify(effectiveBar(host))}`)
+})
+
+test('a token that rotates away during the cleanup read does not keep or launch the secret pick', async () => {
+  let home = ''
+  let cleanup = false
+  const { store, results } = pickStorage({
+    set: (value) => {
+      if ((value as { graph?: string }).graph === 'acme-research') {
+        rotate(home, { token: 'acme' })
+        cleanup = true
+        throw new Error('storage unavailable')
+      }
+    }
+  })
+  const get = results['storage.get']
+  const env = setup({
+    results: () => ({
+      ...results,
+      'storage.get': (args: { key: string }) => {
+        if (cleanup) {
+          cleanup = false
+          // The cleanup read is under way when the credential moves on.
+          rotate(home, { token: 'rotated-access-token-0004' })
+        }
+        return get(args)
+      }
+    })
+  })
+  home = env.home
+  worker = await mountWorker(main, { host: env.host })
+  await worker.request('loom.status', { refresh: true })
+  assert.equal((await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })).applied, 'env')
+  const replaced = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme-research' })
+  assert.equal(replaced.applied, 'none')
+  assert.ok(![...store.values()].some((v) => JSON.stringify(v).includes('"acme"')), 'the pick that was a secret stayed stored')
   assert.deepEqual(await launchEnv(worker, 'wt-1'), {})
 })

@@ -42,9 +42,13 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
   Each replacement is checked against the tokens read after it was sent; the last resort is
   empty text and tooltip, which no token can match. A folder change hides a revealing bar at
   once with empty text, without waiting behind an update whose reply is still pending. If the
-  folder does not exist yet, its nearest existing parent is watched until it appears.
+  folder does not exist yet, its nearest existing parent is watched until it appears; its
+  parent is watched too, so a folder renamed and recreated at the same path is watched again.
+  Every bar update is checked against the tokens read as it is sent: one that would show a token
+  draws fixed text in both text and tooltip instead (Orca keeps a field an update leaves out).
   A write to a pick that fails also removes the pick already stored if its slug has meanwhile
-  become a token. A pick's reply never names the
+  become a token, counting a token seen before that removal's read, so rotating it away
+  mid-read does not keep (or launch) the pick. A pick's reply never names the
   slug; a pick taken back is deleted, or overwritten if the delete fails, and the reply says
   plainly when neither worked. Requests are numbered as they start and writes to one pick run
   one at a time: a request never writes over, or takes back, a pick a newer request (or a

@@ -6,7 +6,7 @@
 // message below is a fixed sentence (at most with a file path or a slug in it).
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createHash } from 'node:crypto'
-import { existsSync, watch, type FSWatcher } from 'node:fs'
+import { existsSync, statSync, watch, type FSWatcher } from 'node:fs'
 import { dirname } from 'node:path'
 import {
   dataHome,
@@ -368,6 +368,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Sends one status bar update; `barShown` holds it from the moment it is sent. Orca keeps the
    * fields an update omits, so every update names text and tooltip. */
   async function sendBar(fields: { text: string; tooltip: string; tone?: 'neutral' | 'warning' | 'danger'; visible: boolean }) {
+    // Never draw a token: a redraw computed before a rotation (or a label that happens to equal the new
+    // token) is replaced in both fields, since the host keeps any field an update leaves out.
+    const now = credentialsNow()
+    if (exposes(fields.text, now) || exposes(fields.tooltip, now)) {
+      const safe = safeBarText(now)
+      fields = { ...fields, text: safe, tooltip: safe }
+    }
     const before = barShown
     barShown = { text: fields.text, tooltip: fields.tooltip }
     try {
@@ -428,9 +435,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Under the key's lock: removes the stored pick when its slug reveals a token read now
    * (delete, else overwrite with a value storedPick never accepts). */
   async function removeIfSecret(key: string): Promise<void> {
+    // A token seen before the read counts too: rotating it away mid-read must not keep a pick that was a secret.
+    const before = credentialsNow()
     const value = await orca.storage.get(key).catch(() => null)
     const graph = value && typeof value === 'object' && 'graph' in value ? (value as { graph: unknown }).graph : null
-    if (typeof graph !== 'string' || !exposes(graph, credentialsNow())) return
+    if (typeof graph !== 'string' || !exposes(graph, [...before, ...credentialsNow()])) return
     if (await orca.storage.delete(key).then(() => true, () => false)) return
     await orca.storage.set(key, { revoked: true }).catch(() => undefined)
   }
@@ -590,24 +599,39 @@ export default function activate(orca: OrcaWorkerApi): void {
   // If the folder does not exist yet, its nearest existing parent is watched until it appears;
   // then the folder itself is watched and the bar checked at once (a sign-in may have written
   // config.json before the folder's watch began).
-  let watcher: FSWatcher | null = null
+  // Watch the data folder and its parent. The parent sees the folder renamed, removed or recreated; the
+  // folder's inode tells a recreated folder from the old one, so the new one is watched again.
+  let watchers: FSWatcher[] = []
   let stopped = false
+  const inodeOf = (path: string): number | null => {
+    try {
+      return statSync(path).ino
+    } catch {
+      return null
+    }
+  }
   const watchHome = (): void => {
     if (stopped) return
-    watcher?.close()
-    watcher = null
+    for (const w of watchers) w.close()
+    watchers = []
     const home = dataHome()
     let dir = home
     while (!existsSync(dir) && dirname(dir) !== dir) dir = dirname(dir)
-    try {
-      watcher = watch(dir, () => {
-        if (dir !== home) watchHome()
-        barChanged()
-      })
-      watcher.on('error', () => undefined)
-      watcher.unref?.()
-    } catch {
-      watcher = null
+    const ino = dir === home ? inodeOf(home) : null
+    const onEvent = () => {
+      if (stopped) return
+      if (dir !== home || inodeOf(home) !== ino) watchHome()
+      barChanged()
+    }
+    for (const path of dir === home && dirname(home) !== home ? [home, dirname(home)] : [dir]) {
+      try {
+        const w = watch(path, onEvent)
+        w.on('error', () => undefined)
+        w.unref?.()
+        watchers.push(w)
+      } catch {
+        // Best effort; the poll still re-checks the bar.
+      }
     }
     if (dir === home) barChanged()
   }
@@ -615,7 +639,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   stopTimer = () => {
     stopped = true
     clearInterval(timer)
-    watcher?.close()
+    for (const w of watchers) w.close()
   }
 }
 
