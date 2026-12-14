@@ -3,8 +3,12 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { SERVER_INSTRUCTIONS } from "./hooks.js";
+import { HEARTBEAT_META } from "./server.js";
 
 const RECOVERY_MESSAGE = "The Loom worker stopped responding. Its connection is being recovered; saved experience is retained. This operation was not replayed. Before retrying a write, check whether it completed.";
+
+/** Per-call deadline; the worker's own (failure.ts TOOL_DEADLINE_MS) must end first. */
+export const SUPERVISOR_REQUEST_TIMEOUT_MS = 30_000;
 
 interface Worker {
 	client: Client;
@@ -24,9 +28,9 @@ interface Options {
  * can recover its lock. Never replay a request whose outcome is ambiguous.
  */
 export function createSupervisedServer(workerPath: string, options: Options = {}) {
-	const timeout = options.requestTimeoutMs ?? 30_000;
+	const timeout = options.requestTimeoutMs ?? SUPERVISOR_REQUEST_TIMEOUT_MS;
 	const healthTimeout = options.healthTimeoutMs ?? 15_000;
-	const server = new Server({ name: "loom-memory", version: "0.5.0" }, {
+	const server = new Server({ name: "loom-memory", version: "0.4.6" }, {
 		capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS,
 	});
 	let worker: Worker | undefined;
@@ -71,7 +75,7 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 			// relay raw exceptions, credentials or repeated recovery notices to users.
 			transport.stderr?.on("data", () => {});
 			let finish!: () => void;
-			const current: Worker = { client: new Client({ name: "loom-supervisor", version: "0.5.0" }),
+			const current: Worker = { client: new Client({ name: "loom-supervisor", version: "0.4.6" }),
 				transport, exited: new Promise<void>(resolve => { finish = resolve; }), ended: false };
 			transport.onclose = () => {
 				current.ended = true; finish();
@@ -105,7 +109,7 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 		checking = true;
 		// Exercise the real config/SQLite status path, rather than a ping which
 		// would still succeed when the worker's async file operations are wedged.
-		void request(client => client.callTool({ name: "memory_status", arguments: {} }, undefined,
+		void request(client => client.callTool({ name: "memory_status", arguments: {}, _meta: { [HEARTBEAT_META]: true } }, undefined,
 			{ timeout: healthTimeout, maxTotalTimeout: healthTimeout }))
 			.catch(() => {}).finally(() => { checking = false; });
 	}, options.heartbeatMs ?? 10_000);

@@ -58,6 +58,9 @@ export interface MemorySessionPage {
 	withheld_omitted?: number;
 	episodes: MemorySessionEpisode[];
 	next_cursor: string | null;
+	/** Name of the agent that recorded the session (for example an Orca bot), when the
+	 * server knows it. Older servers leave it out. */
+	agent_name?: string | null;
 }
 
 /** /retrieve/topic-sources result (memory retrieval/session-read.ts TopicSources) */
@@ -161,6 +164,9 @@ export interface MemoryClientOptions {
 	fetch?: typeof globalThis.fetch;
 	/** 호출 상한 (ms). memory 가 안 돌아오면 툴이 영원히 매달리지 않는다 */
 	timeoutMs?: number;
+	/** The caller's own deadline (a tool call's), combined with timeoutMs. Aborting it
+	 * aborts the request in flight, so it cannot commit after the caller has answered. */
+	signal?: AbortSignal;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -180,16 +186,27 @@ export function createMemoryClient(baseUrl: string, options: MemoryClientOptions
 			res = await doFetch(`${baseUrl}${path}`, {
 				...init,
 				headers,
-				signal: AbortSignal.timeout(timeoutMs),
+				signal: options.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), options.signal]) : AbortSignal.timeout(timeoutMs),
+				// A redirect means a response already came back; following it could turn a
+				// committed write into a "connection refused" on the next hop.
+				redirect: "error",
 			});
 		} catch (err) {
 			// 네트워크·타임아웃은 **거절이 아니다.** 둘을 같은 코드로 뭉개면 클라이언트가
 			// "권한 없음"과 "서버에 못 닿음"을 구분하지 못한다 (0025 의 교훈과 같은 축).
-			const message = err instanceof Error ? err.message : String(err);
-			throw new MemoryApiError(503, "memory_unreachable", message);
+			// Only fetch's own failures are transport errors; anything else the injected
+			// fetch throws (a caller's deadline before sending) keeps its meaning.
+			if (!isFetchFailure(err)) throw err;
+			throw transportError(err, "request");
 		}
 
-		const text = await res.text();
+		// The deadline also covers the body: a 200 whose JSON stalls aborts here.
+		let text: string;
+		try {
+			text = await res.text();
+		} catch (err) {
+			throw transportError(err, "body");
+		}
 		const parsed: unknown = text ? safeJson(text) : null;
 
 		if (!res.ok) {
@@ -212,6 +229,39 @@ export function createMemoryClient(baseUrl: string, options: MemoryClientOptions
 		session: (auth, body) => call(auth, "/retrieve/session", { method: "POST", body: JSON.stringify(body) }),
 		topicSources: (auth, body) => call(auth, "/retrieve/topic-sources", { method: "POST", body: JSON.stringify(body) }),
 	};
+}
+
+/** A failure of the transport itself, never built from a response body: a server that
+ * answers 503 `{ "error": "memory_unreachable" }` gives a plain MemoryApiError.
+ * - `unreachable`: the connection never opened (`reason`), so nothing was sent;
+ * - `timeout`: a deadline ended a request that may have reached the service;
+ * - `connection_lost`: the connection broke after it opened, or a redirect came back.
+ * Status stays 503, so none reads as an authentication failure. */
+export class MemoryTransportError extends MemoryApiError {
+	constructor(readonly kind: "unreachable" | "timeout" | "connection_lost", readonly reason?: "refused" | "dns" | "connect_timeout" | "network", message?: string) {
+		super(503, `memory_${kind}`, { reason, message });
+		this.name = "MemoryTransportError";
+	}
+}
+
+/** Errors a connection gives before any request byte is sent: nothing reached the service. */
+const NOT_SENT: Record<string, "refused" | "dns" | "connect_timeout" | "network"> = {
+	ECONNREFUSED: "refused", ENOTFOUND: "dns", EAI_AGAIN: "dns", UND_ERR_CONNECT_TIMEOUT: "connect_timeout",
+	EHOSTUNREACH: "network", ENETUNREACH: "network", ENETDOWN: "network",
+};
+
+function isFetchFailure(err: unknown): boolean {
+	return err instanceof TypeError || err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
+}
+
+/** Once headers arrived (phase "body"), the request was sent whatever the cause says. */
+function transportError(err: unknown, phase: "request" | "body"): MemoryTransportError {
+	const message = err instanceof Error ? err.message : String(err);
+	const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+	if (timedOut) return new MemoryTransportError("timeout", undefined, message);
+	const cause = err instanceof Error ? (err as { cause?: { code?: unknown } }).cause : undefined;
+	const reason = phase === "request" && typeof cause?.code === "string" ? NOT_SENT[cause.code] : undefined;
+	return reason ? new MemoryTransportError("unreachable", reason, message) : new MemoryTransportError("connection_lost", undefined, message);
 }
 
 function safeJson(text: string): unknown {

@@ -19,6 +19,8 @@ export interface Source {
 	id: string; session: string; path: string; offset: number; identity: string;
 	segment: string; last_seen: number; ended: number; error: string | null; tail_hash: string; sealed: number;
 	client_context: string | null;
+	/** The session's declared agent and harness (session-identity.ts), as JSON. */
+	session_identity: string | null;
 }
 export interface QueueRow { id: string; body: string; bytes: number; segment: string }
 interface QueuedRow extends QueueRow { seq: number }
@@ -80,15 +82,51 @@ function cursorHolds(source: Source, file: FileStat): boolean {
 
 /** SQLite transactions bind the source cursor to its durable outbox. A crash can
  * replay a record, but cannot advance a cursor past an event that was not queued. */
+/** How long a write waits for another process's SQLite write lock. */
+const WRITER_WAIT_MS = 3000;
+
+const busy = (error: unknown) => ((error as { errcode?: number }).errcode ?? 0) % 256 === 5;
+const pause = () => new Promise(resolve => setTimeout(resolve, 5));
+
+/** Another process held this database's write lock when a transaction that does not wait
+ * (Store.immediate) began. writeTransaction retries the whole of its own transaction on it. */
+export class WriterBusy extends Error {
+	override name = "WriterBusy";
+	constructor() { super("Loom's local database is busy; retry shortly."); }
+}
+
 export class Store {
 	readonly db: DatabaseSync;
-	constructor(readonly home: string, readonly config: Config) {
+	/** `initWaitMs` bounds SQLite's own (event-loop blocking) wait while the schema is set
+	 * up; Store.opening passes 0 and polls instead. */
+	constructor(readonly home: string, readonly config: Config, initWaitMs = WRITER_WAIT_MS) {
 		const dir = join(home, "accounts", accountKey(config));
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 		this.db = new DatabaseSync(join(dir, "capture.sqlite"));
+		try { this.init(dir, initWaitMs); }
+		catch (error) { try { this.db.close(); } catch { /* already closed */ } throw error; }
+	}
+	/** As the constructor, but a schema setup or migration that meets another process's
+	 * write lock does not block the event loop: it is retried, for up to the usual 3 s (then
+	 * WriterBusy), and `waiting` runs before every retry and may throw to give up. */
+	static async opening(home: string, config: Config, waiting: () => void = () => {}): Promise<Store> {
+		const until = Date.now() + WRITER_WAIT_MS;
+		for (;;) {
+			try { return new Store(home, config, 0); }
+			catch (error) {
+				if (!busy(error)) throw error;
+				// Still contended after the usual wait: the same retryable error as every
+				// other writer wait on this path, not SQLite's raw busy error.
+				if (Date.now() >= until) throw new WriterBusy();
+			}
+			await pause();
+			waiting();
+		}
+	}
+	private init(dir: string, initWaitMs: number): void {
 		chmodSync(join(dir, "capture.sqlite"), 0o600);
 		this.db.exec(`
-			PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+			PRAGMA busy_timeout=${initWaitMs}; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
 			CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, session TEXT NOT NULL,
 			 path TEXT NOT NULL, offset INTEGER NOT NULL DEFAULT 0, identity TEXT NOT NULL DEFAULT '', tail_hash TEXT NOT NULL DEFAULT '',
 			 segment TEXT NOT NULL, last_seen INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
@@ -108,60 +146,57 @@ export class Store {
 		`);
 		this.addSourceColumn("sealed", "INTEGER NOT NULL DEFAULT 0");
 		this.addSourceColumn("client_context", "TEXT");
+		this.addSourceColumn("session_identity", "TEXT");
+		this.addColumn("segments", "session_identity", "TEXT");
 		this.db.exec("CREATE TABLE IF NOT EXISTS project_graphs (graph TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS graph_switches (session TEXT PRIMARY KEY, value TEXT NOT NULL)");
-		// The working board: questions the model opens while hunting for an answer,
-		// the files it touched meanwhile (automatic grounding), and a mirror of the
-		// host's task list. Rows are keyed by host session; ids restart per session.
-		this.db.exec(`
-			CREATE TABLE IF NOT EXISTS inquiries (session TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, why TEXT,
-			 state TEXT NOT NULL DEFAULT 'open', answer TEXT, grounded TEXT NOT NULL DEFAULT '[]', anchors TEXT NOT NULL DEFAULT '[]',
-			 ref INTEGER, opened_at INTEGER NOT NULL, closed_at INTEGER, opened_seq INTEGER NOT NULL DEFAULT 0,
-			 landed TEXT NOT NULL DEFAULT '', landing_error TEXT, nudged INTEGER NOT NULL DEFAULT 0, open_floor INTEGER, close_floor INTEGER, open_grounded TEXT,
-			 open_attempted INTEGER NOT NULL DEFAULT 0, open_prompt TEXT, close_prompt TEXT, PRIMARY KEY (session, id));
-			CREATE TABLE IF NOT EXISTS touches (seq INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, file TEXT NOT NULL,
-			 at INTEGER NOT NULL DEFAULT (unixepoch()*1000));
-			CREATE TABLE IF NOT EXISTS board_todos (session TEXT PRIMARY KEY, todos TEXT NOT NULL);
-		`);
-		this.upgradeInquiries();
-
+		this.db.exec(`PRAGMA busy_timeout=${WRITER_WAIT_MS}`);
 	}
 	/** Concurrent hook processes may open a pre-migration store at the same time. */
-	private addSourceColumn(name: string, definition: string): void {
-		const exists = () => this.db.prepare("PRAGMA table_info(sources)").all().some(row => row.name === name);
+	private addSourceColumn(name: string, definition: string): void { this.addColumn("sources", name, definition); }
+	private addColumn(table: string, name: string, definition: string): void {
+		const exists = () => this.db.prepare(`PRAGMA table_info(${table})`).all().some(row => row.name === name);
 		if (exists()) return;
-		try { this.db.exec(`ALTER TABLE sources ADD COLUMN ${name} ${definition}`); }
+		try { this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`); }
 		catch (error) { if (!exists()) throw error; }
-	}
-	/** A ledger written by a pre-release build of the board lacks later columns. They
-	 * are added, and its pending rows carried forward, in one write transaction: a
-	 * concurrent opener waits and then finds nothing to do, and a failure (BUSY past
-	 * the timeout behind an older writer) is thrown rather than leaving a ledger the
-	 * board cannot write. */
-	private upgradeInquiries(): void {
-		const added: Array<[string, string]> = [["open_floor", "INTEGER"], ["close_floor", "INTEGER"], ["open_grounded", "TEXT"],
-			["open_attempted", "INTEGER NOT NULL DEFAULT 0"], ["open_prompt", "TEXT"], ["close_prompt", "TEXT"]];
-		const columns = () => new Set(this.db.prepare("PRAGMA table_info(inquiries)").all().map((row) => String(row.name)));
-		if (added.every(([name]) => columns().has(name))) return;
-		this.transaction(() => {
-			const before = columns();
-			for (const [name, definition] of added) if (!before.has(name)) this.db.exec(`ALTER TABLE inquiries ADD COLUMN ${name} ${definition}`);
-			// e95b35e kept the start of the turn that last opened or closed the row;
-			// the floor is that start less the 10 s skew (board.ts TURN_SKEW_MS).
-			if (before.has("turn_at") && !before.has("open_floor")) {
-				this.db.exec(`UPDATE inquiries SET open_floor=turn_at-10001 WHERE turn_at IS NOT NULL AND state='open';
-				 UPDATE inquiries SET close_floor=turn_at-10001 WHERE turn_at IS NOT NULL AND state<>'open'`);
-			}
-			// Builds before open_attempted may have sent an open whose reply was lost.
-			// Marking every unlanded row costs at most one replayed open; a close sent
-			// without it could duplicate a committed open.
-			if (!before.has("open_attempted")) this.db.exec("UPDATE inquiries SET open_attempted=1 WHERE ref IS NULL AND landing_error IS NULL");
-		});
 	}
 	close(): void { this.db.close(); }
 	/** Scrubs this plugin's own credentials and OAuth-shaped values from captured text. */
 	redactor(): Redactor { return credentialRedactor(this.home, this.config); }
 	transaction<T>(fn: () => T): T {
 		this.db.exec("BEGIN IMMEDIATE");
+		return this.finish(fn);
+	}
+	/** As transaction(), but SQLite's writer wait does not block the event loop: the write
+	 * lock is polled (each attempt with no busy wait of its own) for up to the usual
+	 * 3 s, so a caller's deadline timer still fires while another process writes.
+	 * `waiting` runs before every retry and may throw to give up; nothing is written then.
+	 * A WriterBusy thrown by `fn` (another database's Store.immediate) rolls this
+	 * transaction back and retries it the same way. */
+	async writeTransaction<T>(fn: () => T, waiting: () => void = () => {}): Promise<T> {
+		const until = Date.now() + WRITER_WAIT_MS;
+		for (;;) {
+			if (this.begin()) {
+				try { return this.finish(fn); }
+				catch (error) { if (!(error instanceof WriterBusy) || Date.now() >= until) throw error; }
+			} else if (Date.now() >= until) throw new WriterBusy();
+			await pause();
+			waiting();
+		}
+	}
+	/** A transaction that does not wait for the write lock: WriterBusy when another
+	 * process holds it. For a write nested in another database's writeTransaction. */
+	immediate<T>(fn: () => T): T {
+		if (!this.begin()) throw new WriterBusy();
+		return this.finish(fn);
+	}
+	/** BEGIN IMMEDIATE without SQLite's busy wait: false when another process writes. */
+	private begin(): boolean {
+		this.db.exec("PRAGMA busy_timeout=0");
+		try { this.db.exec("BEGIN IMMEDIATE"); return true; }
+		catch (error) { if (!busy(error)) throw error; return false; }
+		finally { this.db.exec(`PRAGMA busy_timeout=${WRITER_WAIT_MS}`); }
+	}
+	private finish<T>(fn: () => T): T {
 		try { const result = fn(); this.db.exec("COMMIT"); return result; }
 		catch (error) { this.db.exec("ROLLBACK"); throw error; }
 	}
@@ -177,18 +212,18 @@ export class Store {
 	 * another path for the same file: that path reuses the source and its cursor
 	 * instead of re-reading the file from byte 0. The id scheme is unchanged so that
 	 * existing sources keep their cursors. */
-	source(session: string, path: string, context?: string): Source {
+	source(session: string, path: string, context?: string, identity?: string | null): Source {
 		const id = digest(JSON.stringify([session, path]));
 		return this.transaction(() => {
 			const existing = this.db.prepare("SELECT * FROM sources WHERE id=?").get(id) as unknown as Source | undefined;
-			if (existing && !existing.sealed) return this.tag(existing, context);
+			if (existing && !existing.sealed) return this.identify(this.tag(existing, context), identity);
 			const alias = path ? this.alias(session, id, path) : undefined;
-			if (alias) return this.tag(alias, context);
+			if (alias) return this.identify(this.tag(alias, context), identity);
 			// A source sealed by a graph switch stays sealed.
 			if (existing) return existing;
 			const segment = `agent:${randomUUID()}`;
-			this.db.prepare("INSERT INTO sources(id,session,path,segment,last_seen,client_context) VALUES (?,?,?,?,?,?)")
-				.run(id, session, path, segment, Date.now(), context ?? null);
+			this.db.prepare("INSERT INTO sources(id,session,path,segment,last_seen,client_context,session_identity) VALUES (?,?,?,?,?,?,?)")
+				.run(id, session, path, segment, Date.now(), context ?? null, identity ?? null);
 			this.db.prepare("INSERT INTO segments(id,source) VALUES (?,?)").run(segment, id);
 			return this.db.prepare("SELECT * FROM sources WHERE id=?").get(id) as unknown as Source;
 		});
@@ -216,6 +251,18 @@ export class Store {
 		if (!context || source.client_context) return source;
 		this.db.prepare("UPDATE sources SET client_context=? WHERE id=?").run(context, source.id);
 		return { ...source, client_context: context };
+	}
+	/** A source's identity is fixed by its first valid declaration. A later hook that
+	 * declares nothing, part of it, or something else leaves it as it is; a different
+	 * value is noted on stderr (never on stdout, which carries hook output). */
+	private identify(source: Source, identity?: string | null): Source {
+		if (!identity || source.session_identity === identity) return source;
+		if (source.session_identity) {
+			process.stderr.write("loom-memory: this session already declared its agent; a different declaration was ignored.\n");
+			return source;
+		}
+		this.db.prepare("UPDATE sources SET session_identity=? WHERE id=?").run(identity, source.id);
+		return { ...source, session_identity: identity };
 	}
 	/** Stores written before 0.4.1 can hold two live sources for one transcript file,
 	 * both polled forever and each uploading every line. Keep the furthest cursor that
@@ -273,6 +320,10 @@ export class Store {
 		this.db.prepare("INSERT OR IGNORE INTO outbox(id,segment,body,bytes) VALUES (?,?,?,?)")
 			.run(event.idempotency_key, source.segment, body, bytes);
 		this.set("queueBytes", pending + bytes);
+		// The segment keeps the identity its episodes carried, for its session-end:
+		// a later rename, or the source's identity in another graph, cannot change it.
+		const identity = event.metadata.session_identity;
+		if (identity) this.db.prepare("UPDATE segments SET session_identity=? WHERE id=?").run(JSON.stringify(identity), source.segment);
 		this.db.prepare("UPDATE sources SET last_seen=?,error=NULL WHERE id=?").run(Date.now(), source.id);
 	}
 	markEnded(session: string): void {

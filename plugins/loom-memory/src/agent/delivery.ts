@@ -3,7 +3,7 @@ import { collectAll } from "./collector.js";
 import { Store } from "./store.js";
 import { captureLock } from "./capture-lock.js";
 import { accessToken } from "./auth.js";
-import { rememberGrounding } from "./board.js";
+import { decodeIdentity, redactIdentity } from "./session-identity.js";
 
 interface DeliveryState { retryAt: number; failures: number; lastSuccess: number; error?: string }
 export class DeliveryError extends Error {
@@ -13,7 +13,7 @@ export class CredentialUnavailableError extends Error {
 	constructor() { super("Loom authentication is unavailable; the request was not sent."); }
 }
 
-export function deadUploader(pid: unknown): boolean {
+function deadUploader(pid: unknown): boolean {
 	// Legacy leases have no PID and retain their original expiry. A live/reused
 	// PID or permission error is not evidence that it is safe to take the lease.
 	if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -65,12 +65,9 @@ export async function drain(store: Store, fetcher = fetch, force = false): Promi
 			const bytes = rows.reduce((sum, row) => sum + row.bytes, 0);
 			const full = rows.length >= store.config.batchEvents || bytes >= store.config.batchBytes / 2;
 			if (!force && !full && Date.now() - state.lastSuccess < store.config.flushMs) return;
-			const response = await api<{ results: Array<{ idempotency_key: string; episode_id?: number }> }>(store, "/ingest/episodes/batch", { episodes: rows.map((row) => JSON.parse(row.body)) }, fetcher);
-			const confirmed = new Map(response.results?.map((item) => [item.idempotency_key, item.episode_id]));
+			const response = await api<{ results: Array<{ idempotency_key: string }> }>(store, "/ingest/episodes/batch", { episodes: rows.map((row) => JSON.parse(row.body)) }, fetcher);
+			const confirmed = new Set(response.results?.map((item) => item.idempotency_key));
 			if (rows.some((row) => !confirmed.has(row.id))) throw new Error("Incomplete batch acknowledgement");
-			// Before ack: the queued rows are the only copy of these acknowledgements.
-			// A failure here retries the batch (idempotent); one after ack would lose them.
-			rememberGrounding(store, rows, confirmed);
 			store.ack(rows);
 			const metrics = store.get("metrics", { batches: 0, events: 0, bytes: 0 });
 			store.set("metrics", { batches: metrics.batches + 1, events: metrics.events + rows.length, bytes: metrics.bytes + bytes });
@@ -78,11 +75,15 @@ export async function drain(store: Store, fetcher = fetch, force = false): Promi
 		// Capture acknowledgements precede segmentation. No session-end request can
 		// overtake an episode in its segment, including after a restart or 429.
 		// Servers before nd-cloud#588 strip the unknown client_context key.
-		const ready = store.db.prepare(`SELECT segments.id AS id, sources.client_context AS context FROM segments
+		const ready = store.db.prepare(`SELECT segments.id AS id, sources.client_context AS context,
+		 segments.session_identity AS identity FROM segments
 		 LEFT JOIN sources ON sources.id=segments.source WHERE segments.closed=1 AND segments.finalized=0
 		 AND NOT EXISTS (SELECT 1 FROM outbox WHERE segment=segments.id) LIMIT 1`).get();
 		if (ready) {
-			await api(store, "/ingest/session-end", { session_id: ready.id, ...(ready.context ? { client_context: ready.context } : {}) }, fetcher);
+			// The identity snapshotted with the segment's episodes, scrubbed again here.
+			const identity = redactIdentity(decodeIdentity(ready.identity as string | null), (text) => store.redactor().text(text));
+			await api(store, "/ingest/session-end", { session_id: ready.id, ...(ready.context ? { client_context: ready.context } : {}),
+				...(identity ? { session_identity: identity } : {}) }, fetcher);
 			store.db.prepare("UPDATE segments SET finalized=1 WHERE id=?").run(ready.id as string);
 		}
 		if (rows.length || ready) store.set("delivery", { retryAt: 0, failures: 0, lastSuccess: Date.now() });

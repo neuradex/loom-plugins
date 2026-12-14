@@ -4,11 +4,11 @@ import { arch, platform, release } from "node:os";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { accessToken } from "./auth.js";
-import type { Scope } from "./routing.js";
+import { RoutingError, type Scope } from "./routing.js";
 import { REDACTED } from "./redact.js";
 import type { Store } from "./store.js";
 
-const VERSION = "0.5.0";
+const VERSION = "0.4.6";
 const MAX_TRANSCRIPT_BYTES = 1536 * 1024;
 const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
 const scopeArgs = {
@@ -74,7 +74,7 @@ export function registerBugReportTools(server: McpServer, getStore: (scope: Scop
 	const json = (value: unknown, isError = false) => ({ content: [{ type: "text" as const, text: JSON.stringify(value) }], ...(isError ? { isError } : {}) });
 	const run = async (scope: Scope, fn: (store: Store) => Promise<unknown>) => {
 		try { return json(await fn(await getStore(scope))); }
-		catch (error) { return json({ error: error instanceof Error && error.name === "Error" ? error.message : "Bug report preparation failed. Check memory_status and retry preparation." }, true); }
+		catch (error) { return json({ error: error instanceof Error && (error.name === "Error" || error instanceof RoutingError) ? error.message : "Bug report preparation failed. Check memory_status and retry preparation." }, true); }
 	};
 	server.registerTool("prepare_bug_report", {
 		description: "Prepare a Loom bug report requested by the user, like CLI /bug-report. Collects plugin/host diagnostics and optionally this session's registered transcript. Redacts known credentials and returns a frozen local draft with an exact preview; nothing is uploaded. Show the report and attachment summary to the user before submit_bug_report. Diagnostics are support data, not memories.",

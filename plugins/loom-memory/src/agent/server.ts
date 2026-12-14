@@ -2,14 +2,15 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { api, CredentialUnavailableError, DeliveryError } from "./delivery.js";
 import { Store } from "./store.js";
-import { digest } from "./config.js";
+import { digest, NotConnectedError } from "./config.js";
 import type { Scope } from "./routing.js";
 import { accessToken } from "./auth.js";
 import { SERVER_INSTRUCTIONS } from "./hooks.js";
 import { createMemoryClient } from "../memory.js";
+import { AuthRefreshError, httpMarginMs, memoryFailureMessage, TOOL_DEADLINE_MS, ToolDeadlineError } from "./failure.js";
+import { RoutingError } from "./routing.js";
 import { registerBugReportTools } from "./bug-report.js";
 import { readSession, SESSION_DEFAULT_CHARS, SESSION_DEFAULT_LIMIT, SESSION_MAX_CHARS, SESSION_MAX_LIMIT, SESSION_MIN_CHARS, SESSION_REF } from "./session.js";
-import { closeInquiry, openInquiry, openInquiries, snapshot, turnHeld } from "./board.js";
 
 const ref = z.string().regex(/^(kn|tp|ep):\d+$/);
 const receiptArg = z.string().uuid().optional().describe("Receipt from the current Loom hook context. Omit only when hooks are unavailable.");
@@ -21,25 +22,6 @@ function active(store: Store, id: string): Receipt {
 	if (!receipt || receipt.state !== "open") throw new Error("This receipt is not active. Use the receipt from the current turn's Loom context.");
 	return receipt;
 }
-/** How recently a session must have shown activity to count as live for a
- * receipt-free board call. A session that crashed without SessionEnd ages out. */
-const LIVE_SESSION_MS = 6 * 3_600_000;
-/** Board tools act on one host session. The receipt is the bridge from an MCP call
- * to that session; without one, the only live host session in this graph is the
- * honest guess, and two candidates are none. Live means a capture source that has
- * not ended or moved to another graph, or a file touched (touches are cleared at
- * SessionEnd), within LIVE_SESSION_MS; a session whose every source has ended or
- * moved is not live even if it touched files. Board history (inquiries) is not
- * activity: an ended session's questions stay in the ledger. */
-function liveSession(store: Store): string {
-	const recent = store.db.prepare(`SELECT session, MAX(at) at FROM (
-	 SELECT session, last_seen at FROM sources WHERE ended=0 AND sealed=0 UNION ALL SELECT session, at FROM touches)
-	 WHERE at>? AND session NOT LIKE '%:agent:%'
-	 AND session NOT IN (SELECT session FROM sources GROUP BY session HAVING MAX(ended=0 AND sealed=0)=0)
-	 GROUP BY session ORDER BY at DESC LIMIT 2`).all(Date.now() - LIVE_SESSION_MS);
-	if (recent.length !== 1) throw new Error("Pass the current turn's receipt so the inquiry joins this session's board.");
-	return String(recent[0]!.session);
-}
 function expose(store: Store, id: string | undefined, refs: string[]): void {
 	if (!id) return;
 	store.transaction(() => {
@@ -50,35 +32,78 @@ function expose(store: Store, id: string | undefined, refs: string[]): void {
 	});
 }
 
-export function createAgentServer(source: Store | ((scope?: Scope) => Promise<Store>), fetcher = fetch, status?: (scope?: Scope) => Promise<unknown>): McpServer {
-	const server = new McpServer({ name: "loom-memory", version: "0.5.0" }, { instructions: SERVER_INSTRUCTIONS });
+/** Marks the supervisor's liveness probe, which must not start a login listener. */
+export const HEARTBEAT_META = "loom-memory/heartbeat";
+
+interface Call { signal: AbortSignal; http: AbortSignal; httpDeadlineAt: number; sent: boolean }
+
+export function createAgentServer(source: Store | ((scope?: Scope) => Promise<Store>), fetcher = fetch,
+	status?: (scope?: Scope, options?: { startLogin?: boolean }) => Promise<unknown>, notSignedIn?: () => Promise<string>,
+	options: { toolDeadlineMs?: number | undefined } = {}): McpServer {
+	const deadlineMs = options.toolDeadlineMs ?? TOOL_DEADLINE_MS;
+	const server = new McpServer({ name: "loom-memory", version: "0.4.6" }, { instructions: SERVER_INSTRUCTIONS });
 	const getStore = async (scope: Scope) => typeof source === "function" ? source(scope) : source;
 	registerBugReportTools(server, getStore, fetcher);
-	const memoryFor = (store: Store) => createMemoryClient(store.config.url, { fetch: fetcher });
-	const authFor = async (store: Store) => ({ token: await accessToken(store.home, store.config, fetcher), graph: store.config.graph });
-	const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value) }] });
-	const run = async (fn: (store: Store) => Promise<unknown> | unknown, scope: Scope = {}) => {
-		try { return json(await fn(await getStore(scope))); }
-		catch (error) { return { ...json({ error: error instanceof Error && !["ZodError", "SyntaxError"].includes(error.name) ? error.message : "Invalid Loom configuration or response." }), isError: true }; }
-	};
-	/** The session a board call acts on, and its board: the graph the session is in
-	 * now. Questions stay in the graph where they were opened (they land there); after
-	 * a switch the board shows the new graph's, and a receipt from before the switch
-	 * reaches the session, not the graph it left. Only the current turn's receipt is
-	 * accepted: an earlier one would bypass the live-session check and act on another
-	 * session's board. The one exception is the board's own forced follow-up: its Stop
-	 * sealed a receipt whose use was already reported, and that receipt is still the
-	 * turn's only one. */
-	const boardTarget = async (store: Store, receipt: string | undefined): Promise<{ store: Store; session: string }> => {
-		if (!receipt) return { store, session: liveSession(store) };
-		const row = store.db.prepare("SELECT * FROM receipts WHERE id=?").get(receipt) as unknown as Receipt | undefined;
-		if (!row) throw new Error("This Loom receipt was not found in the current account.");
-		const current = typeof source === "function" ? await source({ session: row.session }) : store;
-		if (row.state !== "open") {
-			const latest = store.db.prepare("SELECT id FROM receipts WHERE session=? ORDER BY rowid DESC LIMIT 1").get(row.session) as { id: string } | undefined;
-			if (latest?.id !== receipt || !turnHeld(current, row.session)) throw new Error("This receipt is not active. Use the receipt from the current turn's Loom context.");
+	// Requests carry the call's HTTP deadline, so one the agent was told failed cannot
+	// commit afterwards. `sent` records that a request may have left this machine.
+	const memoryFor = (store: Store, call: Call) => createMemoryClient(store.config.url, { signal: call.http, fetch: (async (url, init) => {
+		init?.signal?.throwIfAborted();
+		// Timers cannot fire while synchronous work (routing, SQLite) holds the event loop,
+		// so the signal alone can be late: check the clock before anything is sent.
+		if (Date.now() >= call.httpDeadlineAt) throw new ToolDeadlineError(deadlineMs);
+		call.sent = true;
+		return fetcher(url, init);
+	}) as typeof fetch });
+	// A refresh that stalls or cannot connect fails before memory is asked anything.
+	// It deliberately does not take the call's deadline: aborting a refresh after the
+	// server rotated the refresh token would lose the new one and force a reconnect.
+	// It stays bounded by its own 8 s timeout (auth.ts) and saves the rotated token.
+	const authFor = async (store: Store) => {
+		try { return { token: await accessToken(store.home, store.config, fetcher), graph: store.config.graph }; }
+		catch (error) {
+			if (!(error instanceof Error)) throw error;
+			if (["TimeoutError", "AbortError"].includes(error.name)) throw new AuthRefreshError("timeout");
+			if (error.name === "TypeError") throw new AuthRefreshError("unreachable");
+			if (["ZodError", "SyntaxError"].includes(error.name)) throw new AuthRefreshError("invalid_response");
+			throw error;
 		}
-		return { store: current, session: row.session };
+	};
+	const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value) }] });
+	// The whole call, auth included, races one deadline below the supervisor's; its HTTP
+	// requests end a little earlier (httpMarginMs) so a partial answer can still return.
+	// A call that loses keeps no request open, and `signal` stops it recording exposure
+	// the agent never saw. `write` marks calls whose outcome is unknown once sent.
+	const run = async (fn: (store: Store, call: Call) => Promise<unknown> | unknown, scope: Scope = {}, write = false) => {
+		const controller = new AbortController();
+		const httpMs = deadlineMs - httpMarginMs(deadlineMs);
+		const call: Call = { signal: controller.signal, http: AbortSignal.any([controller.signal, AbortSignal.timeout(httpMs)]),
+			httpDeadlineAt: Date.now() + httpMs, sent: false };
+		const deadlineAt = Date.now() + deadlineMs;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const deadline = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => { controller.abort(); reject(new ToolDeadlineError(deadlineMs)); }, deadlineMs);
+		});
+		try { return json(await Promise.race([(async () => fn(await getStore(scope), call))(), deadline])); }
+		catch (caught) {
+			let error = caught;
+			// The sign-in guidance races the same deadline: once it has passed, the bounded
+			// failure answers instead of a link that is still being prepared.
+			if (error instanceof NotConnectedError && notSignedIn) {
+				const notConnected = error;
+				// A timer can be late while synchronous work holds the event loop: the clock decides.
+				if (controller.signal.aborted || Date.now() >= deadlineAt) error = new ToolDeadlineError(deadlineMs);
+				else try {
+					const guidance = await Promise.race([notSignedIn().catch(() => notConnected.message), deadline]);
+					// Guidance that started in time can still hold the event loop past the
+					// deadline and win the race before the timer fires: the clock decides again.
+					if (controller.signal.aborted || Date.now() >= deadlineAt) throw new ToolDeadlineError(deadlineMs);
+					return { ...json({ error: guidance }), isError: true };
+				} catch (late) { error = late; }
+			}
+			const failure = memoryFailureMessage(error, write, call.sent);
+			if (failure) return { ...json({ error: failure }), isError: true };
+			return { ...json({ error: error instanceof Error && !["ZodError", "SyntaxError"].includes(error.name) ? error.message : "Invalid Loom configuration or response." }), isError: true };
+		} finally { clearTimeout(timer); controller.abort(); }
 	};
 	server.registerTool("memory_search", {
 		description: "Search past experiences, decisions and knowledge in Loom. A result being read is not proof it was used. " +
@@ -89,9 +114,10 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 			types: z.array(z.enum(["knowledge", "topic", "episode"])).min(1).optional().describe("Restrict result kinds. Default: all three."),
 		},
 		annotations: { readOnlyHint: true },
-	}, async ({ query, receipt, cwd, limit, types }) => run(async (store) => {
+	}, async ({ query, receipt, cwd, limit, types }) => run(async (store, call) => {
 		if (receipt) active(store, receipt);
-		const result = await memoryFor(store).query(await authFor(store), { text: query, limit, types });
+		const result = await memoryFor(store, call).query(await authFor(store), { text: query, limit, types });
+		call.signal.throwIfAborted();
 		expose(store, receipt, result.results.map((hit) => hit.ref));
 		return result.results.some((hit) => hit.type === "episode" || hit.ref.startsWith("ep:"))
 			? { ...result, next: "ep: results are single utterances. read_session with ref: <ep ref> reads the meeting or conversation around one in order." }
@@ -100,9 +126,10 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	server.registerTool("memory_read", {
 		description: "Read exact stored evidence using refs returned by recall or memory_search. An episode carries its session_id when it has one; read_session reads that session in order.",
 		inputSchema: { refs: z.array(ref).min(1).max(5), receipt: receiptArg, cwd: cwdArg }, annotations: { readOnlyHint: true },
-	}, async ({ refs, receipt, cwd }) => run(async (store) => {
+	}, async ({ refs, receipt, cwd }) => run(async (store, call) => {
 		if (receipt) active(store, receipt);
-		const result = await memoryFor(store).read(await authFor(store), { refs, max_chars_per_item: 8000 });
+		const result = await memoryFor(store, call).read(await authFor(store), { refs, max_chars_per_item: 8000 });
+		call.signal.throwIfAborted();
 		expose(store, receipt, result.results.map((hit) => hit.ref)); return result;
 	}, { receipt, cwd }));
 	server.registerTool("read_session", {
@@ -125,9 +152,10 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 			receipt: receiptArg, cwd: cwdArg,
 		},
 		annotations: { readOnlyHint: true },
-	}, async ({ receipt, cwd, ...args }) => run(async (store) => {
+	}, async ({ receipt, cwd, ...args }) => run(async (store, call) => {
 		if (receipt) active(store, receipt);
-		const result = await readSession(memoryFor(store), await authFor(store), args);
+		const result = await readSession(memoryFor(store, call), await authFor(store), args);
+		call.signal.throwIfAborted();
 		// Only the ref the agent asked for joins the offered set: a page holds up to 200
 		// utterances, and a transcript line is not a recall candidate.
 		if (args.ref) expose(store, receipt, [args.ref]);
@@ -136,7 +164,7 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	server.registerTool("remember", {
 		description: "Save a durable fact the user explicitly wants remembered. Search first. This writes user-sourced knowledge; do not use it for your own guesses. Experiences are captured automatically.",
 		inputSchema: { content: z.string().min(1), title: z.string().optional(), receipt: receiptArg, cwd: cwdArg }, annotations: { readOnlyHint: false, destructiveHint: false },
-	}, async ({ content, title, receipt, cwd }) => run(async (store) => memoryFor(store).remember(await authFor(store), { content, title }), { receipt, cwd }));
+	}, async ({ content, title, receipt, cwd }) => run(async (store, call) => memoryFor(store, call).remember(await authFor(store), { content, title }), { receipt, cwd }, true));
 	server.registerTool("report_memory_use", {
 		description: "Report the complete set of offered memories actually used on this turn, just before finishing. Empty means explicitly none. Only a completed turn sends feedback; a missing report stays unknown.",
 		inputSchema: { receipt: z.string().uuid(), picked: z.array(ref).max(64) }, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
@@ -149,53 +177,17 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 		store.db.prepare("UPDATE receipts SET picked=? WHERE id=?").run(encoded, id);
 		return { recorded: true, delivery: "after_turn_completion" };
 	}), { receipt: id }));
-	// Tool descriptions beat the system prompt: they are read right before the call.
-	// Keep them in step with SERVER_INSTRUCTIONS; a stricter threshold here alone
-	// reproduced zero calls in Loom CLI even after the prompt was fixed.
-	server.registerTool("inquiry_open", {
-		description: "Register a question whose answer will take a hunt — a grep, several files, tracing a call path. Open it before you start digging, or the moment you notice you are already digging; if you only realize afterwards, open it then and close it right away with what you found. You are expected to answer it yourself. Closed questions are written to the graph and come back to later sessions, so the next one skips your hunt.",
-		inputSchema: { question: z.string().trim().min(1).max(2000).describe("The question, one self-contained sentence"), why: z.string().max(2000).optional().describe("What it would decide / what you would do differently (optional)"), receipt: receiptArg, cwd: cwdArg },
-		annotations: { readOnlyHint: false, destructiveHint: false },
-	}, async ({ question, why, receipt, cwd }) => run(async (scoped) => {
-		const { store, session } = await boardTarget(scoped, receipt);
-		const item = openInquiry(store, session, question, why);
-		return { id: item.id, title: item.title, anchors: item.anchors, next: `Close it with inquiry_close("${item.id}", answer, grounded) the moment you learn the answer.` };
-	}, { receipt, cwd }));
-	server.registerTool("inquiry_close", {
-		description: "Close an open question with what you learned, the moment you learn it. Write the answer for someone who has the question and nothing else — put the path, symbol, or value in it. The files you opened are recorded automatically; pass grounded only to narrow it to what actually settled the question. Use status 'abandoned' if you could not settle it and say what you ruled out.",
-		inputSchema: {
-			id: z.string().min(1).describe("The inquiry id, e.g. q2"), answer: z.string().trim().min(1).max(32_000).describe("What you learned, self-contained"),
-			grounded: z.array(z.string().min(1)).max(16).optional().describe("Optional anchors that settled it, e.g. file:<repo path> or sym:<repo path>#<symbol>"),
-			status: z.enum(["resolved", "abandoned"]).optional(), receipt: receiptArg, cwd: cwdArg,
-		},
-		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
-	}, async ({ id, answer, grounded, status, receipt, cwd }) => run(async (scoped) => {
-		const { store, session } = await boardTarget(scoped, receipt);
-		const result = closeInquiry(store, session, id, { answer, grounded, status });
-		if (!result.ok) {
-			const open = openInquiries(store, session).map((item) => `"${item.id}" (${item.title.slice(0, 50)})`).join(", ");
-			throw new Error(`inquiry_close failed: ${result.reason}. Open right now: ${open || "(none)"}.${result.reason === "empty_answer" ? " An empty answer erases the question instead of closing it." : ""}`);
-		}
-		return { id: result.item.id, state: result.item.state, grounded: result.item.grounded, delivery: "queued_to_graph" };
-	}, { receipt, cwd }));
-	server.registerTool("inquiry_list", {
-		description: "Show this session's working board: open and closed inquiries with their grounding and graph refs, and the mirrored task list.",
-		inputSchema: { receipt: receiptArg, cwd: cwdArg }, annotations: { readOnlyHint: true },
-	}, async ({ receipt, cwd }) => run(async (scoped) => {
-		const { store, session } = await boardTarget(scoped, receipt);
-		const board = snapshot(store, session);
-		return { todos: board.todos, inquiries: board.inquiries.map((item) => ({
-			id: item.id, state: item.state, title: item.title, why: item.why, answer: item.answer, grounded: item.grounded,
-			ref: item.ref ? `kn:${item.ref}` : null, landed: item.landed === item.state, ...(item.landing_error ? { landing_error: item.landing_error } : {}),
-		})) };
-	}, { receipt, cwd }));
 	server.registerTool("memory_status", {
-		description: "Show capture backlog, blocked sources and delivery state without exposing credentials or conversation content.",
+		description: "Show capture backlog, blocked sources and delivery state without exposing credentials or conversation content. When Loom is not signed in it returns login_url: a link for the person to open in a browser, after which capture starts by itself.",
 		inputSchema: { receipt: receiptArg, cwd: cwdArg }, annotations: { readOnlyHint: true },
-	}, async ({ receipt, cwd }) => {
+	}, async ({ receipt, cwd }, extra) => {
 		if (!status) return run((store) => store.status());
-		try { return json(await status({ receipt, cwd })); }
-		catch { return { ...json({ error: "Loom status is temporarily unavailable. Existing queues are retained." }), isError: true }; }
+		try { return json(await status({ receipt, cwd }, { startLogin: extra._meta?.[HEARTBEAT_META] !== true })); }
+		catch (error) {
+			// A receipt from another account or a missing scope is the agent's to fix: say so.
+			if (error instanceof RoutingError) return { ...json({ error: error.message }), isError: true };
+			return { ...json({ error: "Loom status is temporarily unavailable. Existing queues are retained." }), isError: true };
+		}
 	});
 	return server;
 }

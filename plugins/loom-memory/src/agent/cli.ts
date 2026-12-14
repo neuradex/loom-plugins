@@ -4,13 +4,24 @@ import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { dataHome, NotConnectedError, readConfig, saveConfig } from "./config.js";
 import { captureHook, hookLockWaitMs, recallHook, startFinalDrain } from "./hooks.js";
-import { boardHookAcross, sealReported, stopEndsTurn } from "./board.js";
 import { sessionOrientation } from "./orientation.js";
 import { readSettings } from "./settings.js";
-import { connectionHook, createRuntime } from "./runtime.js";
+import { adoptEnrollment, connectionHook, createRuntime, mergeHookOutput } from "./runtime.js";
+import { ALREADY_CONNECTED, CODE_TTL_TEXT, detachedListener, directLoginLink, finishLoginFromUrl, LoginError, loginLink, runLoginListener, shellQuote } from "./login.js";
+import { currentEnrollment } from "./auth.js";
+import { Routing } from "./routing.js";
 import { createSupervisedServer } from "./supervisor.js";
 
 process.umask(0o077);
+const CLI_PATH = fileURLToPath(import.meta.url);
+/** Hooks and the MCP worker hand out a login link served by a detached listener. A
+ * hook waits for a listener's cold start only until its sign-in deadline below (about
+ * 6 seconds when nothing else ran first); memory_status waits up to 8, `login` up to 10. */
+const LOGIN = { launch: detachedListener(CLI_PATH), cliPath: CLI_PATH, loginWaitMs: 8_000 };
+/** Hooks have 12 seconds: their sign-in part aims to be done 9 seconds after this
+ * process started, whatever capture and recall took before it, leaving room for a
+ * listener probe (1.5 s at most) that overruns. */
+const hookDeadline = () => Date.now() - process.uptime() * 1_000 + 9_000;
 async function stdin(): Promise<unknown> {
 	const chunks: Buffer[] = []; let bytes = 0;
 	for await (const chunk of process.stdin) {
@@ -29,11 +40,58 @@ async function main(): Promise<void> {
 		await authLock(dataHome(), () => saveConfig(config));
 		console.log("Loom Memory configured. Full experience capture is enabled unless capture=false was supplied."); return;
 	}
+	if (command === "login-listener") {
+		// Detached; started by a hook, memory_status or `login`. Prints nothing.
+		const stop = new AbortController();
+		for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.once(signal, () => stop.abort());
+		await runLoginListener(dataHome(), { cliPath: CLI_PATH, stop: stop.signal, onFinished: async () => {
+			const routing = new Routing(dataHome());
+			try { await adoptEnrollment(routing); } finally { routing.close(); }
+		} });
+		return;
+	}
+	if (command === "login") {
+		// For a person at a terminal on this host, e.g. when the browser is on another machine.
+		const home = dataHome();
+		const current = await currentEnrollment(home);
+		if (current?.oauth && !current.oauth.needsReconnect) { console.log("Loom is already signed in on this machine."); return; }
+		if (process.argv[3] === "--callback") {
+			const outcome = await finishLoginFromUrl(home, process.argv[4] ?? "");
+			console.log(outcome === ALREADY_CONNECTED ? "Loom is already signed in on this machine; nothing was changed."
+				: `Loom is connected. Memory capture and recall start by themselves.${typeof outcome === "object" ? ` ${outcome.signed_in}` : ""}`); return;
+		}
+		const link = await loginLink(home, { ...LOGIN, waitMs: 10_000 });
+		if (!link) throw new Error("A Loom login link could not be prepared. Check the network connection and retry.");
+		// The local link is ready as soon as the listener is; print it before asking Loom
+		// for anything.
+		console.log(["Sign in to Loom with a browser on this machine:", `  ${link.url}`, "",
+			"Browser on another machine? Either forward the port and open the link above there:",
+			`  ssh -L ${link.port}:127.0.0.1:${link.port} <this host>`].join("\n"));
+		let direct: Awaited<ReturnType<typeof directLoginLink>>;
+		try { direct = await directLoginLink(home); }
+		catch (error) {
+			console.log(error instanceof LoginError && /already signed in/.test(error.message) ? error.message
+				: "A one-time direct link for another machine could not be prepared now (Loom unreachable); retry `login` later or forward the port.");
+			return;
+		}
+		// Another session may have replaced the listener meanwhile: everything below names
+		// the listener that issued the direct link.
+		if (direct.port !== link.port) {
+			console.log(["", "The login listener was just replaced; use this link and port instead of the ones above:", `  ${direct.local.url}`,
+				`  ssh -L ${direct.port}:127.0.0.1:${direct.port} <this host>`].join("\n"));
+		}
+		console.log([
+			"or open this one-time link there (valid for 10 minutes; do not share it):", `  ${direct.url}`,
+			`then copy the address of the page that fails to load (it starts with http://127.0.0.1:${direct.port}/callback?) and, within ${CODE_TTL_TEXT}, run:`,
+			`  node ${shellQuote(CLI_PATH)} login --callback '<address>'`,
+		].join("\n"));
+		return;
+	}
 	if (!["hook", "mcp", "mcp-worker", "flush", "status"].includes(command ?? "")) {
-		console.log("Usage: node cli.js configure < config.json | mcp | hook | flush | status"); return;
+		console.log("Usage: node cli.js configure < config.json | login | mcp | hook | flush | status"); return;
 	}
 	if (command === "mcp") {
-		const supervisor = createSupervisedServer(fileURLToPath(import.meta.url));
+		const supervisor = createSupervisedServer(CLI_PATH);
 		const shutdown = () => { void supervisor.close().finally(() => process.exit(0)); };
 		// The SDK's stdio transport does not close itself on stdin EOF. Without
 		// this, the heartbeat keeps an orphaned supervisor and worker alive.
@@ -45,7 +103,7 @@ async function main(): Promise<void> {
 	if (command === "mcp-worker") {
 		// Also handles abrupt supervisor death: its private stdin pipe reaches EOF.
 		process.stdin.once("end", () => process.exit(0));
-		const runtime = createRuntime();
+		const runtime = createRuntime(dataHome(), fetch, LOGIN);
 		let pumping = false;
 		const pump = async () => {
 			if (pumping) return;
@@ -62,7 +120,7 @@ async function main(): Promise<void> {
 		void pump(); return;
 	}
 	if (command === "status") {
-		const runtime = createRuntime();
+		const runtime = createRuntime(dataHome(), fetch, LOGIN);
 		try { console.log(JSON.stringify(await runtime.status(), null, 2)); } finally { runtime.close(); }
 		return;
 	}
@@ -70,7 +128,7 @@ async function main(): Promise<void> {
 	let config;
 	try { config = await readConfig(); }
 	catch (error) {
-		if (input && error instanceof NotConnectedError) { console.log(JSON.stringify(await connectionHook(input))); return; }
+		if (input && error instanceof NotConnectedError) { console.log(JSON.stringify(await connectionHook(input, dataHome(), { ...LOGIN, deadline: hookDeadline() }))); return; }
 		throw error;
 	}
 	const runtime = createRuntime();
@@ -79,40 +137,33 @@ async function main(): Promise<void> {
 			const event = String(input.hook_event_name ?? "");
 			// Only cursor and receipt work holds the lock, and only for a wait that
 			// ends before the host's hook timeout would.
-			const { store, project, captureError, board } = await captureLock(dataHome(), async () => {
+			const { store, project, captureError } = await captureLock(dataHome(), async () => {
 				await runtime.routing.recover();
 				const selected = await runtime.routing.select({ session: typeof input.session_id === "string" ? input.session_id : undefined,
 					cwd: typeof input.cwd === "string" ? input.cwd : undefined });
 				if (event === "UserPromptSubmit") {
 					for (const prior of await runtime.routing.all()) prior.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(String(input.session_id ?? ""));
 				}
-				// The board reads and writes SQLite only; it shares the lock with capture.
-				// It runs first: a Stop it blocks does not end the turn, so receipts stay open.
-				const board = boardHookAcross(selected.store, await runtime.routing.all(), input);
-				const endsTurn = stopEndsTurn(input, board);
-				const captureError = captureHook(selected.store, input, endsTurn);
+				const captureError = captureHook(selected.store, input);
 				// A switch can leave the current turn's receipt in an earlier graph.
-				// A switch can leave a reported receipt in an earlier graph too.
-				if (board.decision === "block") for (const prior of await runtime.routing.all()) sealReported(prior, String(input.session_id ?? ""));
-				// SessionEnd ends a turn that never reached a completing Stop.
-				if (endsTurn === true || event === "Interrupt" || event === "SessionEnd") {
+				if (event === "Stop" && input.stop_hook_active !== true || event === "Interrupt") {
 					for (const prior of await runtime.routing.all()) {
 						prior.db.prepare("UPDATE receipts SET state=CASE WHEN ? THEN 'aborted' WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'")
 							.run(event === "Interrupt" ? 1 : 0, String(input.session_id ?? ""));
 					}
 				}
-				return { ...selected, captureError, board };
+				return { ...selected, captureError };
 			}, { waitMs: hookLockWaitMs(event) });
 			// Recall is a network round trip; it runs after the lock is released.
-			let output = await recallHook(store, input, fetch, project?.file, captureError, board);
+			let output = await recallHook(store, input, fetch, project?.file, captureError);
 			if (event === "SessionStart") {
 				// The model's orientation and the person's one-line status, once per session.
 				const orientation = sessionOrientation(store, project, readSettings(dataHome(), project?.file));
 				const systemMessage = [output.systemMessage, orientation.systemMessage].filter(Boolean).join("\n");
 				output = { ...output, ...(systemMessage ? { systemMessage } : {}), hookSpecificOutput: { hookEventName: event, additionalContext: orientation.additionalContext } };
 			}
-			console.log(JSON.stringify(config.oauth?.needsReconnect ? { ...output, ...await connectionHook(input) } : output));
-			if (event === "SessionEnd") startFinalDrain(fileURLToPath(import.meta.url));
+			console.log(JSON.stringify(config.oauth?.needsReconnect ? mergeHookOutput(output, await connectionHook(input, dataHome(), { ...LOGIN, deadline: hookDeadline() })) : output));
+			if (event === "SessionEnd") startFinalDrain(CLI_PATH);
 		} else if (command === "flush") {
 			await runtime.pump(true);
 			console.log(JSON.stringify(await runtime.status()));

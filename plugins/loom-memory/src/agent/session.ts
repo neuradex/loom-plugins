@@ -1,3 +1,4 @@
+import { memoryFailureMessage } from "./failure.js";
 import { MemoryApiError, type MemoryAuth, type MemoryClient, type MemorySessionPage, type MemoryTopicSources } from "../memory.js";
 import { renderTranscript } from "./transcript.js";
 
@@ -47,7 +48,7 @@ function pageView(page: MemorySessionPage): PageView {
 			note: "This session has no utterances readable in this graph. Check the session_id (memory_read shows it on an episode) and the session's graph, or start from an ep: ref.",
 		} : {}),
 		utterances_in_page: page.episodes.length,
-		transcript: renderTranscript(page.episodes),
+		transcript: renderTranscript(page.episodes, { agentName: page.agent_name }),
 		next_cursor: page.next_cursor,
 	};
 }
@@ -67,6 +68,8 @@ function explain(error: unknown): Error {
 	if (error.status === 404 && !SESSION_NOT_FOUND_CODES.has(error.code)) return new Error(SERVER_TOO_OLD);
 	const detail = (error.detail as { detail?: unknown } | null)?.detail;
 	if (error.code === "read_timeout") return new Error("The session read hit the memory service's deadline (read_timeout). Retry, or ask for a smaller limit.");
+	const failure = memoryFailureMessage(error);
+	if (failure) return new Error(failure);
 	if (typeof detail === "string" && [400, 404].includes(error.status)) return new Error(`${error.code}: ${detail.replace(/\bwith fetch\b/g, "with memory_read")}`);
 	return error;
 }
