@@ -2,7 +2,7 @@ import { digest } from "./config.js";
 import type { JsonRecord } from "./collector.js";
 import type { Store } from "./store.js";
 import { grokStateKey } from "./grok.js";
-import { REDACTED } from "./redact.js";
+import { readFileSync, statSync } from "node:fs";
 
 /**
  * Grok のターン台帳。セッションごとに 1 つ、グラフに関係なく 1 か所 (登録用ストア = home) に置く。
@@ -73,6 +73,40 @@ function msOrder(ms: number, last = false): string {
 const arrival = (): string => msOrder(Date.now());
 const storesOf = (scope: GrokScope): Store[] => [...new Set([scope.home, ...scope.stores])];
 
+/** 照合のために読むトランスクリプトの上限。移行はセッションごとに 1 回だけ。 */
+const TRANSCRIPT_BYTES = 32 * 1_048_576;
+/** このセッションの Grok のトランスクリプト (どのグラフの sources にあっても) にあるユーザーの発言。
+ * 読めない・壊れた行は飛ばす。 */
+function userPrompts(scope: GrokScope, session: string): string[] {
+	const paths = new Set<string>();
+	for (const store of storesOf(scope)) {
+		for (const row of store.db.prepare("SELECT path FROM sources WHERE session=?").all(session) as Array<{ path?: unknown }>) {
+			if (typeof row.path === "string" && row.path) paths.add(row.path);
+		}
+	}
+	const prompts: string[] = [];
+	for (const path of paths) {
+		let text: string;
+		try {
+			if (statSync(path).size > TRANSCRIPT_BYTES) continue;
+			text = readFileSync(path, "utf8");
+		} catch { continue; }
+		for (const line of text.split("\n")) {
+			let record: { role?: unknown; message?: { role?: unknown; content?: unknown } };
+			try { record = JSON.parse(line); } catch { continue; }
+			if ((record?.role ?? record?.message?.role) !== "user") continue;
+			const content = record.message?.content;
+			if (typeof content === "string") prompts.push(content);
+			else if (Array.isArray(content)) {
+				const texts = content.filter((part) => part && typeof part === "object" && typeof part.text === "string").map((part) => part.text as string);
+				prompts.push(...texts);
+				if (texts.length > 1) prompts.push(texts.join(""), texts.join("\n"));
+			}
+		}
+	}
+	return prompts;
+}
+
 function migrate(scope: GrokScope, session: string): GrokLedger {
 	const ledger: GrokLedger = { v: 2, turns: {} };
 	let best: { order: string; turn: string; state: LegacyState } | undefined;
@@ -104,13 +138,14 @@ function migrate(scope: GrokScope, session: string): GrokLedger {
 		// プロンプトは receipt の行に残っている) なら時刻が分からないものとして扱う。
 		const receipt = typeof state.receipts?.[turn] === "string" ? state.receipts[turn] as string : undefined;
 		const saved = receipt ? store.db.prepare("SELECT context FROM receipts WHERE id=?").get(receipt) as { context?: unknown } | undefined : undefined;
-		// receipt の行は redactor().text(prompt).slice(0, 4000) を保存しているので、伏せ字や切り詰めがあると元の
-		// プロンプトに戻せず digest を照合できない。そのときは、ターンの id が promptId ではなく digest (promptId の
-		// 無いプロンプト。実際の Grok は promptId と時刻を必ず一緒に送る) であることで時計の値と見なす。
-		// promptId のある (時刻のある) 本当のターンは、照合できなくてもミリ秒の規則のまま。
+		// receipt の行は redactor().text(prompt).slice(0, 4000) を保存しているので、伏せ字や切り詰めがあると
+		// その文からは元のプロンプトの digest を作れない。そのときは 7c1af89 が sources に記録したこのセッションの
+		// Grok のトランスクリプトから、ユーザーの発言 (伏せ字も切り詰めも無い元の文) で照合する。どちらでも一致
+		// しなければ (トランスクリプトが読めないときも) promptId のあるターンとしてミリ秒の規則のまま。
+		// id の形 (64 桁の 16 進) では決めない: promptId がその形のこともある。
 		const context = typeof saved?.context === "string" ? saved.context : undefined;
-		const transformed = context !== undefined && (context.length >= 4000 || context.includes(REDACTED));
-		const fallback = context !== undefined && (turn === digest(JSON.stringify([session, null, context])) || (transformed && /^[0-9a-f]{64}$/.test(turn)));
+		const fallback = context !== undefined && (turn === digest(JSON.stringify([session, null, context]))
+			|| userPrompts(scope, session).some((prompt) => turn === digest(JSON.stringify([session, null, prompt]))));
 		const at = !fallback && typeof state.current === "object" && typeof state.current.promptAt === "number" && state.current.promptAt > 0 ? state.current.promptAt : undefined;
 		const order = at !== undefined ? msOrder(at, true) : ledger.turns[turn]?.order ?? "";
 		ledger.turns[turn] = { ...ledger.turns[turn], order, claimed: true };

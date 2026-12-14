@@ -331,8 +331,9 @@ Grok differs from Claude Code in ways the client handles itself:
   turn is current (per-graph state left by an earlier version is merged into it on first use; its
   millisecond prompt time counts as the end of that millisecond, and a turn with no usable time
   yields to any timestamped prompt, including one the earlier version filled in with its own clock
-  because the prompt carried neither `promptId` nor a time; when the saved prompt was redacted or cut
-  at 4000 characters, a turn without `promptId` is taken as such). A prompt becomes the current turn only when its `timestamp` (nanosecond precision)
+  because the prompt carried neither `promptId` nor a time, which is recognised when the turn id is
+  the earlier version's digest of the prompt saved in its receipt or of a user message in the
+  session's recorded Grok transcript; any other turn keeps the millisecond rule). A prompt becomes the current turn only when its `timestamp` (nanosecond precision)
   is strictly later than the current turn's; a prompt with the same timestamp, none or an unreadable
   one, and a replayed `promptId`, neither queries `/retrieve`, closes a receipt nor drops cards. An
   unstamped current turn is compared by the time it arrived. Only the delivery that started a turn
@@ -347,6 +348,9 @@ Grok differs from Claude Code in ways the client handles itself:
   closes at the next prompt or `SessionEnd`, keeping a reported pick. The next prompt, even a blank
   one, also drops the previous turn's cards, so a turn that runs no tool gets no recall. Subagent
   events (`subagentType`) neither start recall, take the parent's cards, nor close its receipt.
+  The working board follows the same turns: only a new turn opens it (its block rides with the held
+  cards), Grok's `Stop` leaves it open, and a named `StopCancelled`/`StopFailure` or `SessionEnd`
+  ends it.
 - **Transcripts.** Grok writes `agent-transcripts/<id>/<id>.jsonl` with `role` outside `message`
   and no `type`, `uuid` or `timestamp`, often several `tool_use` blocks in one line. The collector
   reads those lines as conversation. Tool results are not in that file, so `PostToolUse` and

@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { Store } from "../src/agent/store.js";
 import { digest, validateConfig } from "../src/agent/config.js";
 import { actorOf, appendRecord, collect, shapeOf } from "../src/agent/collector.js";
-import { captureHook, handleHook, recallHook, RECALL_TIMEOUT_MESSAGE, sealsOpenReceipts, type GrokScope } from "../src/agent/hooks.js";
+import { captureHook, currentTurn, handleHook, recallHook, RECALL_TIMEOUT_MESSAGE, sealsOpenReceipts, type GrokScope } from "../src/agent/hooks.js";
 import { isGrokHook } from "../src/agent/grok.js";
 import { orderOf } from "../src/agent/grok-turns.js";
 
@@ -690,11 +690,15 @@ describe("Grok turns: state left by earlier versions", () => {
 
 // 497fb44 で見つかった穴の回帰テスト。どれも 497fb44 では失敗する。
 describe("Grok turns: 7c1af89 clock fallbacks whose saved prompt was redacted or cut", () => {
-	// 7c1af89 と同じ形: ターンの id は元のプロンプトの digest、receipt の行は redactor().text(prompt).slice(0, 4000)。
+	// 7c1af89 と同じ形: ターンの id は元のプロンプトの digest、receipt の行は redactor().text(prompt).slice(0, 4000)、
+	// sources にはこのセッションの Grok のトランスクリプト (ユーザーの発言は元の文のまま) がある。
 	const legacyFallback = (a: Store, raw: string) => {
 		const turn = digest(JSON.stringify(["grok-session", null, raw]));
 		const saved = a.redactor().text(raw).slice(0, 4000);
 		expect(saved).not.toBe(raw);
+		const transcript = join(a.home, "legacy-grok.jsonl");
+		writeFileSync(transcript, JSON.stringify({ role: "user", message: { content: [{ type: "text", text: raw }] } }) + "\n");
+		a.source("grok-session", transcript);
 		a.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,?,?)").run("legacy-receipt", "grok-session", saved, "[]");
 		a.set("grokRecall:grok-session", { current: { turn, promptAt: Date.now() }, receipts: { [turn]: "legacy-receipt" },
 			pending: { turn, at: Date.now(), context: "OLD CARD Receipt: legacy-receipt" } });
@@ -728,5 +732,63 @@ describe("Grok turns: 7c1af89 clock fallbacks whose saved prompt was redacted or
 		expect(states(a)).toEqual(["open"]);
 		expect(states(b)).toEqual([]);
 		expect(context(await tool(b, "c"))).toContain("LEGACY CARD");
+	});
+});
+
+// 077e206 で見つかった穴の回帰テスト。どれも 077e206 では失敗する。
+describe("Grok turns: a 64-hex promptId whose saved prompt was redacted or cut", () => {
+	const ORIGINAL = "2026-12-14T07:00:02.123456789+00:00";
+	const HEX = "ab".repeat(32);
+	const prompts: Array<[string, string]> = [
+		["cut", "z".repeat(4001)],
+		["redacted", "use Authorization: Bearer abcDEF0123456789ghiJKL0123456789xyz now"],
+	];
+	const timings: Array<[string, string]> = [
+		["the same timestamp", ORIGINAL],
+		["a timestamp one nanosecond earlier", "2026-12-14T07:00:02.123456788+00:00"],
+		["a timestamp one second earlier", "2026-12-14T07:00:01.123456789+00:00"],
+	];
+	for (const withTranscript of [false, true]) {
+		for (const [shape, raw] of prompts) {
+			for (const [name, timestamp] of timings) {
+				it(`1. keeps the millisecond rule for a hex promptId with a ${shape} prompt${withTranscript ? " and a transcript" : ""} against ${name}`, async () => {
+					const { a, b, on, grok, tool, states } = graphs();
+					const saved = a.redactor().text(raw).slice(0, 4000);
+					expect(saved).not.toBe(raw);
+					a.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,?,?)").run("legacy-receipt", "grok-session", saved, "[]");
+					a.set("grokRecall:grok-session", { current: { turn: HEX, promptAt: Date.parse(ORIGINAL) }, receipts: { [HEX]: "legacy-receipt" },
+						pending: { turn: HEX, at: Date.now(), context: "LEGACY CARD Receipt: legacy-receipt" } });
+					if (withTranscript) {
+						const transcript = join(a.home, "legacy-grok.jsonl");
+						writeFileSync(transcript, JSON.stringify({ role: "user", message: { content: [{ type: "text", text: raw }] } }) + "\n");
+						a.source("grok-session", transcript);
+					}
+					await on(b, grok("UserPromptSubmit", { prompt: "late", promptId: "p1", timestamp }), card("LATE"));
+					expect(states(a)).toEqual(["open"]);
+					expect(states(b)).toEqual([]);
+					const delivered = context(await tool(b, "c"));
+					expect(delivered).toContain("LEGACY CARD");
+					expect(delivered).not.toContain("LATE");
+				});
+			}
+		}
+	}
+});
+
+// main の今のターン (板のツールが書ける receipt) を Grok のターン台帳に合わせる。
+describe("Grok turns and the working board's current turn", () => {
+	it("moves the current turn only on a new Grok turn, keeps it across Grok's Stop, and ends it with the named StopCancelled", async () => {
+		const { store, grok, withTranscript, tool } = fixture();
+		await handleHook(store, grok("UserPromptSubmit", { prompt: "a", promptId: "p1", timestamp: "2026-12-14T07:00:02Z" }), card("TURN A"));
+		const turn = currentTurn(store, "grok-session");
+		expect(turn).toBeDefined();
+		// 遅れて届いたプロンプトと Grok の Stop は今のターンを変えない。
+		await handleHook(store, grok("UserPromptSubmit", { prompt: "late", promptId: "p0", timestamp: "2026-12-14T07:00:01Z" }), card("LATE"));
+		await handleHook(store, withTranscript("Stop", { promptId: "p1", stop_hook_active: false }), card("x"));
+		expect(currentTurn(store, "grok-session")).toBe(turn);
+		// 預けた想起の receipt が今のターンの receipt。
+		expect(context(await tool("c"))).toContain(`Receipt: ${turn}`);
+		await handleHook(store, withTranscript("StopCancelled", { promptId: "p1", reason: "user_interrupt" }), card("x"));
+		expect(currentTurn(store, "grok-session")).toBeUndefined();
 	});
 });
