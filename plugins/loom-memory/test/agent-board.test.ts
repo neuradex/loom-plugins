@@ -151,7 +151,7 @@ describe("working board: local ledger", () => {
 		const closing = call("inquiry_close", { id: "q1", answer: "late", receipt });
 		await new Promise((resolve) => setTimeout(resolve, 200));
 		// The Stop hook that held the lock seals the turn's receipt.
-		store.db.prepare("UPDATE receipts SET state='unknown' WHERE id=?").run(receipt);
+		store.db.prepare("UPDATE receipts SET state='unknown' WHERE id=?").run(receipt!);
 		release(); await lock;
 		for (const result of [await opening, await closing]) {
 			expect(result.isError).toBe(true); expect(result.value.error).toContain("receipt is not active");
