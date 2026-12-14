@@ -538,25 +538,32 @@ describe("undoing a .loom.yml write against a concurrent change or a failing fil
 	});
 	it.skipIf(process.platform === "win32")("never opens the path again after the exclusive copy is written, so a device swapped in cannot stall it", () => {
 		// A special file swapped in for the copy as soon as the writing descriptor is open, so it
-		// is at the path before the anchor is opened. Any open of the path from then on, with
-		// O_NONBLOCK or without, is taken to stall, as a device's open can; an open through the
-		// writing descriptor's own path does not touch the project path and goes ahead.
+		// is at the path before the anchor is opened. From then on any open of the path, with
+		// O_NONBLOCK or without, and any read or write of it by name (readFileSync and
+		// writeFileSync open it too) is taken to stall, as a device's open can. The anchor must
+		// be opened through the writing descriptor's own path, /proc/self/fd or /dev/fd.
 		const { file, snapshot, named } = switched();
-		let writer: number | undefined, stalled = false, pinned = false;
-		hooks.link = () => { throw fail("EPERM"); };
-		hooks.open = (path) => {
-			if (writer === undefined) return;
-			if (path === file) { stalled = true; throw fail("EWOULDSTALL"); }
+		let writer: number | undefined, pinned = false;
+		const touched: string[] = [];
+		const byName = (call: string) => (path: unknown) => {
+			if (writer !== undefined && path === file) { touched.push(call); throw fail("EWOULDSTALL"); }
 		};
+		hooks.link = () => { throw fail("EPERM"); };
+		hooks.open = byName("open");
+		hooks.read = byName("read");
+		hooks.write = byName("write");
 		hooks.opened = (path, fd) => {
-			if (writer !== undefined) { if (path !== file) pinned = true; return; }
+			if (writer !== undefined) {
+				if (path === `/proc/self/fd/${writer}` || path === `/dev/fd/${writer}`) pinned = true;
+				return;
+			}
 			if (path !== file) return;
 			writer = fd;
 			fs.rmSync(file); execFileSync("mkfifo", [file]);
 		};
 		let error: unknown;
 		try { snapshot.undo(); } catch (thrown) { error = thrown; }
-		expect(stalled).toBe(false);
+		expect(touched).toEqual([]);
 		expect(pinned).toBe(true);
 		const previous = named(".previous"); const aside = named(".undo");
 		expect(String(error)).toMatch(/could not be put back/);

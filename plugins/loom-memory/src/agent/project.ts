@@ -217,8 +217,10 @@ function putBack(from: string, file: string): PutBack {
  * FIFO or a device, which an open could wait on even with O_NONBLOCK) is never opened; the
  * path is then checked by lstat to still name that copy. Opening through /proc/self/fd checks
  * the copy's permissions again, so the writing descriptor first gives it 0600 whatever the
- * umask left (a umask can leave the owner without read); `mode` is set only once the anchor
- * is open. A failure to set either mode is named in the "partial" result. */
+ * umask left (a umask can leave the owner without read). `mode` is set through the writing
+ * descriptor after the attempt to open the anchor, whether that open succeeded or failed: a
+ * failed open does not stop it, and the copy then keeps `mode` but is reported "displaced"
+ * because nothing holds it. A failure to set either mode is named in the "partial" result. */
 const PIN_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0);
 const fdPath = (fd: number) => process.platform === "linux" ? `/proc/self/fd/${fd}` : `/dev/fd/${fd}`;
 function copy(from: string, file: string, mode: number): PutBack {
