@@ -404,6 +404,24 @@ describe("a release that cannot be completed", () => {
 		await expect(refused).rejects.toMatchObject({ marked: false, reason: "busy" });
 		other.exec("ROLLBACK");
 	}, 10_000);
+	it("says the marker name is taken by something that is not a regular file, not that the owner is missing", async () => {
+		const home = scratch();
+		const other = new DatabaseSync(join(home, "auth.guard"));
+		cleanup.push(() => other.close());
+		let taken = "";
+		const refused = authLock(home, async () => {
+			const lock = join(home, "auth.lock");
+			taken = join(lock, `released.${readFileSync(join(lock, "owner"), "utf8")}`);
+			mkdirSync(taken);
+			other.exec("BEGIN IMMEDIATE");
+		});
+		await expect(refused).rejects.toMatchObject({ marked: false, reason: "busy" });
+		await expect(refused).rejects.toThrow(`${taken}, is taken by something that is not a regular file`);
+		await expect(refused).rejects.toThrow("until this process exits or the lock is 30 s old");
+		await expect(refused).rejects.not.toThrow("no longer names this holder");
+		await expect(refused).rejects.not.toThrow("at once");
+		other.exec("ROLLBACK");
+	}, 10_000);
 	it("memory_status passes on the request that was saved, and does not call the directory broken", async () => {
 		const home = scratch();
 		const other = new DatabaseSync(join(home, "auth.guard")); other.exec("BEGIN IMMEDIATE");

@@ -7417,10 +7417,10 @@ var require_code = __commonJS({
       }
       get names() {
         var _a3;
-        return (_a3 = this._names) !== null && _a3 !== void 0 ? _a3 : this._names = this._items.reduce((names, c) => {
+        return (_a3 = this._names) !== null && _a3 !== void 0 ? _a3 : this._names = this._items.reduce((names2, c) => {
           if (c instanceof Name)
-            names[c.str] = (names[c.str] || 0) + 1;
-          return names;
+            names2[c.str] = (names2[c.str] || 0) + 1;
+          return names2;
         }, {});
       }
     };
@@ -7746,11 +7746,11 @@ var require_codegen = __commonJS({
         const rhs = this.rhs === void 0 ? "" : ` = ${this.rhs}`;
         return `${varKind} ${this.name}${rhs};` + _n;
       }
-      optimizeNames(names, constants2) {
-        if (!names[this.name.str])
+      optimizeNames(names2, constants2) {
+        if (!names2[this.name.str])
           return;
         if (this.rhs)
-          this.rhs = optimizeExpr(this.rhs, names, constants2);
+          this.rhs = optimizeExpr(this.rhs, names2, constants2);
         return this;
       }
       get names() {
@@ -7767,15 +7767,15 @@ var require_codegen = __commonJS({
       render({ _n }) {
         return `${this.lhs} = ${this.rhs};` + _n;
       }
-      optimizeNames(names, constants2) {
-        if (this.lhs instanceof code_1.Name && !names[this.lhs.str] && !this.sideEffects)
+      optimizeNames(names2, constants2) {
+        if (this.lhs instanceof code_1.Name && !names2[this.lhs.str] && !this.sideEffects)
           return;
-        this.rhs = optimizeExpr(this.rhs, names, constants2);
+        this.rhs = optimizeExpr(this.rhs, names2, constants2);
         return this;
       }
       get names() {
-        const names = this.lhs instanceof code_1.Name ? {} : { ...this.lhs.names };
-        return addExprNames(names, this.rhs);
+        const names2 = this.lhs instanceof code_1.Name ? {} : { ...this.lhs.names };
+        return addExprNames(names2, this.rhs);
       }
     };
     var AssignOp = class extends Assign {
@@ -7831,8 +7831,8 @@ var require_codegen = __commonJS({
       optimizeNodes() {
         return `${this.code}` ? this : void 0;
       }
-      optimizeNames(names, constants2) {
-        this.code = optimizeExpr(this.code, names, constants2);
+      optimizeNames(names2, constants2) {
+        this.code = optimizeExpr(this.code, names2, constants2);
         return this;
       }
       get names() {
@@ -7861,20 +7861,20 @@ var require_codegen = __commonJS({
         }
         return nodes.length > 0 ? this : void 0;
       }
-      optimizeNames(names, constants2) {
+      optimizeNames(names2, constants2) {
         const { nodes } = this;
         let i = nodes.length;
         while (i--) {
           const n = nodes[i];
-          if (n.optimizeNames(names, constants2))
+          if (n.optimizeNames(names2, constants2))
             continue;
-          subtractNames(names, n.names);
+          subtractNames(names2, n.names);
           nodes.splice(i, 1);
         }
         return nodes.length > 0 ? this : void 0;
       }
       get names() {
-        return this.nodes.reduce((names, n) => addNames(names, n.names), {});
+        return this.nodes.reduce((names2, n) => addNames(names2, n.names), {});
       }
     };
     var BlockNode = class extends ParentNode {
@@ -7919,20 +7919,20 @@ var require_codegen = __commonJS({
           return void 0;
         return this;
       }
-      optimizeNames(names, constants2) {
+      optimizeNames(names2, constants2) {
         var _a3;
-        this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants2);
-        if (!(super.optimizeNames(names, constants2) || this.else))
+        this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names2, constants2);
+        if (!(super.optimizeNames(names2, constants2) || this.else))
           return;
-        this.condition = optimizeExpr(this.condition, names, constants2);
+        this.condition = optimizeExpr(this.condition, names2, constants2);
         return this;
       }
       get names() {
-        const names = super.names;
-        addExprNames(names, this.condition);
+        const names2 = super.names;
+        addExprNames(names2, this.condition);
         if (this.else)
-          addNames(names, this.else.names);
-        return names;
+          addNames(names2, this.else.names);
+        return names2;
       }
     };
     If.kind = "if";
@@ -7947,10 +7947,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.iteration})` + super.render(opts);
       }
-      optimizeNames(names, constants2) {
-        if (!super.optimizeNames(names, constants2))
+      optimizeNames(names2, constants2) {
+        if (!super.optimizeNames(names2, constants2))
           return;
-        this.iteration = optimizeExpr(this.iteration, names, constants2);
+        this.iteration = optimizeExpr(this.iteration, names2, constants2);
         return this;
       }
       get names() {
@@ -7971,8 +7971,8 @@ var require_codegen = __commonJS({
         return `for(${varKind} ${name}=${from}; ${name}<${to}; ${name}++)` + super.render(opts);
       }
       get names() {
-        const names = addExprNames(super.names, this.from);
-        return addExprNames(names, this.to);
+        const names2 = addExprNames(super.names, this.from);
+        return addExprNames(names2, this.to);
       }
     };
     var ForIter = class extends For {
@@ -7986,10 +7986,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.varKind} ${this.name} ${this.loop} ${this.iterable})` + super.render(opts);
       }
-      optimizeNames(names, constants2) {
-        if (!super.optimizeNames(names, constants2))
+      optimizeNames(names2, constants2) {
+        if (!super.optimizeNames(names2, constants2))
           return;
-        this.iterable = optimizeExpr(this.iterable, names, constants2);
+        this.iterable = optimizeExpr(this.iterable, names2, constants2);
         return this;
       }
       get names() {
@@ -8031,20 +8031,20 @@ var require_codegen = __commonJS({
         (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNodes();
         return this;
       }
-      optimizeNames(names, constants2) {
+      optimizeNames(names2, constants2) {
         var _a3, _b;
-        super.optimizeNames(names, constants2);
-        (_a3 = this.catch) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants2);
-        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names, constants2);
+        super.optimizeNames(names2, constants2);
+        (_a3 = this.catch) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names2, constants2);
+        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names2, constants2);
         return this;
       }
       get names() {
-        const names = super.names;
+        const names2 = super.names;
         if (this.catch)
-          addNames(names, this.catch.names);
+          addNames(names2, this.catch.names);
         if (this.finally)
-          addNames(names, this.finally.names);
-        return names;
+          addNames(names2, this.finally.names);
+        return names2;
       }
     };
     var Catch = class extends BlockNode {
@@ -8328,15 +8328,15 @@ var require_codegen = __commonJS({
       }
     };
     exports.CodeGen = CodeGen;
-    function addNames(names, from) {
+    function addNames(names2, from) {
       for (const n in from)
-        names[n] = (names[n] || 0) + (from[n] || 0);
-      return names;
+        names2[n] = (names2[n] || 0) + (from[n] || 0);
+      return names2;
     }
-    function addExprNames(names, from) {
-      return from instanceof code_1._CodeOrName ? addNames(names, from.names) : names;
+    function addExprNames(names2, from) {
+      return from instanceof code_1._CodeOrName ? addNames(names2, from.names) : names2;
     }
-    function optimizeExpr(expr, names, constants2) {
+    function optimizeExpr(expr, names2, constants2) {
       if (expr instanceof code_1.Name)
         return replaceName(expr);
       if (!canOptimize(expr))
@@ -8352,18 +8352,18 @@ var require_codegen = __commonJS({
       }, []));
       function replaceName(n) {
         const c = constants2[n.str];
-        if (c === void 0 || names[n.str] !== 1)
+        if (c === void 0 || names2[n.str] !== 1)
           return n;
-        delete names[n.str];
+        delete names2[n.str];
         return c;
       }
       function canOptimize(e) {
-        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants2[c.str] !== void 0);
+        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names2[c.str] === 1 && constants2[c.str] !== void 0);
       }
     }
-    function subtractNames(names, from) {
+    function subtractNames(names2, from) {
       for (const n in from)
-        names[n] = (names[n] || 0) - (from[n] || 0);
+        names2[n] = (names2[n] || 0) - (from[n] || 0);
     }
     function not(x) {
       return typeof x == "boolean" || typeof x == "number" || x === null ? !x : (0, code_1._)`!${par(x)}`;
@@ -8561,7 +8561,7 @@ var require_names = __commonJS({
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
-    var names = {
+    var names2 = {
       // validation function arguments
       data: new codegen_1.Name("data"),
       // data passed to validation function
@@ -8590,7 +8590,7 @@ var require_names = __commonJS({
       jsonLen: new codegen_1.Name("jsonLen"),
       jsonPart: new codegen_1.Name("jsonPart")
     };
-    exports.default = names;
+    exports.default = names2;
   }
 });
 
@@ -14558,15 +14558,15 @@ var require_windows = __commonJS({
       }
       return false;
     }
-    function checkStat(stat3, path, options) {
-      if (!stat3.isSymbolicLink() && !stat3.isFile()) {
+    function checkStat(stat4, path, options) {
+      if (!stat4.isSymbolicLink() && !stat4.isFile()) {
         return false;
       }
       return checkPathExt(path, options);
     }
     function isexe(path, options, cb) {
-      fs.stat(path, function(er, stat3) {
-        cb(er, er ? false : checkStat(stat3, path, options));
+      fs.stat(path, function(er, stat4) {
+        cb(er, er ? false : checkStat(stat4, path, options));
       });
     }
     function sync(path, options) {
@@ -14582,20 +14582,20 @@ var require_mode = __commonJS({
     isexe.sync = sync;
     var fs = __require("fs");
     function isexe(path, options, cb) {
-      fs.stat(path, function(er, stat3) {
-        cb(er, er ? false : checkStat(stat3, options));
+      fs.stat(path, function(er, stat4) {
+        cb(er, er ? false : checkStat(stat4, options));
       });
     }
     function sync(path, options) {
       return checkStat(fs.statSync(path), options);
     }
-    function checkStat(stat3, options) {
-      return stat3.isFile() && checkMode(stat3, options);
+    function checkStat(stat4, options) {
+      return stat4.isFile() && checkMode(stat4, options);
     }
-    function checkMode(stat3, options) {
-      var mod = stat3.mode;
-      var uid = stat3.uid;
-      var gid = stat3.gid;
+    function checkMode(stat4, options) {
+      var mod = stat4.mode;
+      var uid = stat4.uid;
+      var gid = stat4.gid;
       var myUid = options.uid !== void 0 ? options.uid : process.getuid && process.getuid();
       var myGid = options.gid !== void 0 ? options.gid : process.getgid && process.getgid();
       var u = parseInt("100", 8);
@@ -15033,7 +15033,7 @@ var require_cross_spawn = __commonJS({
 });
 
 // plugins/loom-memory/src/agent/auth.ts
-import { access, lstat, mkdir as mkdir2, readFile as readFile2, rename as rename2, rm as rm2, writeFile as writeFile2 } from "node:fs/promises";
+import { access, lstat, mkdir as mkdir2, readFile as readFile2, rename as rename2, rm as rm2, stat, writeFile as writeFile2 } from "node:fs/promises";
 import { chmodSync, constants } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join as join2 } from "node:path";
@@ -31266,8 +31266,8 @@ var REDACTOR_RECHECK_MS = 1e3;
 var redactors = /* @__PURE__ */ new Map();
 var fileStamp = (path) => {
   try {
-    const stat3 = statSync(path);
-    return `${stat3.ino}:${stat3.mtimeMs}:${stat3.size}`;
+    const stat4 = statSync(path);
+    return `${stat4.ino}:${stat4.mtimeMs}:${stat4.size}`;
   } catch {
     return "-";
   }
@@ -31328,11 +31328,14 @@ var AuthLockReleaseError = class extends Error {
   /** `next` says what the next waiter meets: `immediate` when it acts on this lock at once
    * (the marker exists and names this holder, or auth.lock is not a directory at all), and
    * `movable` false when the rename it then makes fails the same way (a fault, or a data
-   * directory this process cannot write). `unmarked` says why no marker could be made. */
+   * directory this process cannot write). `unverified` says why that rename could not be
+   * checked (a sticky data directory of another user, or a trial rename that failed for
+   * another reason than a denial): no takeover is promised then. `unmarked` says why no
+   * marker could be made. */
   constructor(marked, result = void 0, reason2 = "busy", guard = "auth.guard", next = {}) {
     const lock = lockPath(guard);
     const stuck = `sign-in and token refresh stay unavailable until ${lock} is removed.`;
-    super(`Loom's authentication lock could not be released (${reason2 === "busy" ? "another process held its guard busy" : reason2 === "guard" ? `its guard, ${guard}, could not be opened` : reason2 === "fault" ? `${lock} is not a lock directory, or could not be moved aside` : "it could not be checked"})${marked ? "; it is marked released, so the next attempt takes it over at once. Retry shortly." : reason2 === "guard" ? `; sign-in and token refresh stay unavailable until ${guard} is a file the current user can open, or is removed.` : next.movable === false ? `${next.unmarked && !next.immediate ? `; it could not be marked released (${next.unmarked})` : ""}; the next attempt has to move it aside${reason2 === "fault" ? " too" : ", which the data directory does not allow,"} and ${next.immediate ? "fails the same way immediately" : "waits for it as for a held lock until this process exits or the lock is 30 s old, then fails the same way"}, so ${stuck}` : `${next.unmarked ? `; it could not be marked released (${next.unmarked})` : ""}; it is reclaimed after 30 s, so retry after that.`}`);
+    super(`Loom's authentication lock could not be released (${reason2 === "busy" ? "another process held its guard busy" : reason2 === "guard" ? `its guard, ${guard}, could not be opened` : reason2 === "fault" ? `${lock} is not a lock directory, or could not be moved aside` : "it could not be checked"})${marked ? "; it is marked released, so the next attempt takes it over at once. Retry shortly." : reason2 === "guard" ? `; sign-in and token refresh stay unavailable until ${guard} is a file the current user can open, or is removed.` : next.movable === false ? `${next.unmarked && !next.immediate ? `; it could not be marked released (${next.unmarked})` : ""}; the next attempt has to move it aside${reason2 === "fault" ? " too" : ", which the data directory does not allow,"} and ${next.immediate ? "fails the same way immediately" : "waits for it as for a held lock until this process exits or the lock is 30 s old, then fails the same way"}, so ${stuck}` : next.unverified ? `${next.unmarked && !next.immediate ? `; it could not be marked released (${next.unmarked})` : ""}; whether the next attempt can move it aside could not be checked (${next.unverified}), so no takeover is promised: the next attempt ${next.immediate ? "tries it at once" : "waits for it as for a held lock until this process exits or the lock is 30 s old"}, and if that move is refused, ${stuck}` : `${next.unmarked ? `; it could not be marked released (${next.unmarked})` : ""}; the next attempt waits for it as for a held lock until this process exits or the lock is 30 s old, so retry after that.`}`);
     this.marked = marked;
     this.result = result;
     this.reason = reason2;
@@ -31534,19 +31537,24 @@ async function authLock(home, fn, waitMs = 1e4) {
     const reason2 = busy2 ? "busy" : fault ? "fault" : entered ? "check" : "guard";
     let unmarked = published ? void 0 : "its owner was never written";
     if (published && !foreign) {
-      await writeFile2(marker(path, owner), "", { flag: "wx", mode: 384 }).catch((error51) => {
-        if (code(error51) !== "EEXIST") unmarked = error51 instanceof Error ? error51.message : String(error51);
+      await writeFile2(marker(path, owner), "", { flag: "wx", mode: 384 }).catch(async (error51) => {
+        if (code(error51) !== "EEXIST") {
+          unmarked = error51 instanceof Error ? error51.message : String(error51);
+          return;
+        }
+        if (!await lstat(marker(path, owner)).then((info) => info.isFile(), () => false)) unmarked = `its marker name, ${marker(path, owner)}, is taken by something that is not a regular file`;
       });
     }
     const found = published && !foreign && await takeover();
     if (published && !foreign && !found && unmarked === void 0) unmarked = "its owner file no longer names this holder, or the marker is missing";
-    const movable = !fault && await renamable();
+    const move = fault ? false : await renamable();
+    const movable = move === true;
     throw new AuthLockReleaseError(
       reason2 !== "guard" && found && movable,
       result2,
       reason2,
       join2(home, "auth.guard"),
-      { immediate: foreign || found, movable, unmarked: foreign ? void 0 : unmarked }
+      { immediate: foreign || found, ...typeof move === "string" ? { unverified: move } : { movable: move }, unmarked: foreign ? void 0 : unmarked }
     );
   }
   async function takeover() {
@@ -31556,7 +31564,27 @@ async function authLock(home, fn, waitMs = 1e4) {
     return released(path);
   }
   async function renamable() {
-    return access(home, constants.W_OK | constants.X_OK).then(() => true, () => false);
+    if (!await access(home, constants.W_OK | constants.X_OK).then(() => true, () => false)) return false;
+    const uid = process.getuid?.();
+    const info = await stat(home).catch((error51) => error51 instanceof Error ? error51 : new Error(String(error51)));
+    if (info instanceof Error) return `${home} could not be inspected: ${info.message}`;
+    if (info.mode & 512 && uid !== void 0 && uid !== 0 && info.uid !== uid) return `${home} is sticky and owned by another user, so a waiter that does not own auth.lock may not move it`;
+    const probe2 = `${path}.${randomBytes(8).toString("hex")}.probe`;
+    try {
+      await mkdir2(probe2, { mode: 448 });
+    } catch (error51) {
+      return `a trial rename in ${home} could not be set up: ${error51 instanceof Error ? error51.message : String(error51)}`;
+    }
+    try {
+      await rename2(probe2, `${probe2}.moved`);
+    } catch (error51) {
+      await rm2(probe2, { recursive: true, force: true }).catch(() => {
+      });
+      return code(error51) === "EACCES" || code(error51) === "EPERM" ? false : `a trial rename in ${home} failed: ${error51 instanceof Error ? error51.message : String(error51)}`;
+    }
+    await rm2(`${probe2}.moved`, { recursive: true, force: true }).catch(() => {
+    });
+    return true;
   }
 }
 async function connectionRequest(home = dataHome(), lockWaitMs) {
@@ -31712,7 +31740,7 @@ async function accessToken(home, current, fetcher = fetch, rejectedToken) {
 }
 
 // plugins/loom-memory/src/agent/capture-lock.ts
-import { mkdir as mkdir3, readFile as readFile3, rename as rename3, rm as rm3, stat, writeFile as writeFile3 } from "node:fs/promises";
+import { mkdir as mkdir3, readFile as readFile3, rename as rename3, rm as rm3, stat as stat2, writeFile as writeFile3 } from "node:fs/promises";
 import { join as join3 } from "node:path";
 import { randomUUID as randomUUID2 } from "node:crypto";
 var DEFAULT_WAIT_MS = 12e3;
@@ -31729,7 +31757,7 @@ function alive2(pid) {
 async function evictIfStale2(path) {
   let info;
   try {
-    info = await stat(path);
+    info = await stat2(path);
   } catch {
     return true;
   }
@@ -31737,7 +31765,7 @@ async function evictIfStale2(path) {
   const pid = Number(await readFile3(join3(path, "pid"), "utf8").catch(() => ""));
   const published = Number.isInteger(pid) && pid > 0;
   if (published ? alive2(pid) && age <= STALE_HOLD_MS : age <= UNPUBLISHED_GRACE_MS) return false;
-  const again = await stat(path).catch(() => void 0);
+  const again = await stat2(path).catch(() => void 0);
   if (!again || again.ino !== info.ino) return true;
   const tomb = `${path}.${randomUUID2()}.evicted`;
   try {
@@ -33493,33 +33521,73 @@ function writeProjectGraph(file2, graph) {
   }
 }
 function holds(path, write) {
+  let info;
   try {
-    const info = lstatSync(path, { bigint: true });
-    return info.isFile() && info.ino === write.ino && Number(info.mode & 0o7777n) === write.mode && readFileSync2(path).equals(write.bytes);
-  } catch {
-    return false;
+    info = lstatSync(path, { bigint: true });
+  } catch (error51) {
+    return { error: error51 };
+  }
+  if (!info.isFile() || info.ino !== write.ino || Number(info.mode & 0o7777n) !== write.mode) return "no";
+  try {
+    return readFileSync2(path).equals(write.bytes) ? "yes" : "no";
+  } catch (error51) {
+    return { error: error51 };
   }
 }
 function moveAside(file2, aside) {
   try {
     writeFileSync(aside, "", { flag: "wx", mode: 384 });
   } catch (error51) {
-    return { moved: false, placeholder: false, error: error51 };
+    return { moved: false, placeholder: false, left: false, error: error51 };
   }
   try {
     renameSync(file2, aside);
     return { moved: true };
   } catch (error51) {
-    rmSync(aside, { force: true });
-    return { moved: false, placeholder: true, error: error51 };
+    let left = false;
+    try {
+      rmSync(aside, { force: true });
+    } catch {
+      left = true;
+    }
+    return { moved: false, placeholder: true, left, error: error51 };
+  }
+}
+var errno = (error51) => error51.code;
+function names(file2, ino) {
+  try {
+    const info = lstatSync(file2, { bigint: true });
+    if (info.isFile() && info.ino === ino) return { result: "restored" };
+    return { result: "displaced", error: new Error(`something else replaced the copy put back at ${file2}`) };
+  } catch (error51) {
+    return { result: "displaced", error: error51 };
+  }
+}
+function placeLink(target, file2) {
+  try {
+    symlinkSync(target, file2);
+  } catch (error51) {
+    return { result: errno(error51) === "EEXIST" ? "occupied" : "failed", error: error51 };
+  }
+  try {
+    if (lstatSync(file2).isSymbolicLink() && readlinkSync(file2) === target) return { result: "restored" };
+    return { result: "displaced", error: new Error(`something else replaced the symlink put back at ${file2}`) };
+  } catch (error51) {
+    return { result: "displaced", error: error51 };
   }
 }
 function putBack(from, file2) {
-  const occupied = (error51) => ({ result: error51.code === "EEXIST" ? "occupied" : "failed", error: error51 });
   try {
     linkSync(from, file2);
+    let ino;
+    try {
+      ino = lstatSync(from, { bigint: true }).ino;
+    } catch (error51) {
+      return { result: "displaced", error: error51 };
+    }
+    return names(file2, ino);
   } catch (error51) {
-    if (error51.code === "EEXIST") return { result: "occupied", error: error51 };
+    if (errno(error51) === "EEXIST") return { result: "occupied", error: error51 };
     let info;
     try {
       info = lstatSync(from);
@@ -33527,30 +33595,37 @@ function putBack(from, file2) {
       return { result: "failed", error: cause };
     }
     if (info.isSymbolicLink()) {
+      let target;
       try {
-        symlinkSync(readlinkSync(from), file2);
-      } catch (cause) {
-        return occupied(cause);
-      }
-    } else if (info.isFile()) {
-      let fd;
-      try {
-        fd = openSync(file2, "wx", info.mode & 4095);
-      } catch (cause) {
-        return occupied(cause);
-      }
-      try {
-        writeFileSync(fd, readFileSync2(from));
-        fchmodSync(fd, info.mode & 4095);
+        target = readlinkSync(from);
       } catch (cause) {
         return { result: "failed", error: cause };
-      } finally {
-        closeSync(fd);
       }
-    } else return { result: "failed", error: error51 };
+      return placeLink(target, file2);
+    }
+    if (!info.isFile()) return { result: "failed", error: error51 };
+    let fd;
+    try {
+      fd = openSync(file2, "wx", info.mode & 4095);
+    } catch (cause) {
+      return { result: errno(cause) === "EEXIST" ? "occupied" : "failed", error: cause };
+    }
+    let failure, ino;
+    try {
+      writeFileSync(fd, readFileSync2(from));
+      fchmodSync(fd, info.mode & 4095);
+      ino = fstatSync(fd, { bigint: true }).ino;
+    } catch (cause) {
+      failure = cause;
+    }
+    try {
+      closeSync(fd);
+    } catch (cause) {
+      failure ??= cause;
+    }
+    if (failure !== void 0 || ino === void 0) return { result: "failed", error: failure };
+    return names(file2, ino);
   }
-  rmSync(from, { force: true });
-  return { result: "restored" };
 }
 var reason = (error51) => error51 instanceof Error ? error51.message : String(error51);
 function projectFileSnapshot(file2) {
@@ -33568,7 +33643,7 @@ function projectFileSnapshot(file2) {
       ours = write;
     },
     undo() {
-      if (ours === void 0 || !holds(file2, ours)) return;
+      if (ours === void 0 || holds(file2, ours) !== "yes") return;
       let previous;
       if (before.kind === "file") {
         previous = `${file2}.${randomUUID3()}.previous`;
@@ -33576,48 +33651,77 @@ function projectFileSnapshot(file2) {
           writeFileSync(previous, before.bytes, { flag: "wx", mode: before.mode });
           chmodSync2(previous, before.mode);
         } catch (error51) {
-          rmSync(previous, { force: true });
+          try {
+            rmSync(previous, { force: true });
+          } catch {
+            throw new Error(`.loom.yml could not be put back (${reason(error51)}): ${file2} still holds the switch's write; a partial copy of the file it replaced is left at ${previous}, which can be removed.`);
+          }
           throw error51;
         }
       }
       const replaced = previous ? `the file it replaced is kept at ${previous}` : before.kind === "link" ? `the symlink it replaced pointed to ${before.target}` : void 0;
-      const unfinished = (cause, at, aside2) => new Error(`.loom.yml could not be put back (${reason(cause)}): ${at}${aside2 ? `; the switch's write is kept at ${aside2}` : ""}${replaced ? `; ${replaced}` : ""}. ${previous || aside2 ? `Move ${previous && aside2 ? "one of them" : "it"} to ${file2}` : before.kind === "link" ? `Recreate that symlink at ${file2}` : `Remove ${file2}`}.`);
+      const discard = (done, ...paths) => {
+        const left = [];
+        for (const path of paths) if (path) {
+          try {
+            rmSync(path, { force: true });
+          } catch (error51) {
+            left.push(`${path} (${reason(error51)})`);
+          }
+        }
+        if (left.length) throw new Error(`.loom.yml ${done}, but ${left.join(" and ")} could not be removed; remove ${left.length > 1 ? "them" : "it"}.`);
+      };
+      const unfinished = (cause, at, aside2, move2) => {
+        const copies = [aside2, previous].filter(Boolean);
+        return new Error(`.loom.yml could not be put back (${reason(cause)}): ${at}${aside2 ? `; the switch's write is kept at ${aside2}` : ""}${replaced ? `; ${replaced}` : ""}.` + (move2 && copies.length ? ` Move ${copies.length > 1 ? "one of them" : "it"} to ${file2}.` : move2 && before.kind === "link" ? ` Recreate that symlink at ${file2}.` : copies.length ? ` ${copies.length > 1 ? "Both copies stay" : "That copy stays"} where ${copies.length > 1 ? "they are" : "it is"}: nothing was moved onto what is at ${file2}.` : ""));
+      };
+      const taken = `${file2} already holds something else (another change made during the undo, or a partial copy the undo could not finish), which is kept`;
+      const lost = (back2) => `${file2} no longer holds the copy the undo put there (${reason(back2.error)}); whatever is there now is kept`;
       const aside = `${file2}.${randomUUID3()}.undo`;
       const move = moveAside(file2, aside);
       if (!move.moved) {
-        if (move.placeholder && !holds(file2, ours)) {
-          if (previous) rmSync(previous, { force: true });
+        const now = holds(file2, ours);
+        const attempt = move.left ? `an empty placeholder is left at ${aside}` : `the undo tried to set the write aside at ${aside}`;
+        if (move.placeholder && now === "no" && !move.left) {
+          discard("was changed since the switch, and that change is kept", previous);
           return;
         }
-        throw unfinished(move.error, holds(file2, ours) ? `${file2} still holds the switch's write` : `${file2} was changed since the switch`);
+        const at = now === "yes" ? `${file2} still holds the switch's write` : now === "no" ? `${file2} was changed since the switch, and that change is kept` : `what ${file2} holds could not be checked (${reason(now.error)})`;
+        throw unfinished(move.error, `${at}; ${move.placeholder ? attempt : `the undo could not create its placeholder at ${aside}`}`, void 0, false);
       }
-      if (!holds(aside, ours)) {
+      const check3 = holds(aside, ours);
+      if (check3 !== "yes") {
         const back2 = putBack(aside, file2);
         if (back2.result === "restored") {
-          if (previous) rmSync(previous, { force: true });
-          return;
+          if (check3 === "no") {
+            discard("holds again the change made to it during the undo", aside, previous);
+            return;
+          }
+          discard("holds again what was there during the undo", aside);
+          throw new Error(`.loom.yml could not be put back (${reason(check3.error)}): what was at ${file2} during the undo could not be checked, so it was put back there unchanged${replaced ? `; ${replaced}` : ""}.`);
         }
-        throw new Error(`.loom.yml could not be put back (${reason(back2.error)}): a change made to it during the undo is kept at ${aside}${replaced ? `; ${replaced}` : ""}. Move ${previous ? "one of them" : "it"} to ${file2}.`);
+        const where = back2.result === "occupied" ? `; ${taken}` : back2.result === "displaced" ? `; ${lost(back2)}` : "";
+        throw new Error(`.loom.yml could not be put back (${reason(back2.error)}): ${check3 === "no" ? "a change made to it during the undo" : "what was at it during the undo"} is kept at ${aside}${where}${replaced ? `; ${replaced}` : ""}.` + (back2.result === "failed" ? ` Move ${previous ? "one of them" : "it"} to ${file2}.` : ` ${previous ? "Both copies stay" : "That copy stays"} where ${previous ? "they are" : "it is"}: nothing was moved onto what is at ${file2}.`));
       }
       let restore = { result: "restored" };
-      if (before.kind === "link") {
-        try {
-          symlinkSync(before.target, file2);
-        } catch (error51) {
-          restore = { result: error51.code === "EEXIST" ? "occupied" : "failed", error: error51 };
-        }
-      } else if (previous) restore = putBack(previous, file2);
+      if (before.kind === "link") restore = placeLink(before.target, file2);
+      else if (previous) restore = putBack(previous, file2);
       if (restore.result === "restored") {
-        rmSync(aside, { force: true });
+        discard("was put back as it was before the switch", aside, previous);
         return;
       }
-      if (restore.result === "occupied") throw unfinished(restore.error, `${file2} already holds something else (another change made during the undo, or a partial copy the undo could not finish), which is kept`, aside);
+      if (restore.result === "occupied") throw unfinished(restore.error, taken, aside, false);
+      if (restore.result === "displaced") throw unfinished(restore.error, lost(restore), aside, false);
       const back = putBack(aside, file2);
-      throw unfinished(
-        restore.error,
-        back.result === "restored" ? `${file2} holds the switch's write again` : back.result === "occupied" ? `${file2} already holds something else (another change made during the undo, or a partial copy the undo could not finish), which is kept` : `${file2} could not be restored either (${reason(back.error)})`,
-        back.result === "restored" ? void 0 : aside
-      );
+      if (back.result === "restored") {
+        try {
+          rmSync(aside, { force: true });
+        } catch (error51) {
+          throw unfinished(restore.error, `${file2} holds the switch's write again, and a second copy of it could not be removed (${reason(error51)})`, aside, false);
+        }
+        throw unfinished(restore.error, `${file2} holds the switch's write again`, void 0, false);
+      }
+      throw unfinished(restore.error, back.result === "occupied" ? taken : back.result === "displaced" ? lost(back) : `${file2} could not be restored either (${reason(back.error)})`, aside, back.result === "failed");
     }
   };
 }
@@ -33678,14 +33782,14 @@ function resplit(text, lengths) {
 }
 function fileStat(path) {
   try {
-    const stat3 = statSync4(path, { bigint: true });
-    if (stat3.ino === 0n) return void 0;
+    const stat4 = statSync4(path, { bigint: true });
+    if (stat4.ino === 0n) return void 0;
     const safe = BigInt(Number.MAX_SAFE_INTEGER);
     return {
-      identity: `${stat3.dev}:${stat3.ino}`,
-      recorded: `${Number(stat3.dev)}:${Number(stat3.ino)}`,
-      unambiguous: stat3.dev <= safe && stat3.ino <= safe,
-      size: Number(stat3.size)
+      identity: `${stat4.dev}:${stat4.ino}`,
+      recorded: `${Number(stat4.dev)}:${Number(stat4.ino)}`,
+      unambiguous: stat4.dev <= safe && stat4.ino <= safe,
+      size: Number(stat4.size)
     };
   } catch {
     return void 0;
@@ -34301,17 +34405,17 @@ function collectWithin(store, sourceId) {
   if (!source.path || source.sealed) return count;
   const fd = openSync3(source.path, "r");
   try {
-    const stat3 = fstatSync2(fd);
-    if (!stat3.isFile()) throw new Error("Transcript path is not a regular file.");
-    const identity = `${stat3.dev}:${stat3.ino}`;
-    let offset = identity !== source.identity || stat3.size < source.offset ? 0 : source.offset;
+    const stat4 = fstatSync2(fd);
+    if (!stat4.isFile()) throw new Error("Transcript path is not a regular file.");
+    const identity = `${stat4.dev}:${stat4.ino}`;
+    let offset = identity !== source.identity || stat4.size < source.offset ? 0 : source.offset;
     const tail = (position) => tailHash(fd, position);
     if (offset && source.tail_hash && tail(offset) !== source.tail_hash) offset = 0;
-    if (stat3.size === offset) {
+    if (stat4.size === offset) {
       store.db.prepare("UPDATE sources SET error=NULL WHERE id=?").run(source.id);
       return count;
     }
-    let bytes = Math.min(READ_BYTES, stat3.size - offset);
+    let bytes = Math.min(READ_BYTES, stat4.size - offset);
     let buffer;
     let end;
     do {
@@ -34319,8 +34423,8 @@ function collectWithin(store, sourceId) {
       const read = readSync2(fd, buffer, 0, bytes, offset);
       buffer = buffer.subarray(0, read);
       end = buffer.lastIndexOf(10);
-      if (end >= 0 || bytes >= stat3.size - offset || bytes >= MAX_RECORD_BYTES) break;
-      bytes = Math.min(bytes * 2, MAX_RECORD_BYTES, stat3.size - offset);
+      if (end >= 0 || bytes >= stat4.size - offset || bytes >= MAX_RECORD_BYTES) break;
+      bytes = Math.min(bytes * 2, MAX_RECORD_BYTES, stat4.size - offset);
     } while (true);
     if (end < 0) {
       store.db.prepare("UPDATE sources SET error=? WHERE id=?").run(
@@ -34340,7 +34444,7 @@ function collectWithin(store, sourceId) {
       start = newline + 1;
     }
     offset += start;
-    store.db.prepare("UPDATE sources SET offset=?,identity=?,tail_hash=?,error=? WHERE id=?").run(offset, identity, tail(offset), offset < stat3.size ? "Catching up with transcript." : null, source.id);
+    store.db.prepare("UPDATE sources SET offset=?,identity=?,tail_hash=?,error=? WHERE id=?").run(offset, identity, tail(offset), offset < stat4.size ? "Catching up with transcript." : null, source.id);
   } finally {
     closeSync3(fd);
   }
@@ -34511,7 +34615,7 @@ function decodeLabel(value2) {
 }
 function episodeLabel(attrs) {
   const attribute = /\s+([A-Za-z_:][-\w:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
-  const names = [];
+  const names2 = [];
   const values = [];
   let at = 0;
   let start = 0;
@@ -34519,15 +34623,15 @@ function episodeLabel(attrs) {
     attribute.lastIndex = at;
     const m = attribute.exec(attrs);
     if (!m) break;
-    names.push(m[1]);
+    names2.push(m[1]);
     values.push(m[2] ?? m[3]);
     start = m.index;
     at = attribute.lastIndex;
   }
   if (!/^\s*$/.test(attrs.slice(at))) return void 0;
-  const once = (name) => names.filter((n) => n === name).length === 1;
-  if (!once("id") || !once("role") || !once("label") || names.at(-1) !== "label") return void 0;
-  return { label: values.at(-1), start, role: values[names.indexOf("role")] };
+  const once = (name) => names2.filter((n) => n === name).length === 1;
+  if (!once("id") || !once("role") || !once("label") || names2.at(-1) !== "label") return void 0;
+  return { label: values.at(-1), start, role: values[names2.indexOf("role")] };
 }
 function squash(s) {
   return s.replace(/\s+/g, " ").trim();
@@ -34784,7 +34888,7 @@ function sessionOrientation(store, project, settings, now = Date.now()) {
 
 // plugins/loom-memory/src/agent/runtime.ts
 import { createHash as createHash3 } from "node:crypto";
-import { mkdir as mkdir4, readdir, rm as rm5, stat as stat2, writeFile as writeFile4 } from "node:fs/promises";
+import { mkdir as mkdir4, readdir, rm as rm5, stat as stat3, writeFile as writeFile4 } from "node:fs/promises";
 import { join as join10 } from "node:path";
 
 // plugins/loom-memory/src/memory.ts
@@ -44527,7 +44631,7 @@ async function claimNotice(home, session, link) {
   const now = Date.now();
   for (const entry of await readdir(dir).catch(() => [])) {
     const path = join10(dir, entry);
-    const age = await stat2(path).then((info) => now - info.mtimeMs, () => 0);
+    const age = await stat3(path).then((info) => now - info.mtimeMs, () => 0);
     if (age > NOTICE_MAX_AGE_MS) await rm5(path, { force: true }).catch(() => {
     });
   }

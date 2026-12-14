@@ -8,14 +8,19 @@ import { join } from "node:path";
 const hooks: {
 	rename?: (from: string, to: string) => void; link?: (from: string, to: string) => void;
 	symlink?: (target: string, path: string) => void; open?: (path: string, flags: unknown) => void; write?: (path: unknown) => void;
+	/** After the real call has succeeded. */
+	linked?: (from: string, to: string) => void; symlinked?: (target: string, path: string) => void; opened?: (path: string, fd: number) => void;
+	close?: (fd: number) => void; read?: (path: unknown) => void;
 } = {};
 vi.mock("node:fs", async original => {
 	const real = await original<typeof import("node:fs")>();
 	return { ...real,
 		renameSync: (from: string, to: string) => { hooks.rename?.(from, to); return real.renameSync(from, to); },
-		linkSync: (from: string, to: string) => { hooks.link?.(from, to); return real.linkSync(from, to); },
-		symlinkSync: (target: string, path: string) => { hooks.symlink?.(target, path); return real.symlinkSync(target, path); },
-		openSync: (path: string, flags: never, mode: never) => { hooks.open?.(path, flags); return real.openSync(path, flags, mode); },
+		linkSync: (from: string, to: string) => { hooks.link?.(from, to); real.linkSync(from, to); hooks.linked?.(from, to); },
+		symlinkSync: (target: string, path: string) => { hooks.symlink?.(target, path); real.symlinkSync(target, path); hooks.symlinked?.(target, path); },
+		openSync: (path: string, flags: never, mode: never) => { hooks.open?.(path, flags); const fd = real.openSync(path, flags, mode); hooks.opened?.(path, fd); return fd; },
+		closeSync: (fd: number) => { real.closeSync(fd); hooks.close?.(fd); },
+		readFileSync: (path: never, options: never) => { hooks.read?.(path); return real.readFileSync(path, options); },
 		writeFileSync: (path: never, data: never, options: never) => { hooks.write?.(path); return real.writeFileSync(path, data, options); },
 	};
 });
@@ -141,6 +146,93 @@ describe("undoing a .loom.yml write against a concurrent change or a failing fil
 		expect(() => snapshot.undo()).toThrow(/EDQUOT.*still holds the switch's write.*\.previous/s);
 		expect(fs.readFileSync(file, "utf8")).toBe("# mine\ngraph: b\n");
 		expect(fs.readFileSync(named(".previous")!, "utf8")).toBe("# mine\ngraph: a\n");
+	});
+	it("names the attempted aside path when its placeholder cannot be created", () => {
+		const { snapshot } = switched();
+		let attempted = "";
+		hooks.write = (path) => { if (typeof path === "string" && path.endsWith(".undo")) { attempted = path; throw fail("EDQUOT"); } };
+		let error: unknown;
+		try { snapshot.undo(); } catch (thrown) { error = thrown; }
+		expect(attempted).not.toBe("");
+		expect(String(error)).toContain(attempted);
+		expect(String(error)).toMatch(/\.previous/);
+	});
+	/** Something else renamed onto the path: the kind of change that replaces a copy just put back. */
+	const replaceAt = (file: string, text: string) => { fs.writeFileSync(`${file}.theirs`, text); fs.renameSync(`${file}.theirs`, file); };
+	it("deletes neither copy, and does not return, when the hard-linked previous file is replaced right after it is put back", () => {
+		const { file, snapshot, left, named } = switched();
+		hooks.linked = (from, to) => { if (from.endsWith(".previous") && to === file) { delete hooks.linked; replaceAt(file, "newcomer\n"); } };
+		expect(() => snapshot.undo()).toThrow(/could not be put back.*\.undo.*\.previous/s);
+		expect(fs.readFileSync(file, "utf8")).toBe("newcomer\n");
+		expect(fs.readFileSync(named(".previous")!, "utf8")).toBe("# mine\ngraph: a\n");
+		expect(fs.readFileSync(named(".undo")!, "utf8")).toBe("# mine\ngraph: b\n");
+		expect(left()).toHaveLength(3);
+	});
+	it("deletes neither copy when the exclusive copy is detached from the path while it is written", () => {
+		for (const detach of [(file: string) => replaceAt(file, "newcomer\n"), (file: string) => fs.unlinkSync(file)]) {
+			const { file, snapshot, named } = switched();
+			hooks.link = () => { throw fail("EPERM"); };
+			hooks.opened = (path) => { if (path === file) { delete hooks.opened; detach(file); } };
+			expect(() => snapshot.undo()).toThrow(/could not be put back.*\.undo.*\.previous/s);
+			expect(fs.readFileSync(named(".previous")!, "utf8")).toBe("# mine\ngraph: a\n");
+			expect(fs.readFileSync(named(".undo")!, "utf8")).toBe("# mine\ngraph: b\n");
+			if (fs.existsSync(file)) expect(fs.readFileSync(file, "utf8")).toBe("newcomer\n");
+			for (const key of Object.keys(hooks)) delete hooks[key as keyof typeof hooks];
+		}
+	});
+	it("keeps the write aside and names the symlink's target when the recreated symlink is replaced right after", () => {
+		const home = scratch(); const file = join(home, ".loom.yml"); const real = join(home, "real.yml");
+		fs.writeFileSync(real, "graph: a\n"); fs.symlinkSync(real, file);
+		const snapshot = projectFileSnapshot(file);
+		snapshot.written(writeProjectGraph(file, "b"));
+		hooks.symlinked = (_target, path) => { if (path === file) { delete hooks.symlinked; fs.rmSync(file); fs.writeFileSync(file, "newcomer\n"); } };
+		let error: unknown;
+		try { snapshot.undo(); } catch (thrown) { error = thrown; }
+		expect(String(error)).toContain(`pointed to ${real}`);
+		const aside = fs.readdirSync(home).find(name => name.endsWith(".undo"));
+		expect(aside && fs.readFileSync(join(home, aside), "utf8")).toBe("graph: b\n");
+		expect(String(error)).toContain(aside);
+		expect(fs.readFileSync(file, "utf8")).toBe("newcomer\n");
+	});
+	it("keeps the previous file, and does not return, when the path vanishes and the move fails", () => {
+		const { file, snapshot, named } = switched();
+		hooks.rename = (from) => { if (from === file) { delete hooks.rename; fs.rmSync(file); } };
+		expect(() => snapshot.undo()).toThrow(/could not be checked.*\.previous/s);
+		expect(fs.readFileSync(named(".previous")!, "utf8")).toBe("# mine\ngraph: a\n");
+	});
+	it("keeps the previous file, and does not return, when the write set aside cannot be read to check it", () => {
+		const { file, snapshot, named } = switched();
+		hooks.read = (path) => { if (typeof path === "string" && path.endsWith(".undo")) { delete hooks.read; throw fail("EIO"); } };
+		expect(() => snapshot.undo()).toThrow(/EIO.*could not be checked.*\.previous/s);
+		expect(fs.readFileSync(file, "utf8")).toBe("# mine\ngraph: b\n");
+		expect(fs.readFileSync(named(".previous")!, "utf8")).toBe("# mine\ngraph: a\n");
+	});
+	it("never tells anyone to move a saved copy onto what is at the path, or to recreate a symlink where the write is back", () => {
+		const { file, snapshot } = switched();
+		hooks.link = (from) => { if (from.endsWith(".previous")) { delete hooks.link; fs.writeFileSync(file, "newcomer\n"); } };
+		let error: unknown;
+		try { snapshot.undo(); } catch (thrown) { error = thrown; }
+		expect(String(error)).toMatch(/\.undo.*\.previous.*stay/s);
+		expect(String(error)).not.toMatch(/Move /);
+		for (const key of Object.keys(hooks)) delete hooks[key as keyof typeof hooks];
+		const home = scratch(); const link = join(home, ".loom.yml"); const real = join(home, "real.yml");
+		fs.writeFileSync(real, "graph: a\n"); fs.symlinkSync(real, link);
+		const linked = projectFileSnapshot(link);
+		linked.written(writeProjectGraph(link, "b"));
+		hooks.symlink = () => { throw fail("EIO"); };
+		let second: unknown;
+		try { linked.undo(); } catch (thrown) { second = thrown; }
+		expect(String(second)).toMatch(/holds the switch's write again.*pointed to/s);
+		expect(String(second)).not.toMatch(/Recreate/);
+	});
+	it("still names both copies when closing a failed copy fails too", () => {
+		const { file, snapshot } = switched();
+		let copy: number | undefined;
+		hooks.link = () => { throw fail("EPERM"); };
+		hooks.opened = (path, fd) => { if (path === file && copy === undefined) copy = fd; };
+		hooks.write = (path) => { if (typeof path === "number" && path === copy) throw fail("EIO"); };
+		hooks.close = (fd) => { if (fd === copy) { delete hooks.close; throw fail("EBADF"); } };
+		expect(() => snapshot.undo()).toThrow(/could not be put back.*\.undo.*\.previous/s);
 	});
 });
 
