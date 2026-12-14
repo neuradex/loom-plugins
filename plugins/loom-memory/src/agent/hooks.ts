@@ -102,7 +102,9 @@ export function captureHook(store: Store, input: JsonRecord): string | undefined
 	}
 	// A subagent completion belongs to the parent's session id on some hosts;
 	// it must not commit the parent's still-running turn's usage report.
-	if (event === "Stop" && input.stop_hook_active !== true) {
+	// A session that ends without a Stop ends its turn too; its receipt must not stay
+	// open for the board tools.
+	if (event === "Stop" && input.stop_hook_active !== true || event === "SessionEnd") {
 		store.db.prepare("UPDATE receipts SET state=CASE WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'").run(session);
 	}
 	if (event === "Interrupt") {
@@ -113,12 +115,12 @@ export function captureHook(store: Store, input: JsonRecord): string | undefined
 
 /** Prompt recall: a network round trip that runs outside capture.lock, so a
  * slow Memory API cannot stall other sessions' hooks or the collector. */
-export async function recallHook(store: Store, input: JsonRecord, fetcher = fetch, projectFile?: string | null, captureError?: string, board?: Board): Promise<JsonRecord> {
+export async function recallHook(store: Store, input: JsonRecord, fetcher = fetch, projectFile?: string | null, captureError?: string, board?: Board, receiptId?: string): Promise<JsonRecord> {
 	const turn: { receipt?: string } = {};
-	const reply = await recallReply(store, input, fetcher, projectFile, captureError, turn);
+	const reply = await recallReply(store, input, fetcher, projectFile, captureError, turn, receiptId);
 	return withBoard(reply, board, String(input.hook_event_name ?? ""), turn.receipt !== undefined);
 }
-async function recallReply(store: Store, input: JsonRecord, fetcher: typeof fetch, projectFile: string | null | undefined, captureError: string | undefined, turn: { receipt?: string }): Promise<JsonRecord> {
+async function recallReply(store: Store, input: JsonRecord, fetcher: typeof fetch, projectFile: string | null | undefined, captureError: string | undefined, turn: { receipt?: string }, receiptId?: string): Promise<JsonRecord> {
 	const event = String(input.hook_event_name ?? "");
 	const session = String(input.session_id ?? "");
 	if (!session) return {};
@@ -128,7 +130,8 @@ async function recallReply(store: Store, input: JsonRecord, fetcher: typeof fetc
 	// A submitted prompt also seals an unreported prior turn without fabricating
 	// negative feedback when its Stop hook was missed.
 	store.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(session);
-	const receipt = randomUUID();
+	// Chosen under capture.lock by the caller, so the board knows its turn's receipt.
+	const receipt = receiptId ?? randomUUID();
 	// A pasted credential must not reach the recall query or the local receipt either.
 	const prompt = store.redactor().text(input.prompt);
 	const remoteSession = `agent-recall:${digest(JSON.stringify([session, store.config.graph ?? ""]))}`;
@@ -167,8 +170,9 @@ async function recallReply(store: Store, input: JsonRecord, fetcher: typeof fetc
 }
 
 export async function handleHook(store: Store, input: JsonRecord, fetcher = fetch, projectFile?: string | null): Promise<JsonRecord> {
-	const board = boardHook(store.home, input);
-	return recallHook(store, input, fetcher, projectFile, captureHook(store, input), board);
+	const receipt = randomUUID();
+	const board = boardHook(store.home, input, receipt);
+	return recallHook(store, input, fetcher, projectFile, captureHook(store, input), board, receipt);
 }
 
 export function startFinalDrain(cliPath: string): void {

@@ -38,7 +38,7 @@ function boardSession(store: Store, receipt: string): string {
 function lockedBoardSession(store: Store, receipt: string, call: { signal: AbortSignal }): string {
 	call.signal.throwIfAborted();
 	const session = boardSession(store, receipt);
-	if (!turnOpen(store.home, session)) throw new Error("This receipt's turn has ended. Use the receipt from the current turn's Loom context.");
+	if (!turnOpen(store.home, session, receipt)) throw new Error("This receipt's turn has ended. Use the receipt from the current turn's Loom context.");
 	return session;
 }
 const boardReceipt = z.string().uuid().describe("Receipt from the current turn's Loom context. Without one (recall off or unavailable this turn) the board cannot tell which session it belongs to.");

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -165,9 +165,9 @@ describe("working board: local ledger", () => {
 		// A session that ends without a Stop leaves its receipt open.
 		const { receipt: abandoned } = await prompt();
 		await hook({ hook_event_name: "SessionEnd" });
-		expect(store.db.prepare("SELECT state FROM receipts WHERE id=?").get(abandoned!)!.state).toBe("open");
+		expect(store.db.prepare("SELECT state FROM receipts WHERE id=?").get(abandoned!)!.state).toBe("unknown");
 		const late = await call("inquiry_open", { question: "after the end", receipt: abandoned });
-		expect(late.isError).toBe(true); expect(late.value.error).toContain("turn has ended");
+		expect(late.isError).toBe(true); expect(late.value.error).toContain("receipt is not active");
 		// A Stop that lands while the prompt's recall is still in flight: the receipt is
 		// issued after the turn ended, and stays open.
 		await prompt();
@@ -179,6 +179,33 @@ describe("working board: local ledger", () => {
 		// The next prompt opens a turn again.
 		const { receipt } = await prompt();
 		expect((await call("inquiry_open", { question: "next turn", receipt })).value.id).toBe("q1");
+	});
+
+	it("refuses an earlier prompt's receipt that recall inserted after the next prompt began", async () => {
+		const { home, store, fetcher, prompt, hook } = fixture();
+		const call = await mcp(store, fetcher);
+		await prompt("first");
+		await hook({ hook_event_name: "Stop" });
+		const { receipt: current } = await prompt("second");
+		// The first prompt's recall answers only now, and inserts its receipt open.
+		store.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,?,?)").run("22222222-2222-4222-8222-222222222222", "host-session", "", "[]");
+		const stale = await call("inquiry_open", { question: "stale", receipt: "22222222-2222-4222-8222-222222222222" });
+		expect(stale.isError).toBe(true); expect(stale.value.error).toContain("turn has ended");
+		expect((await call("inquiry_open", { question: "current", receipt: current })).value.id).toBe("q1");
+		expect(readBoard(home, "host-session").inquiries.map((item) => item.question)).toEqual(["current"]);
+	});
+
+	it("ends the turn at SessionEnd even when the board cannot be written", async () => {
+		const { home, store, fetcher, prompt, hook } = fixture();
+		const call = await mcp(store, fetcher);
+		const { receipt } = await prompt();
+		const dir = join(home, "board");
+		chmodSync(dir, 0o500);
+		try { await hook({ hook_event_name: "SessionEnd" }); }
+		finally { chmodSync(dir, 0o700); }
+		const late = await call("inquiry_open", { question: "after a failed end", receipt });
+		expect(late.isError).toBe(true);
+		expect(readBoard(home, "host-session").inquiries).toEqual([]);
 	});
 
 	it("keeps the question closed last even when it was opened first", () => {
@@ -256,6 +283,19 @@ describe("working board: local ledger", () => {
 		expect(closeInquiry(home, "host-session", "q1", { answer: "done" }).ok).toBe(true);
 		expect(openInquiry(home, "host-session", "after").id).toBe("q150001");
 	}, 30_000);
+
+	it("issues distinct ids past a ten-digit id and past the highest nine-digit one", () => {
+		const { home } = fixture();
+		openInquiry(home, "s", "seed");
+		const dir = join(home, "board");
+		const [name] = readdirSync(dir);
+		const row = (id: string) => ({ id, question: `question ${id}`, why: null, state: "open", answer: null, opened_at: 1, closed_at: null });
+		writeFileSync(join(dir, name!), JSON.stringify({ version: 1, next: 2, inquiries: [row("q999999999")] }));
+		const ids = [openInquiry(home, "s", "a").id, openInquiry(home, "s", "b").id];
+		expect(ids).toEqual(["q1000000000", "q1000000001"]);
+		expect(closeInquiry(home, "s", "q1000000000", { answer: "x" }).ok).toBe(true);
+		expect(readBoard(home, "s").inquiries.filter((item) => item.state === "open").map((item) => item.id)).toEqual(["q999999999", "q1000000001"]);
+	});
 
 	it("treats an unreadable board as empty", () => {
 		const { home } = fixture();

@@ -101,7 +101,7 @@ var require_visit = __commonJS({
   "node_modules/yaml/dist/visit.js"(exports) {
     "use strict";
     var identity = require_identity();
-    var BREAK = /* @__PURE__ */ Symbol("break visit");
+    var BREAK2 = /* @__PURE__ */ Symbol("break visit");
     var SKIP = /* @__PURE__ */ Symbol("skip children");
     var REMOVE = /* @__PURE__ */ Symbol("remove node");
     function visit(node, visitor) {
@@ -113,7 +113,7 @@ var require_visit = __commonJS({
       } else
         visit_(null, node, visitor_, Object.freeze([]));
     }
-    visit.BREAK = BREAK;
+    visit.BREAK = BREAK2;
     visit.SKIP = SKIP;
     visit.REMOVE = REMOVE;
     function visit_(key, node, visitor, path) {
@@ -129,8 +129,8 @@ var require_visit = __commonJS({
             const ci = visit_(i, node.items[i], visitor, path);
             if (typeof ci === "number")
               i = ci - 1;
-            else if (ci === BREAK)
-              return BREAK;
+            else if (ci === BREAK2)
+              return BREAK2;
             else if (ci === REMOVE) {
               node.items.splice(i, 1);
               i -= 1;
@@ -139,13 +139,13 @@ var require_visit = __commonJS({
         } else if (identity.isPair(node)) {
           path = Object.freeze(path.concat(node));
           const ck = visit_("key", node.key, visitor, path);
-          if (ck === BREAK)
-            return BREAK;
+          if (ck === BREAK2)
+            return BREAK2;
           else if (ck === REMOVE)
             node.key = null;
           const cv = visit_("value", node.value, visitor, path);
-          if (cv === BREAK)
-            return BREAK;
+          if (cv === BREAK2)
+            return BREAK2;
           else if (cv === REMOVE)
             node.value = null;
         }
@@ -161,7 +161,7 @@ var require_visit = __commonJS({
       } else
         await visitAsync_(null, node, visitor_, Object.freeze([]));
     }
-    visitAsync.BREAK = BREAK;
+    visitAsync.BREAK = BREAK2;
     visitAsync.SKIP = SKIP;
     visitAsync.REMOVE = REMOVE;
     async function visitAsync_(key, node, visitor, path) {
@@ -177,8 +177,8 @@ var require_visit = __commonJS({
             const ci = await visitAsync_(i, node.items[i], visitor, path);
             if (typeof ci === "number")
               i = ci - 1;
-            else if (ci === BREAK)
-              return BREAK;
+            else if (ci === BREAK2)
+              return BREAK2;
             else if (ci === REMOVE) {
               node.items.splice(i, 1);
               i -= 1;
@@ -187,13 +187,13 @@ var require_visit = __commonJS({
         } else if (identity.isPair(node)) {
           path = Object.freeze(path.concat(node));
           const ck = await visitAsync_("key", node.key, visitor, path);
-          if (ck === BREAK)
-            return BREAK;
+          if (ck === BREAK2)
+            return BREAK2;
           else if (ck === REMOVE)
             node.key = null;
           const cv = await visitAsync_("value", node.value, visitor, path);
-          if (cv === BREAK)
-            return BREAK;
+          if (cv === BREAK2)
+            return BREAK2;
           else if (cv === REMOVE)
             node.value = null;
         }
@@ -5566,7 +5566,7 @@ var require_cst_stringify = __commonJS({
 var require_cst_visit = __commonJS({
   "node_modules/yaml/dist/parse/cst-visit.js"(exports) {
     "use strict";
-    var BREAK = /* @__PURE__ */ Symbol("break visit");
+    var BREAK2 = /* @__PURE__ */ Symbol("break visit");
     var SKIP = /* @__PURE__ */ Symbol("skip children");
     var REMOVE = /* @__PURE__ */ Symbol("remove item");
     function visit(cst, visitor) {
@@ -5574,7 +5574,7 @@ var require_cst_visit = __commonJS({
         cst = { start: cst.start, value: cst.value };
       _visit(Object.freeze([]), cst, visitor);
     }
-    visit.BREAK = BREAK;
+    visit.BREAK = BREAK2;
     visit.SKIP = SKIP;
     visit.REMOVE = REMOVE;
     visit.itemAtPath = (cst, path) => {
@@ -5607,8 +5607,8 @@ var require_cst_visit = __commonJS({
             const ci = _visit(Object.freeze(path.concat([[field, i]])), token.items[i], visitor);
             if (typeof ci === "number")
               i = ci - 1;
-            else if (ci === BREAK)
-              return BREAK;
+            else if (ci === BREAK2)
+              return BREAK2;
             else if (ci === REMOVE) {
               token.items.splice(i, 1);
               i -= 1;
@@ -15031,6 +15031,9 @@ var require_cross_spawn = __commonJS({
     module.exports._enoent = enoent;
   }
 });
+
+// plugins/loom-memory/src/agent/cli.ts
+import { randomUUID as randomUUID10 } from "node:crypto";
 
 // plugins/loom-memory/src/agent/auth.ts
 import { access, lstat, mkdir as mkdir2, open, readFile as readFile2, realpath, rename as rename2, rm as rm2, stat, writeFile as writeFile2 } from "node:fs/promises";
@@ -31074,7 +31077,9 @@ var VALUE = "[A-Za-z0-9_.~+/%-]";
 var END = String.raw`(?=$|[\s&"'\\,;)\]}#\x60:|<>!])`;
 var CLOSE = String.raw`(?=\\*["'])`;
 var FIELD_SPACE = 64;
-var GAP = String.raw`(?:[ \t\r\n]|\\{1,32}[tnr]){0,${FIELD_SPACE}}`;
+var RUN = String.raw`(?:[ \t]|\\{1,32}t){0,${FIELD_SPACE}}`;
+var BREAK = String.raw`(?:\r?\n|(?:\\{1,32}r)?\\{1,32}n)`;
+var GAP = String.raw`${RUN}(?:${BREAK}${RUN}){0,4}`;
 var QUOTED_FIELD = new RegExp(String.raw`((?:refresh|access)_?token|client_?secret)(\\*["']${GAP}:${GAP}\\*["'])((?:bearer[ \t]{1,8})?)${VALUE}{8,}=*${CLOSE}`, "gi");
 var FORM_FIELD = new RegExp(String.raw`((?:refresh|access)_token|client_secret)=(?!=)(${VALUE}{16,}=*)${END}`, "gi");
 var BEARER = new RegExp(String.raw`(authorization\\*["']?[ \t]{0,8}[:=][ \t]{0,8}(?:\\*["'][ \t]{0,8})?bearer[ \t]{1,8})${VALUE}{8,}=*${END}`, "gi");
@@ -34997,7 +35002,7 @@ function clientContext(env, cwd, home = homedir2()) {
 }
 
 // plugins/loom-memory/src/agent/board.ts
-import { mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync4, renameSync as renameSync2, statSync as statSync5, unlinkSync, utimesSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync4, renameSync as renameSync2, statSync as statSync5, unlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join8 } from "node:path";
 import { randomUUID as randomUUID6 } from "node:crypto";
 var BOARD_TAG_OPEN = "<loom.system.board>";
@@ -35032,11 +35037,18 @@ function readBoard(home, session) {
   const inquiries = parsed.inquiries.map(validInquiry).filter((item) => item !== null);
   let highest = 0;
   for (const item of inquiries) {
-    const number4 = Number(/^q(\d{1,9})$/.exec(item.id)?.[1] ?? 0);
+    const number4 = Number(/^q(\d{1,15})$/.exec(item.id)?.[1] ?? 0);
     if (number4 > highest) highest = number4;
   }
-  const next = Number.isSafeInteger(parsed.next) && parsed.next > highest && parsed.next <= 999999999 ? parsed.next : highest + 1;
-  return { version: 1, next, touched: parsed.touched === true, inquiries, ...parsed.turn === "open" || parsed.turn === "ended" ? { turn: parsed.turn } : {} };
+  const saved = Number.isSafeInteger(parsed.next) && parsed.next > 0 && parsed.next < 1e15 ? parsed.next : 1;
+  return {
+    version: 1,
+    next: Math.max(saved, highest + 1),
+    touched: parsed.touched === true,
+    inquiries,
+    ...parsed.turn === "open" || parsed.turn === "ended" ? { turn: parsed.turn } : {},
+    ...typeof parsed.turnReceipt === "string" ? { turnReceipt: parsed.turnReceipt } : {}
+  };
 }
 var STATES = ["open", "resolved", "abandoned"];
 function validInquiry(value2) {
@@ -35127,8 +35139,9 @@ function closeInquiry(home, session, id, input) {
 function openInquiries(board) {
   return board.inquiries.filter((item) => item.state === "open");
 }
-function turnOpen(home, session) {
-  return readBoard(home, session).turn === "open";
+function turnOpen(home, session, receipt) {
+  const board = readBoard(home, session);
+  return board.turn === "open" && board.turnReceipt === receipt;
 }
 var OPEN_TRIGGER = 'About to grep or read around to settle something? Open it first: inquiry_open("...") \u2014 then dig, and inquiry_close it yourself the moment you know.';
 var CLOSE_GUIDANCE = 'Answered one of these? Close it now with inquiry_close(id, answer, receipt); one you could not settle closes with status "abandoned" and what you ruled out. Do not carry an answered question into another turn.';
@@ -35168,7 +35181,7 @@ var FILE_TOOLS = /* @__PURE__ */ new Set([
   "glob",
   "apply_patch"
 ]);
-function boardHook(home, input) {
+function boardHook(home, input, receipt) {
   const event = String(input.hook_event_name ?? "");
   const session = String(input.session_id ?? "");
   if (!session) return void 0;
@@ -35180,11 +35193,7 @@ function boardHook(home, input) {
   if (event === "UserPromptSubmit") {
     const board = readBoard(home, session);
     try {
-      if (board.turn !== "open") writeBoard(home, session, { ...board, turn: "open" });
-      else if (openInquiries(board).length) {
-        const now = /* @__PURE__ */ new Date();
-        utimesSync(boardPath(home, session), now, now);
-      }
+      writeBoard(home, session, { ...board, turn: "open", ...receipt ? { turnReceipt: receipt } : {} });
     } catch {
     }
     return board;
@@ -35271,7 +35280,7 @@ function captureHook(store, input) {
     if (event === "SessionEnd") store.markEnded(session);
     if (event === "Stop") store.db.prepare("UPDATE sources SET checkpoint=1 WHERE session=?").run(session);
   }
-  if (event === "Stop" && input.stop_hook_active !== true) {
+  if (event === "Stop" && input.stop_hook_active !== true || event === "SessionEnd") {
     store.db.prepare("UPDATE receipts SET state=CASE WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'").run(session);
   }
   if (event === "Interrupt") {
@@ -35279,12 +35288,12 @@ function captureHook(store, input) {
   }
   return captureError;
 }
-async function recallHook(store, input, fetcher = fetch, projectFile, captureError, board) {
+async function recallHook(store, input, fetcher = fetch, projectFile, captureError, board, receiptId) {
   const turn = {};
-  const reply = await recallReply(store, input, fetcher, projectFile, captureError, turn);
+  const reply = await recallReply(store, input, fetcher, projectFile, captureError, turn, receiptId);
   return withBoard(reply, board, String(input.hook_event_name ?? ""), turn.receipt !== void 0);
 }
-async function recallReply(store, input, fetcher, projectFile, captureError, turn) {
+async function recallReply(store, input, fetcher, projectFile, captureError, turn, receiptId) {
   const event = String(input.hook_event_name ?? "");
   const session = String(input.session_id ?? "");
   if (!session) return {};
@@ -35292,7 +35301,7 @@ async function recallReply(store, input, fetcher, projectFile, captureError, tur
     return captureError ? { systemMessage: captureError } : {};
   }
   store.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(session);
-  const receipt = randomUUID7();
+  const receipt = receiptId ?? randomUUID7();
   const prompt = store.redactor().text(input.prompt);
   const remoteSession = `agent-recall:${digest2(JSON.stringify([session, store.config.graph ?? ""]))}`;
   let workspace;
@@ -44217,7 +44226,7 @@ function boardSession(store, receipt) {
 function lockedBoardSession(store, receipt, call) {
   call.signal.throwIfAborted();
   const session = boardSession(store, receipt);
-  if (!turnOpen(store.home, session)) throw new Error("This receipt's turn has ended. Use the receipt from the current turn's Loom context.");
+  if (!turnOpen(store.home, session, receipt)) throw new Error("This receipt's turn has ended. Use the receipt from the current turn's Loom context.");
   return session;
 }
 var boardReceipt = external_exports.string().uuid().describe("Receipt from the current turn's Loom context. Without one (recall off or unavailable this turn) the board cannot tell which session it belongs to.");
@@ -46303,7 +46312,7 @@ async function main() {
   try {
     if (input) {
       const event = String(input.hook_event_name ?? "");
-      const { store, project, captureError, board } = await captureLock(dataHome(), async () => {
+      const { store, project, captureError, board, receipt } = await captureLock(dataHome(), async () => {
         await runtime.routing.recover();
         const selected = await runtime.routing.select({
           session: typeof input.session_id === "string" ? input.session_id : void 0,
@@ -46313,15 +46322,16 @@ async function main() {
           for (const prior of await runtime.routing.all()) prior.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(String(input.session_id ?? ""));
         }
         const captureError2 = captureHook(selected.store, input);
-        const board2 = boardHook(selected.store.home, input);
-        if (event === "Stop" && input.stop_hook_active !== true || event === "Interrupt") {
+        const receipt2 = randomUUID10();
+        const board2 = boardHook(selected.store.home, input, receipt2);
+        if (event === "Stop" && input.stop_hook_active !== true || event === "Interrupt" || event === "SessionEnd") {
           for (const prior of await runtime.routing.all()) {
             prior.db.prepare("UPDATE receipts SET state=CASE WHEN ? THEN 'aborted' WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'").run(event === "Interrupt" ? 1 : 0, String(input.session_id ?? ""));
           }
         }
-        return { ...selected, captureError: captureError2, board: board2 };
+        return { ...selected, captureError: captureError2, board: board2, receipt: receipt2 };
       }, { waitMs: hookLockWaitMs(event) });
-      let output = await recallHook(store, input, fetch, project?.file, captureError, board);
+      let output = await recallHook(store, input, fetch, project?.file, captureError, board, receipt);
       if (event === "SessionStart") {
         const orientation = sessionOrientation(store, project, readSettings(dataHome(), project?.file));
         const systemMessage = [output.systemMessage, orientation.systemMessage].filter(Boolean).join("\n");

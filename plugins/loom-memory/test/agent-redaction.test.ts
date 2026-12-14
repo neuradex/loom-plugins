@@ -149,6 +149,18 @@ describe("Redactor", () => {
 		expect(plain.json(JSON.stringify({ content: nested }))).not.toContain(other);
 	});
 
+	it("counts the padding of each line on its own", () => {
+		const other = synthetic("other"); const plain = new Redactor([]);
+		const pad = " ".repeat(40);
+		for (const printed of [`"refreshToken"\n${pad}\n${pad}:"${other}"`, `"refreshToken":\n${" ".repeat(64)}"${other}"`,
+			`"refreshToken":${" ".repeat(32)}\n${" ".repeat(32)}"${other}"`, `"refreshToken":\r\n\t\n\n\n${" ".repeat(64)}"${other}"`]) {
+			expect(plain.text(printed)).not.toContain(other);
+			let nested = printed;
+			for (let depth = 1; depth <= 5; depth++) nested = JSON.stringify(nested);
+			expect(plain.json(JSON.stringify({ tool_response: nested }))).not.toContain(other);
+		}
+	});
+
 	it("leaves placeholder and prose values of OAuth fields alone", () => {
 		const plain = new Redactor([]);
 		for (const text of ['"refresh_token": "string"', "{'client_secret': 'see docs for value'}", '"has_access_token": "yes"',

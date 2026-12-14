@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { authLock } from "./auth.js";
 import { captureLock } from "./capture-lock.js";
 import { fileURLToPath } from "node:url";
@@ -138,7 +139,7 @@ async function main(): Promise<void> {
 			const event = String(input.hook_event_name ?? "");
 			// Only cursor and receipt work holds the lock, and only for a wait that
 			// ends before the host's hook timeout would.
-			const { store, project, captureError, board } = await captureLock(dataHome(), async () => {
+			const { store, project, captureError, board, receipt } = await captureLock(dataHome(), async () => {
 				await runtime.routing.recover();
 				const selected = await runtime.routing.select({ session: typeof input.session_id === "string" ? input.session_id : undefined,
 					cwd: typeof input.cwd === "string" ? input.cwd : undefined });
@@ -147,18 +148,19 @@ async function main(): Promise<void> {
 				}
 				const captureError = captureHook(selected.store, input);
 				// The board is a local file under the data home; it shares the lock with capture.
-				const board = boardHook(selected.store.home, input);
+				const receipt = randomUUID();
+				const board = boardHook(selected.store.home, input, receipt);
 				// A switch can leave the current turn's receipt in an earlier graph.
-				if (event === "Stop" && input.stop_hook_active !== true || event === "Interrupt") {
+				if (event === "Stop" && input.stop_hook_active !== true || event === "Interrupt" || event === "SessionEnd") {
 					for (const prior of await runtime.routing.all()) {
 						prior.db.prepare("UPDATE receipts SET state=CASE WHEN ? THEN 'aborted' WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'")
 							.run(event === "Interrupt" ? 1 : 0, String(input.session_id ?? ""));
 					}
 				}
-				return { ...selected, captureError, board };
+				return { ...selected, captureError, board, receipt };
 			}, { waitMs: hookLockWaitMs(event) });
 			// Recall is a network round trip; it runs after the lock is released.
-			let output = await recallHook(store, input, fetch, project?.file, captureError, board);
+			let output = await recallHook(store, input, fetch, project?.file, captureError, board, receipt);
 			if (event === "SessionStart") {
 				// The model's orientation and the person's one-line status, once per session.
 				const orientation = sessionOrientation(store, project, readSettings(dataHome(), project?.file));

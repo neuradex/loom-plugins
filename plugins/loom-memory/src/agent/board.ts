@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { JsonRecord } from "./collector.js";
@@ -44,6 +44,10 @@ export interface Board {
 	 * it: a prompt opens the turn; Stop, Interrupt and SessionEnd end it. The board
 	 * tools write only during an open turn, whatever state the receipt is in. */
 	turn?: "open" | "ended";
+	/** The receipt id the open turn's recall issues (or would have issued). Recall
+	 * inserts it outside capture.lock, so an earlier prompt's receipt can appear after
+	 * a later prompt opened its turn; only this turn's receipt writes. */
+	turnReceipt?: string;
 }
 export type CloseResult = { ok: true; item: Inquiry } | { ok: false; reason: "not_found" | "already_closed" | "empty_answer" };
 
@@ -64,13 +68,16 @@ export function readBoard(home: string, session: string): Board {
 	// Ids the board could have issued only: a longer number (written by hand) neither
 	// overflows the next id nor holds it back. A loop, not a spread: a board can hold
 	// more rows than a call can take arguments.
+	// Fifteen digits stay exact as a number, with room to count on.
 	let highest = 0;
 	for (const item of inquiries) {
-		const number = Number(/^q(\d{1,9})$/.exec(item.id)?.[1] ?? 0);
+		const number = Number(/^q(\d{1,15})$/.exec(item.id)?.[1] ?? 0);
 		if (number > highest) highest = number;
 	}
-	const next = Number.isSafeInteger(parsed.next) && parsed.next! > highest && parsed.next! <= 999_999_999 ? parsed.next! : highest + 1;
-	return { version: 1, next, touched: parsed.touched === true, inquiries, ...(parsed.turn === "open" || parsed.turn === "ended" ? { turn: parsed.turn } : {}) };
+	const saved = Number.isSafeInteger(parsed.next) && parsed.next! > 0 && parsed.next! < 1e15 ? parsed.next! : 1;
+	return { version: 1, next: Math.max(saved, highest + 1), touched: parsed.touched === true, inquiries,
+		...(parsed.turn === "open" || parsed.turn === "ended" ? { turn: parsed.turn } : {}),
+		...(typeof parsed.turnReceipt === "string" ? { turnReceipt: parsed.turnReceipt } : {}) };
 }
 
 const STATES: readonly InquiryState[] = ["open", "resolved", "abandoned"];
@@ -153,8 +160,12 @@ export function closeInquiry(home: string, session: string, id: string, input: {
 }
 
 export function openInquiries(board: Board): Inquiry[] { return board.inquiries.filter((item) => item.state === "open"); }
-/** Whether the hooks saw the session's latest prompt and not yet the end of its turn. */
-export function turnOpen(home: string, session: string): boolean { return readBoard(home, session).turn === "open"; }
+/** Whether `receipt` belongs to the session's latest prompt and the hooks have not
+ * seen that turn end. */
+export function turnOpen(home: string, session: string, receipt: string): boolean {
+	const board = readBoard(home, session);
+	return board.turn === "open" && board.turnReceipt === receipt;
+}
 
 // ── Block ──────────────────────────────────────────────────────────────────────
 // Measured in Loom CLI: the same opening instruction fired 0 times from the system
@@ -198,7 +209,7 @@ const FILE_TOOLS = new Set(["Read", "Edit", "Write", "MultiEdit", "NotebookEdit"
 /** Runs inside capture.lock and touches the board file only; it never blocks a
  * turn. Returns the board to show with the prompt; it is rendered once the turn's
  * receipt is known. */
-export function boardHook(home: string, input: JsonRecord): Board | undefined {
+export function boardHook(home: string, input: JsonRecord, receipt?: string): Board | undefined {
 	const event = String(input.hook_event_name ?? "");
 	const session = String(input.session_id ?? "");
 	if (!session) return undefined;
@@ -211,10 +222,8 @@ export function boardHook(home: string, input: JsonRecord): Board | undefined {
 		const board = readBoard(home, session);
 		// Writing the open turn also refreshes the file's time: a board still shown is
 		// not idle under BOARD_TTL_MS, though nothing else writes it.
-		try {
-			if (board.turn !== "open") writeBoard(home, session, { ...board, turn: "open" });
-			else if (openInquiries(board).length) { const now = new Date(); utimesSync(boardPath(home, session), now, now); }
-		} catch { /* The board is shown as read; its tools refuse until a turn is recorded. */ }
+		try { writeBoard(home, session, { ...board, turn: "open", ...(receipt ? { turnReceipt: receipt } : {}) }); }
+		catch { /* The board is shown as read; its tools refuse until a turn is recorded. */ }
 		return board;
 	}
 	// Recall finishes outside capture.lock, so a receipt can be issued after its turn
