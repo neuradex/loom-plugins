@@ -89,9 +89,9 @@ The nearest `.loom.yml` in the project folder or above it applies. Commit it and
 
 To limit it:
 
-- **Keep a project out of a team graph:** put `graph: ""` in its `.loom.yml`.
+- **Keep a project out of a team graph:** put `graph: ""` in its `.loom.yml`. A launcher such as Orca can override this for its workspaces, so check the graph in use.
 - **Turn it off for one project** (Claude Code): run `claude plugin disable loom-memory@loom-plugins --scope local` there, then start a new session.
-- **Turn it off everywhere:** quit your agents and set `"capture": false` in `~/.loom/agent-memory/config.json`. Add `"recall": false` to stop sending prompts for recall. This file also holds your credentials, so don't share it. If you turn capture back on, sessions that were already being recorded also upload what they wrote in the meantime.
+- **Turn it off everywhere:** quit your agents and set `"capture": false` in `~/.loom/agent-memory/config.json`. Add `"recall": false` to stop sending prompts for recall. This file also holds your credentials, so don't share it. If you use other data folders through `LOOM_MEMORY_HOME`, change the file in each. If you turn capture back on, sessions that were already being recorded also upload what they wrote in the meantime. A session started while it was off is uploaded from its start if you resume it.
 
 More detail is in [Privacy and sign-in](docs/PRIVACY.md).
 
@@ -102,7 +102,7 @@ More detail is in [Privacy and sign-in](docs/PRIVACY.md).
 | **Claude Code** | `claude plugin marketplace update loom-plugins`<br>`claude plugin update loom-memory@loom-plugins` | `claude plugin uninstall loom-memory@loom-plugins` |
 | **Codex** | `codex plugin marketplace upgrade loom-plugins` | `codex plugin remove loom-memory@loom-plugins` |
 
-Then start a new session. In Codex, check `/hooks` again, because changed hooks need your trust. Grok follows Claude Code. See the [changelog](CHANGELOG.md) for what changed.
+Then start a new session. In Codex, check `/hooks` again, because changed hooks need your trust. The remove command leaves a [manual Codex setup](docs/HOSTS.md#codex-without-the-marketplace) in place, and it keeps recording. Grok follows Claude Code. See the [changelog](CHANGELOG.md) for what changed.
 
 Removing the plugin doesn't delete memories already in Loom or the files in `~/.loom/agent-memory/`.
 
