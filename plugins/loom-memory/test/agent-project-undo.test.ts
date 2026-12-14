@@ -536,6 +536,36 @@ describe("undoing a .loom.yml write against a concurrent change or a failing fil
 			for (const key of Object.keys(hooks)) delete hooks[key as keyof typeof hooks];
 		}
 	});
+	it.skipIf(process.platform === "win32")("never opens the path again after the exclusive copy is written, so a device swapped in cannot stall it", () => {
+		// A special file swapped in for the copy just after the first look at the path once it
+		// was written. Opening it is taken to stall even with O_NONBLOCK, as a device's open can.
+		const { file, snapshot, named } = switched();
+		let writer: number | undefined, stalled = false;
+		hooks.link = () => { throw fail("EPERM"); };
+		hooks.open = (path) => {
+			if (path !== file || writer === undefined) return;
+			let special = false;
+			try { special = !fs.lstatSync(path).isFile(); } catch { /* absent */ }
+			if (special) { stalled = true; throw fail("EWOULDSTALL"); }
+		};
+		hooks.opened = (path, fd) => {
+			if (path !== file || writer !== undefined) return;
+			writer = fd;
+			hooks.lstat = (path, info, real) => {
+				if (path === file) { delete hooks.lstat; real.rmSync(file); execFileSync("mkfifo", [file]); }
+				return info;
+			};
+		};
+		let error: unknown;
+		try { snapshot.undo(); } catch (thrown) { error = thrown; }
+		expect(stalled).toBe(false);
+		const previous = named(".previous"); const aside = named(".undo");
+		expect(String(error)).toMatch(/could not be put back/);
+		expect(String(error)).toContain(previous); expect(String(error)).toContain(aside);
+		expect(fs.readFileSync(previous!, "utf8")).toBe("# mine\ngraph: a\n");
+		expect(fs.readFileSync(aside!, "utf8")).toBe("# mine\ngraph: b\n");
+		expect(fs.lstatSync(file).isFIFO()).toBe(true);
+	});
 	it("does not take a file on another device with the same inode number for what was put back", () => {
 		for (const links of [true, false]) {
 			const { file, snapshot, named } = switched();

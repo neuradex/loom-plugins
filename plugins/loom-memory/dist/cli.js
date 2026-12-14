@@ -33743,11 +33743,12 @@ function putBack(from, file2) {
   if (!info.isFile()) return naming({ result: "failed", error: failure }, left);
   return naming(copy(from, file2, Number(info.mode & 0o7777n)), left);
 }
-var PIN_FLAGS = constants2.O_RDONLY | (constants2.O_NOFOLLOW ?? 0) | (constants2.O_NONBLOCK ?? 0) | (constants2.O_NOCTTY ?? 0);
+var PIN_FLAGS = constants2.O_RDONLY | (constants2.O_NONBLOCK ?? 0) | (constants2.O_NOCTTY ?? 0);
+var fdPath = (fd) => process.platform === "linux" ? `/proc/self/fd/${fd}` : `/dev/fd/${fd}`;
 function copy(from, file2, mode) {
   let fd;
   try {
-    fd = openSync(file2, "wx", 384);
+    fd = openSync(file2, "wx+", 384);
   } catch (cause) {
     return { result: errno(cause) === "EEXIST" ? "occupied" : "failed", error: cause };
   }
@@ -33757,8 +33758,7 @@ function copy(from, file2, mode) {
     const info = fstatSync(fd, { bigint: true });
     id = { dev: info.dev, ino: info.ino };
     try {
-      if (!lstatSync(file2).isFile()) throw new Error(`something else replaced the copy put back at ${file2}`);
-      pin = openSync(file2, PIN_FLAGS);
+      pin = openSync(fdPath(fd), PIN_FLAGS);
     } catch (error51) {
       unpinned = error51;
     }

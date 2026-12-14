@@ -211,15 +211,17 @@ function putBack(from: string, file: string): PutBack {
 	return naming(copy(from, file, Number(info.mode & 0o7777n)), left);
 }
 /** The exclusive copy of putBack: `file` is created with O_EXCL, written, and given `mode`.
- * Before the writing descriptor is closed, a second one is opened on the path and has to
- * hold the same inode: it is the anchor. It is opened only on a regular file, and never in a
- * way that waits: a FIFO or device that replaced the copy is never opened for the check
- * (and one swapped in between that check and the open is opened without blocking, and fails
- * the identity check). */
-const PIN_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0);
+ * Before the writing descriptor is closed, a second one is opened on the copy it holds: it is
+ * the anchor. That one is opened through the writing descriptor itself (/proc/self/fd on
+ * Linux, /dev/fd elsewhere), never by the path, so whatever replaced the copy at the path (a
+ * FIFO or a device, which an open could wait on even with O_NONBLOCK) is never opened; the
+ * path is then checked by lstat to still name that copy. */
+const PIN_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0);
+const fdPath = (fd: number) => process.platform === "linux" ? `/proc/self/fd/${fd}` : `/dev/fd/${fd}`;
 function copy(from: string, file: string, mode: number): PutBack {
 	let fd: number;
-	try { fd = openSync(file, "wx", 0o600); }
+	// Read and write: /dev/fd opens only with access the descriptor already has.
+	try { fd = openSync(file, "wx+", 0o600); }
 	catch (cause) { return { result: errno(cause) === "EEXIST" ? "occupied" : "failed", error: cause }; }
 	// From here the path is this call's own copy. A write that fails part way leaves it there
 	// (it is not removed by name, which could remove a newcomer), and so does a close that
@@ -230,10 +232,7 @@ function copy(from: string, file: string, mode: number): PutBack {
 		writeFileSync(fd, readFileSync(from));
 		const info = fstatSync(fd, { bigint: true });
 		id = { dev: info.dev, ino: info.ino };
-		try {
-			if (!lstatSync(file).isFile()) throw new Error(`something else replaced the copy put back at ${file}`);
-			pin = openSync(file, PIN_FLAGS);
-		} catch (error) { unpinned = error; }
+		try { pin = openSync(fdPath(fd), PIN_FLAGS); } catch (error) { unpinned = error; }
 		fchmodSync(fd, mode);
 	} catch (cause) { failure = cause; }
 	try { closeSync(fd); } catch (cause) { failure ??= cause; }
