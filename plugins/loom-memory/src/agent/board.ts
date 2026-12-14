@@ -197,7 +197,8 @@ export function renderBoardBlock(board: Board, opts: { receipt: boolean } = { re
 	let room = BUDGET_CHARS - fixed.reduce((n, line) => n + line.length + 1, 0);
 	const rows: string[] = [];
 	for (const item of open) {
-		const line = `    ${shown(item.id, 16)} ${shown(item.question, LINE_MAX)}${item.why ? ` — ${shown(item.why, 60)}` : ""}`;
+		// The id is shown whole: it is what the model passes to inquiry_close.
+		const line = `    ${shown(item.id, Infinity)} ${shown(item.question, LINE_MAX)}${item.why ? ` — ${shown(item.why, 60)}` : ""}`;
 		if (line.length + 1 > room) break;
 		rows.push(line); room -= line.length + 1;
 	}

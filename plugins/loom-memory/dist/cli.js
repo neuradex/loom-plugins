@@ -35158,7 +35158,7 @@ function renderBoardBlock(board, opts = { receipt: true }) {
   let room = BUDGET_CHARS - fixed.reduce((n, line) => n + line.length + 1, 0);
   const rows = [];
   for (const item of open3) {
-    const line = `    ${shown(item.id, 16)} ${shown(item.question, LINE_MAX)}${item.why ? ` \u2014 ${shown(item.why, 60)}` : ""}`;
+    const line = `    ${shown(item.id, Infinity)} ${shown(item.question, LINE_MAX)}${item.why ? ` \u2014 ${shown(item.why, 60)}` : ""}`;
     if (line.length + 1 > room) break;
     rows.push(line);
     room -= line.length + 1;
@@ -35301,8 +35301,10 @@ function captureHook(store, input, receipt) {
   if (event === "Interrupt") {
     store.db.prepare("UPDATE receipts SET state='aborted' WHERE session=? AND state='open'").run(session);
   }
-  if (event === "UserPromptSubmit") setTurn(store, session, receipt);
-  else if (endsTurn(input)) setTurn(store, session, void 0);
+  if (event === "UserPromptSubmit") {
+    store.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(session);
+    setTurn(store, session, receipt);
+  } else if (endsTurn(input)) setTurn(store, session, void 0);
   return captureError;
 }
 async function recallHook(store, input, fetcher = fetch, projectFile, captureError, board, receiptId) {
@@ -35317,7 +35319,6 @@ async function recallReply(store, input, fetcher, projectFile, captureError, tur
   if (event !== "UserPromptSubmit" || !store.config.recall || typeof input.prompt !== "string" || !input.prompt.trim()) {
     return captureError ? { systemMessage: captureError } : {};
   }
-  store.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(session);
   const receipt = receiptId ?? randomUUID7();
   const prompt = store.redactor().text(input.prompt);
   const remoteSession = `agent-recall:${digest2(JSON.stringify([session, store.config.graph ?? ""]))}`;

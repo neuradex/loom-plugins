@@ -6,7 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Store } from "../src/agent/store.js";
 import { validateConfig } from "../src/agent/config.js";
-import { handleHook } from "../src/agent/hooks.js";
+import { captureHook, handleHook, recallHook } from "../src/agent/hooks.js";
 import { createAgentServer } from "../src/agent/server.js";
 import { captureLock } from "../src/agent/capture-lock.js";
 import { BOARD_TAG_OPEN, BOARD_TTL_MS, BUDGET_CHARS, CLOSED_KEPT, closeInquiry, ID_LIMIT, NO_RECEIPT, OPEN_TRIGGER, openInquiry, readBoard, renderBoardBlock } from "../src/agent/board.js";
@@ -263,6 +263,23 @@ describe("working board: local ledger", () => {
 		expect(readBoard(home, "host-session").inquiries).toEqual([]);
 	});
 
+	it("keeps a later prompt's receipt open when an earlier prompt's recall starts after it", async () => {
+		const { home, store, fetcher } = fixture();
+		const call = await mcp(store, fetcher);
+		const base = { session_id: "host-session", transcript_path: join(home, "session.jsonl"), cwd: home };
+		const earlier = { ...base, hook_event_name: "UserPromptSubmit", prompt: "earlier" };
+		const later = { ...base, hook_event_name: "UserPromptSubmit", prompt: "later" };
+		// The earlier prompt's hook releases capture.lock and pauses before its recall starts.
+		const earlierReceipt = "33333333-3333-4333-8333-333333333333";
+		captureHook(store, earlier, earlierReceipt);
+		const current = /Receipt: ([\w-]+)/.exec(String(((await handleHook(store, later, fetcher)).hookSpecificOutput as any)?.additionalContext ?? ""))?.[1];
+		await recallHook(store, earlier, fetcher, null, undefined, undefined, earlierReceipt);
+		expect(store.db.prepare("SELECT state FROM receipts WHERE id=?").get(earlierReceipt)!.state).toBe("unknown");
+		expect(store.db.prepare("SELECT state FROM receipts WHERE id=?").get(current!)!.state).toBe("open");
+		expect((await call("inquiry_open", { question: "current", receipt: current })).value.id).toBe("q1");
+		expect((await call("inquiry_close", { id: "q1", answer: "done", receipt: current })).value.state).toBe("resolved");
+	});
+
 	it("keeps the question closed last even when it was opened first", () => {
 		const { home } = fixture();
 		const ids = Array.from({ length: CLOSED_KEPT + 1 }, (_, i) => openInquiry(home, "s", `question ${i}`).id);
@@ -362,7 +379,10 @@ describe("working board: local ledger", () => {
 		const ids = [openInquiry(home, "s", "a").id, openInquiry(home, "s", "b").id];
 		expect(ids).toEqual(["q1000000000000000", "q1000000000000001"]);
 		expect(readBoard(home, "s").next).toBe(1000000000000002);
-		for (const id of ids) expect(closeInquiry(home, "s", id, { answer: "x" }).ok).toBe(true);
+		// The board shows each id whole, and the id as shown is the one that closes.
+		const shownIds = [...renderBoardBlock(readBoard(home, "s"))!.matchAll(/^ {4}(\S+) /gm)].map((match) => match[1]);
+		expect(shownIds).toEqual(["q999999999999999", ...ids]);
+		for (const id of shownIds.slice(1)) expect(closeInquiry(home, "s", id!, { answer: "x" }).ok).toBe(true);
 		expect(readBoard(home, "s").inquiries.filter((item) => item.state === "open").map((item) => item.id)).toEqual(["q999999999999999"]);
 	});
 

@@ -136,7 +136,14 @@ export function captureHook(store: Store, input: JsonRecord, receipt?: string): 
 	if (event === "Interrupt") {
 		store.db.prepare("UPDATE receipts SET state='aborted' WHERE session=? AND state='open'").run(session);
 	}
-	if (event === "UserPromptSubmit") setTurn(store, session, receipt);
+	// A submitted prompt also seals an unreported prior turn without fabricating
+	// negative feedback when its Stop hook was missed. It runs here, under
+	// capture.lock with the turn change, never when recall starts: a later prompt's
+	// receipt can already be open by then.
+	if (event === "UserPromptSubmit") {
+		store.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(session);
+		setTurn(store, session, receipt);
+	}
 	else if (endsTurn(input)) setTurn(store, session, undefined);
 	return captureError;
 }
@@ -155,9 +162,6 @@ async function recallReply(store: Store, input: JsonRecord, fetcher: typeof fetc
 	if (event !== "UserPromptSubmit" || !store.config.recall || typeof input.prompt !== "string" || !input.prompt.trim()) {
 		return captureError ? { systemMessage: captureError } : {};
 	}
-	// A submitted prompt also seals an unreported prior turn without fabricating
-	// negative feedback when its Stop hook was missed.
-	store.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(session);
 	// Chosen under capture.lock by the caller, so the board knows its turn's receipt.
 	const receipt = receiptId ?? randomUUID();
 	// A pasted credential must not reach the recall query or the local receipt either.
