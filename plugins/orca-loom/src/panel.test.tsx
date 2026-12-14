@@ -45,6 +45,14 @@ test('remote workspace: the destination is unknown, not the desktop’s graph', 
   assert.ok(shows(view, 'not readable from here'))
 })
 
+test('an any-graph upload time with an unread store shows unknown, not the time', async () => {
+  const at = 1_234_567_890_123
+  const partial: LoomStatus = { ...SIGNED_IN, queue: { events: null, allEvents: null, lastUpload: at, lastUploadAny: at, error: 'x' } }
+  view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => partial } }) })
+  assert.ok(!JSON.stringify(view.tree()).includes(String(at)), 'an upload time was shown although a store was not read')
+  assert.ok(shows(view, 'unknown'))
+})
+
 test('picks personal memory and a slug named "personal" as different things', async () => {
   const sent: unknown[] = []
   const host = mockHost({

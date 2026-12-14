@@ -7,7 +7,6 @@ export const SIGNED_OUT: LoomStatus = {
   accountName: null,
   userId: null,
   apiOrigin: null,
-  loginUrl: 'https://withloom.ai/login',
   workspace: { id: 'wt-1', name: 'web', path: '/src/web', hostId: 'local', local: true },
   loomYml: { file: null, graph: null },
   destination: { known: true, graph: null, source: 'installation' },

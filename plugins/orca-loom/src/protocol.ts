@@ -18,8 +18,6 @@ declare global {
     userId: string | null
     /** Origin of the API URL loom-memory uses; null when config.json has none it accepts. */
     apiOrigin: string | null
-    /** Opened by the panel's Log in button (setting `loginUrl`). */
-    loginUrl: string
     workspace: {
       /** The id `workspace.list` gives (what `pick` storage is keyed by). */
       id: string

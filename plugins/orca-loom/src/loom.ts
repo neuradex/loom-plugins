@@ -114,15 +114,21 @@ export function readEnrollment(home: string, now = Date.now()): { enrollment: En
   const token = typeof config.token === 'string' && config.token ? config.token : null
   const url = validApiUrl(config.url ?? DEFAULT_API_URL)
   const userId = typeof config.userId === 'string' ? config.userId : null
+  // What reaches the panel from a config loom-memory may refuse: a userId only when it is a
+  // UUID other than the token (a broken config can hold the token in any field).
+  const publicUserId = userId && UUID.test(userId) && userId !== token ? userId : null
   const enrollment: Enrollment = {
     connection: 'config_error',
-    userId,
+    userId: publicUserId,
     apiOrigin: url ? new URL(url).origin : null,
-    graph: typeof config.graph === 'string' && config.graph ? config.graph : null,
+    graph: null,
     tokenExpiresAt: oauth && typeof oauth.expiresAt === 'number' ? oauth.expiresAt : null
   }
   // loom-memory refuses this config (validateConfig), so it captures nothing and so do we.
   if (!token || !url || !acceptedConfig(value)) return { enrollment, secret: null }
+  // The installation graph is shown (panel, status bar), so only from a config loom-memory
+  // accepts, and never when it holds the token.
+  if (typeof config.graph === 'string' && config.graph && !config.graph.includes(token)) enrollment.graph = config.graph
   if (oauth?.needsReconnect === true) enrollment.connection = 'reconnect_needed'
   else if (enrollment.tokenExpiresAt !== null && enrollment.tokenExpiresAt <= now) enrollment.connection = 'expired'
   else enrollment.connection = 'connected'
@@ -207,8 +213,9 @@ export interface Queue {
   allEvents: number | null
   /** Last successful upload for this workspace's graph (ms), null when none or unknown. */
   lastUpload: number | null
-  /** Newest successful upload across this account's graphs (ms), null when none or unknown.
-   * Shown when the workspace's graph is unknown, or has uploaded nothing yet. */
+  /** Newest successful upload across the graphs loom-memory drains for this account (the same
+   * whichever workspace is asked about); null when none, or when any of those stores could not
+   * be read, since the unread one could be newer. */
   lastUploadAny: number | null
   error?: string
 }
@@ -291,11 +298,11 @@ export async function readQueue(home: string, secret: Secret | null, base: strin
       if (store) {
         queue.events = store.events
         queue.lastUpload = store.lastUpload
-        queue.lastUploadAny = store.lastUpload
       }
     } catch {
-      failed = true
+      // Only this workspace's numbers are unknown: the store is not one of the account's.
       queue.events = null
+      queue.error = 'This workspace’s queue could not be read'
     }
   }
   for (const g of graphs) {
@@ -319,6 +326,7 @@ export async function readQueue(home: string, secret: Secret | null, base: strin
   }
   if (failed) {
     queue.allEvents = null
+    queue.lastUploadAny = null
     queue.error = 'Part of loom-memory’s queue could not be read'
   }
   return queue

@@ -69,11 +69,12 @@ async function pick(clear = false): Promise<void> {
   }
 }
 
+/** Loom's login page. Fixed: the worker sends the panel no URL from settings or config. */
+export const LOGIN_URL = 'https://withloom.ai/login'
+
 /** Opens Loom's login page. Only from a press: Orca refuses openExternal otherwise. */
 async function logIn(): Promise<void> {
-  const url = read(status)?.loginUrl
-  if (!url) return
-  const result = await shell.openExternal(url)
+  const result = await shell.openExternal(LOGIN_URL)
   if (!result.opened) set(message, 'The login page was not opened.')
 }
 
@@ -194,20 +195,24 @@ export default function Panel() {
         <Text muted size="sm">
           Last upload here
         </Text>
-        {s.queue.lastUpload ? (
+        {s.queue.events === null ? (
+          <Text size="sm">unknown</Text>
+        ) : s.queue.lastUpload ? (
           <RelativeTime at={s.queue.lastUpload} muted />
         ) : (
-          <Text size="sm">{s.queue.events === null ? 'unknown' : 'none yet'}</Text>
+          <Text size="sm">none yet</Text>
         )}
       </Row>
       <Row gap="xs">
         <Text muted size="sm">
           Last upload, any graph
         </Text>
-        {s.queue.lastUploadAny ? (
+        {s.queue.allEvents === null ? (
+          <Text size="sm">unknown</Text>
+        ) : s.queue.lastUploadAny ? (
           <RelativeTime at={s.queue.lastUploadAny} muted />
         ) : (
-          <Text size="sm">{s.queue.allEvents === null ? 'unknown' : 'none yet'}</Text>
+          <Text size="sm">none yet</Text>
         )}
       </Row>
       {s.queue.error ? (

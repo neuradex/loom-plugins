@@ -19,7 +19,6 @@ import {
 } from './loom.ts'
 
 export const STATUS_ITEM = 'loom-status'
-export const DEFAULT_LOGIN_URL = 'https://withloom.ai/login'
 /** The variable the agent.launch.before hook sets. loom-memory does not read it yet. */
 export const GRAPH_ENV = 'LOOM_MEMORY_GRAPH'
 /** Orca's limit for a status bar item's text. */
@@ -66,22 +65,17 @@ type Row = { id: string; kind?: 'worktree' | 'folder'; name: string; path: strin
 type List = { workspaces: Row[]; truncated: boolean }
 
 /** The workspace.list row for an id Orca gives elsewhere (readContext, a launch, a dev request),
- * or null. The exact id first. A folder workspace is named `folder:<id>` there but is listed
- * under another id (seen on Orca 1.4.302), so for `folder:<id>`, when the list is complete:
- * the one folder row whose id is `<id>` or ends in `:<id>`, else, given the name readContext
- * shows, the one folder row with that name. Anything ambiguous: null. */
-export function workspaceRow(list: List, id: string, displayName?: string): Row | null {
-  const exact = list.workspaces.find((r) => r.id === id)
-  if (exact) return exact
-  if (!id.startsWith('folder:') || list.truncated) return null
-  const key = id.slice('folder:'.length)
-  if (!key) return null
-  const folders = list.workspaces.filter((r) => r.kind === 'folder')
-  const byId = folders.filter((r) => r.id === key || r.id.endsWith(`:${key}`))
-  if (byId.length === 1) return byId[0]!
-  if (byId.length > 1 || !displayName) return null
-  const byName = folders.filter((r) => r.name === displayName)
-  return byName.length === 1 ? byName[0]! : null
+ * or null. Only the row listed under exactly that id, and only when nothing is in doubt: the
+ * list is complete, exactly one row has the id, and a `folder:` id names a folder row (Orca
+ * 1.4.302 lists a folder workspace as `folder:<id>`). No other row is ever borrowed, by name,
+ * by a bare id or by a suffix: its path, .loom.yml and pick would belong to another workspace. */
+export function workspaceRow(list: List, id: string): Row | null {
+  if (list.truncated) return null
+  const same = list.workspaces.filter((r) => r.id === id)
+  if (same.length !== 1) return null
+  const row = same[0]!
+  if (id.startsWith('folder:') && row.kind !== 'folder') return null
+  return row
 }
 
 /** The identity-keyed workspace.list row a launch belongs to, or null. Orca gives launches the
@@ -141,15 +135,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     return value === 'off' || value === 'loom-yml' ? 'off' : 'env'
   }
 
-  async function loginUrl(): Promise<string> {
-    const value = await setting<string>('loginUrl', DEFAULT_LOGIN_URL)
-    try {
-      return new URL(value).protocol === 'https:' ? value : DEFAULT_LOGIN_URL
-    } catch {
-      return DEFAULT_LOGIN_URL
-    }
-  }
-
   async function list(): Promise<List> {
     try {
       return await orca.host.call('workspace.list', {})
@@ -158,17 +143,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  /** A workspace by the id Orca gives it, matched to its workspace.list row (workspaceRow).
-   * `id` stays the id given: picks are stored under it, and a launch in that workspace carries
-   * the same id. Not listed (a truncated list, say): treated as not on this machine. */
-  async function workspaceOf(id: string, displayName: string | undefined): Promise<Workspace> {
-    const row = workspaceRow(await list(), id, displayName)
-    if (!row) return { id, name: displayName ?? id, path: null, hostId: null, local: false }
-    return { id, name: row.name, path: row.path, hostId: row.hostId, local: isLocal(row) }
-  }
+  const fromRow = (row: Row): Workspace => ({ id: row.id, name: row.name, path: row.path, hostId: row.hostId, local: isLocal(row) })
 
-  /** The focused workspace (Orca 1.4.259+ gives readContext and workspace.list the same id for
-   * a worktree; a folder workspace is matched by workspaceRow). */
+  /** The focused workspace, by the exact id readContext and workspace.list both give it (Orca
+   * 1.4.259+; a folder workspace is `folder:<id>` in both). Not listed exactly once in a complete
+   * list: kept by its id but treated as not on this machine, so nothing of another row is read. */
   async function focused(): Promise<Workspace | null> {
     let context: { workspaceId?: string; displayName: string } | null
     try {
@@ -177,17 +156,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       return null
     }
     if (!context?.workspaceId) return null
-    return workspaceOf(context.workspaceId, context.displayName)
+    const row = workspaceRow(await list(), context.workspaceId)
+    return row ? fromRow(row) : { id: context.workspaceId, name: context.displayName, path: null, hostId: null, local: false }
   }
 
-  /** The workspace a dev request names, without moving focus: the focused one when it is that
-   * id (so a folder workspace keeps its name match), else only a listed one. null when it is
-   * neither, so nothing is read or stored for an id Orca does not know. */
+  /** The workspace a dev request names, from workspace.list alone (focus is neither read nor
+   * moved): the row listed under exactly that id, or for a raw worktree id (`<repo>::<path>`,
+   * what a launch carries) its identity-keyed row (launchRow). Its `id` is always the listed
+   * id, the one key its pick is stored under. null when Orca does not list it. */
   async function named(id: string): Promise<Workspace | null> {
-    const current = await focused()
-    if (current?.id === id) return current
-    const row = workspaceRow(await list(), id)
-    return row ? { id, name: row.name, path: row.path, hostId: row.hostId, local: isLocal(row) } : null
+    const rows = await list()
+    const row = workspaceRow(rows, id) ?? launchRow(rows, id)
+    return row ? fromRow(row) : null
   }
 
   /** The graph list for this credential. A failure drops the cached list, so an old answer (or
@@ -211,9 +191,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   function destinationOf(
     workspace: Workspace | null,
     loomYml: LoomStatus['loomYml'],
-    installationGraph: string | null
+    installationGraph: string | null,
+    isNamed: boolean
   ): LoomStatus['destination'] {
-    if (!workspace) return { known: false, reason: 'No workspace is focused.' }
+    if (!workspace) return { known: false, reason: isNamed ? 'Orca does not list that workspace.' : 'No workspace is focused.' }
     if (!workspace.local || !workspace.path) {
       return { known: false, reason: 'This workspace is not on this machine, so its .loom.yml cannot be read from here.' }
     }
@@ -232,7 +213,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const { enrollment, secret } = readEnrollment(home)
     const workspace = target ? target.workspace : await focused()
     const loomYml = workspace?.local && workspace.path ? resolveProject(workspace.path) : null
-    const destination = destinationOf(workspace, loomYml, enrollment.graph)
+    const destination = destinationOf(workspace, loomYml, enrollment.graph, target !== undefined)
     let connection: LoomStatus['connection'] = enrollment.connection
     let listed: Graphs | null = null
     let graphsError: string | null = null
@@ -258,7 +239,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       accountName: listed?.accountName ?? null,
       userId: enrollment.userId,
       apiOrigin: enrollment.apiOrigin,
-      loginUrl: await loginUrl(),
       workspace,
       loomYml,
       destination,
@@ -312,7 +292,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const workspace = byName === true ? await named(workspaceId) : await focused()
     const after = () => (byName === true ? status(false, { workspace }) : status())
     const refuse = async (message: string): Promise<Picked> => ({ applied: 'none', message, status: await after() })
-    if (!workspace || workspace.id !== workspaceId) {
+    // A named raw worktree id resolves to its listed id, which is then the only key used.
+    if (!workspace || (byName !== true && workspace.id !== workspaceId)) {
       return refuse(
         byName === true
           ? 'Orca does not list that workspace; nothing was changed.'
@@ -362,10 +343,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!account) return next(event)
       pick = storedPick(await orca.storage.get(pickKey(event.workspaceId)), account)
       if (!pick) {
-        const rows = await orca.host.call('workspace.list', {})
-        // A raw worktree id (launchRow), or a folder workspace's `folder:<id>` whose pick was
-        // made by a dev request under its listed id (workspaceRow, by id only: no name here).
-        const row = launchRow(rows, event.workspaceId) ?? workspaceRow(rows, event.workspaceId)
+        // A raw worktree id: its identity-keyed row's id is the key the pick was stored under.
+        const row = launchRow(await orca.host.call('workspace.list', {}), event.workspaceId)
         if (row && row.id !== event.workspaceId) pick = storedPick(await orca.storage.get(pickKey(row.id)), account)
       }
     } catch {

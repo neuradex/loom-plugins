@@ -29,6 +29,7 @@ function setup(
     rows?: (workspace: string) => Row[]
     storage?: Record<string, unknown>
     truncated?: boolean
+    settings?: Record<string, string>
   } = {}
 ) {
   const dirs = makeHome({ connected: options.connected, expired: options.expired, url: options.url })
@@ -40,7 +41,7 @@ function setup(
     { id: 'wt-1', kind: 'worktree', name: 'web', path: dirs.workspace, branch: 'main', hostId: 'local' }
   ]
   const host = mockHost({
-    settings: options.graphMode ? { graphMode: options.graphMode } : {},
+    settings: { ...(options.graphMode ? { graphMode: options.graphMode } : {}), ...options.settings },
     storage: (options.storage ?? {}) as never,
     results: {
       'workspace.readContext': { workspaceId: options.focus ?? 'wt-1', branch: 'main', displayName: options.displayName ?? 'web', terminals: [] },
@@ -141,7 +142,8 @@ test('shows a signed-out state and the login page', async () => {
   worker = await mountWorker(main, { host })
   const status = await worker.request('loom.status', {})
   assert.equal(status.connection, 'not_connected')
-  assert.equal(status.loginUrl, 'https://withloom.ai/login')
+  // The panel opens a fixed login page: no configured URL reaches it.
+  assert.equal('loginUrl' in status, false)
   const bar = host.callsOf('statusBar.update').at(-1) as { text: string; tone: string }
   assert.equal(bar.text, 'Loom: personal ✗')
   assert.equal(bar.tone, 'danger')
@@ -431,12 +433,13 @@ test('identity-keyed: a path with "::" never suffix-matches a shorter one (codex
   assert.deepEqual(await launchEnv(worker!, `repo-1::${workspace}`), { LOOM_MEMORY_GRAPH: 'acme' })
 })
 
+// Orca 1.4.302 lists a folder workspace under the id readContext gives it, `folder:<id>`.
 const folderRows = (path: string): Row[] => [
   { id: 'wt-1', kind: 'worktree', name: 'web', path: '/elsewhere', branch: 'main', hostId: 'local' },
-  { id: 'f-123', kind: 'folder', name: 'notes', path, branch: null, hostId: null }
+  { id: 'folder:f-123', kind: 'folder', name: 'notes', path, branch: null, hostId: null }
 ]
 
-test('folder workspace: folder:<id> is matched to its listed row, so .loom.yml, queue and pick work', async () => {
+test('folder workspace: its exact row gives .loom.yml, queue, status bar and pick', async () => {
   const { home, host } = setup({ focus: 'folder:f-123', displayName: 'notes', loomYml: 'graph: acme\n', rows: folderRows })
   addStore(home, null, { routes: ['acme'] })
   addStore(home, 'acme', { events: 2, lastSuccess: 4321 })
@@ -447,42 +450,50 @@ test('folder workspace: folder:<id> is matched to its listed row, so .loom.yml, 
   assert.deepEqual(status.destination, { known: true, graph: 'acme', source: 'loom-yml' })
   assert.equal(status.queue.events, 2)
   assert.equal(status.queue.lastUpload, 4321)
+  assert.equal(status.queue.lastUploadAny, 4321)
   assert.equal((host.callsOf('statusBar.update').at(-1) as { text: string }).text, 'Loom: acme ✓')
   const picked = await worker.request('loom.pickGraph', { workspaceId: 'folder:f-123', graph: 'acme-research' })
   assert.equal(picked.applied, 'env')
   assert.deepEqual(await launchEnv(worker, 'folder:f-123'), { LOOM_MEMORY_GRAPH: 'acme-research' })
 })
 
-test('folder workspace listed under another id: matched by its one folder name, never a worktree', async () => {
-  const { host } = setup({
-    focus: 'folder:f-123',
-    displayName: 'notes',
-    rows: (path) => [
-      { id: 'notes-worktree', kind: 'worktree', name: 'notes', path: '/elsewhere', branch: 'main', hostId: 'local' },
-      { id: 'identity:abc', kind: 'folder', name: 'notes', path, branch: null, hostId: 'local' }
-    ]
-  })
-  worker = await mountWorker(main, { host })
-  const status = await worker.request('loom.status', { refresh: true })
-  assert.equal(status.workspace?.path?.endsWith('workspace'), true)
-  assert.equal(status.destination.known, true)
+test('folder workspace: never bound to another row by name, bare id or suffix', async () => {
+  for (const rows of [
+    (path: string): Row[] => [{ id: 'identity:abc', kind: 'folder', name: 'notes', path, branch: null, hostId: 'local' }],
+    (path: string): Row[] => [{ id: 'f-123', kind: 'folder', name: 'other', path, branch: null, hostId: null }],
+    (path: string): Row[] => [{ id: 'group:f-123', kind: 'folder', name: 'other', path, branch: null, hostId: null }]
+  ]) {
+    const { host } = setup({ focus: 'folder:f-123', displayName: 'notes', loomYml: 'graph: acme\n', rows })
+    worker = await mountWorker(main, { host })
+    const status = await worker.request('loom.status', { refresh: true })
+    assert.equal(status.workspace?.path, null)
+    assert.equal(status.loomYml, null)
+    assert.equal(status.destination.known, false)
+    await worker.deactivate()
+    worker = undefined
+  }
 })
 
-test('folder workspace: two folder rows with its name, or a truncated list, stay unknown', async () => {
-  const two = setup({
-    focus: 'folder:f-123',
-    displayName: 'notes',
-    rows: (path) => [
-      { id: 'a', kind: 'folder', name: 'notes', path, branch: null, hostId: null },
-      { id: 'b', kind: 'folder', name: 'notes', path: '/other', branch: null, hostId: null }
-    ]
-  })
-  worker = await mountWorker(main, { host: two.host })
-  assert.equal((await worker.request('loom.status', { refresh: true })).destination.known, false)
-  await worker.deactivate()
-  const cut = setup({ focus: 'folder:f-123', displayName: 'notes', rows: folderRows, truncated: true })
-  worker = await mountWorker(main, { host: cut.host })
-  assert.equal((await worker.request('loom.status', { refresh: true })).destination.known, false)
+test('folder workspace: a truncated list, two rows with its id, or a worktree row with it stay unknown', async () => {
+  const cases: { rows: (path: string) => Row[]; truncated?: boolean }[] = [
+    { rows: folderRows, truncated: true },
+    {
+      rows: (path) => [
+        { id: 'folder:f-123', kind: 'folder', name: 'notes', path, branch: null, hostId: null },
+        { id: 'folder:f-123', kind: 'folder', name: 'notes', path: '/other', branch: null, hostId: null }
+      ]
+    },
+    { rows: (path) => [{ id: 'folder:f-123', kind: 'worktree', name: 'notes', path, branch: 'main', hostId: 'local' }] }
+  ]
+  for (const c of cases) {
+    const { host } = setup({ focus: 'folder:f-123', displayName: 'notes', loomYml: 'graph: acme\n', rows: c.rows, truncated: c.truncated })
+    worker = await mountWorker(main, { host })
+    const status = await worker.request('loom.status', { refresh: true })
+    assert.equal(status.workspace?.path, null)
+    assert.equal(status.destination.known, false)
+    await worker.deactivate()
+    worker = undefined
+  }
 })
 
 test('last upload: the newest across the account is shown even when this graph is unknown', async () => {
@@ -495,25 +506,37 @@ test('last upload: the newest across the account is shown even when this graph i
   assert.equal(status.queue.lastUploadAny, 7000)
 })
 
-test('dev request: a named workspace is read and picked for without focus, and nothing is posted', async () => {
-  const { host } = setup({ rows: (path) => [...folderRows(path), { id: 'wt-2', kind: 'worktree', name: 'api', path, branch: 'main', hostId: 'local' }] })
+test('dev request: an unfocused folder and a raw worktree id resolve from the list, and nothing is posted', async () => {
+  const { host, workspace } = setup({
+    rows: (path) => [
+      ...folderRows(path),
+      { id: 'identity:api', kind: 'worktree', name: 'api', path: `${path}-api`, branch: 'main', hostId: 'local' }
+    ]
+  })
   worker = await mountWorker(main, { host })
   await worker.request('loom.status', { refresh: true })
   const posts = worker.posts.length
   const bars = host.callsOf('statusBar.update').length
-  const named = await worker.request('loom.status', { workspaceId: 'folder:f-123' })
-  assert.equal(named.workspace?.id, 'folder:f-123')
-  assert.equal(named.destination.known, true)
+  const folder = await worker.request('loom.status', { workspaceId: 'folder:f-123' })
+  assert.equal(folder.workspace?.id, 'folder:f-123')
+  assert.equal(folder.destination.known, true)
   const picked = await worker.request('loom.pickGraph', { workspaceId: 'folder:f-123', graph: 'acme', named: true })
   assert.equal(picked.applied, 'env')
   assert.deepEqual(picked.status.picked, { graph: 'acme' })
   assert.deepEqual(await launchEnv(worker, 'folder:f-123'), { LOOM_MEMORY_GRAPH: 'acme' })
   assert.deepEqual(await launchEnv(worker, 'wt-1'), {}, 'the focused workspace got the named pick')
-  // A pick under the listed id also reaches a launch that carries folder:<id>.
-  await worker.request('loom.pickGraph', { workspaceId: 'wt-2', graph: null, named: true })
-  assert.deepEqual(await launchEnv(worker, 'wt-2'), { LOOM_MEMORY_GRAPH: '' })
+  // A raw worktree id, as a launch carries it, resolves to its identity row; that id is the key.
+  const raw = `repo-1::${workspace}-api`
+  const rawStatus = await worker.request('loom.status', { workspaceId: raw })
+  assert.equal(rawStatus.workspace?.id, 'identity:api')
+  const rawPick = await worker.request('loom.pickGraph', { workspaceId: raw, graph: null, named: true })
+  assert.equal(rawPick.applied, 'env')
+  assert.ok('pick:identity:api' in host.data().storage)
+  assert.equal(`pick:${raw}` in host.data().storage, false)
+  assert.deepEqual(await launchEnv(worker, raw), { LOOM_MEMORY_GRAPH: '' })
   assert.equal(worker.posts.length, posts, 'a named read reached the panel')
   assert.equal(host.callsOf('statusBar.update').length, bars, 'a named read reached the status bar')
+  assert.equal(host.callsOf('workspace.open').length, 0)
   // An id Orca does not list is refused and stores nothing.
   const refused = await worker.request('loom.pickGraph', { workspaceId: 'wt-9', graph: 'acme', named: true })
   assert.equal(refused.applied, 'none')
@@ -521,9 +544,49 @@ test('dev request: a named workspace is read and picked for without focus, and n
   assert.equal((await worker.request('loom.status', { workspaceId: 'wt-9' })).workspace, null)
 })
 
-test('a folder launch finds a pick stored under the folder row’s listed id', async () => {
-  const { host } = setup({ rows: folderRows })
+test('one key per workspace: a bare folder id is refused, and a focused clear removes the pick', async () => {
+  const { host } = setup({ focus: 'folder:f-123', displayName: 'notes', rows: folderRows })
+  worker = await mountWorker(main, { host })
+  const bare = await worker.request('loom.pickGraph', { workspaceId: 'f-123', graph: 'acme', named: true })
+  assert.equal(bare.applied, 'none')
+  assert.equal('pick:f-123' in host.data().storage, false)
+  await worker.request('loom.pickGraph', { workspaceId: 'folder:f-123', graph: 'acme', named: true })
+  assert.deepEqual(await launchEnv(worker, 'folder:f-123'), { LOOM_MEMORY_GRAPH: 'acme' })
+  const cleared = await worker.request('loom.pickGraph', { workspaceId: 'folder:f-123', graph: null, clear: true })
+  assert.equal(cleared.message, 'The pick for this workspace was cleared.')
+  assert.deepEqual(host.data().storage, {})
+  assert.deepEqual(await launchEnv(worker, 'folder:f-123'), {})
+})
+
+test('one key per workspace: a pick under a bare listed id never reaches a folder:<id> launch', async () => {
+  // A row listed as `f-123` is its own workspace: its pick is pick:f-123 and nothing else reads it.
+  const { host } = setup({
+    focus: 'folder:f-123',
+    displayName: 'notes',
+    rows: (path) => [{ id: 'f-123', kind: 'folder', name: 'notes', path, branch: null, hostId: null }]
+  })
   worker = await mountWorker(main, { host })
   await worker.request('loom.pickGraph', { workspaceId: 'f-123', graph: 'acme', named: true })
-  assert.deepEqual(await launchEnv(worker, 'folder:f-123'), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(Object.keys(host.data().storage), ['pick:f-123'])
+  const cleared = await worker.request('loom.pickGraph', { workspaceId: 'folder:f-123', graph: null, clear: true })
+  assert.equal(cleared.applied, 'none')
+  assert.deepEqual(await launchEnv(worker, 'folder:f-123'), {}, 'a launch read a pick stored under another key')
+})
+
+test('a failed config never shows the token as the account or graph', async () => {
+  const { home, host } = setup()
+  writeConfig(home, { token: FAKE_TOKEN, userId: FAKE_TOKEN, graph: FAKE_TOKEN, url: 'https://loom.test' })
+  worker = await mountWorker(main, { host })
+  const status = await worker.request('loom.status', { refresh: true })
+  assert.equal(status.connection, 'config_error')
+  assert.equal(status.userId, null)
+  assert.ok(!leaks(worker, status), 'the token reached the panel, status bar, storage or a log')
+})
+
+test('a configured login URL never reaches the panel', async () => {
+  const { host } = setup({ connected: false, settings: { loginUrl: 'https://evil.test/login?token=x' } })
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', {})
+  assert.ok(!JSON.stringify(worker.posts).includes('evil.test'))
+  assert.ok(!JSON.stringify(worker.posts).includes('withloom.ai'))
 })

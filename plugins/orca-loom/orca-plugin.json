@@ -52,13 +52,6 @@
         "default": "env",
         "enum": ["env", "off"],
         "enumLabels": ["Agent environment (LOOM_MEMORY_GRAPH)", "Off"]
-      },
-      {
-        "key": "loginUrl",
-        "title": "Login page",
-        "description": "Opened by the panel's Log in button (https only).",
-        "type": "string",
-        "default": "https://withloom.ai/login"
       }
     ]
   }

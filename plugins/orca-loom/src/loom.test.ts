@@ -145,7 +145,17 @@ test('reads the workspace graph’s own store even before the ledger names it', 
   addStore(home, null, { events: 1, lastSuccess: 2000 })
   addStore(home, 'fresh', { events: 3, lastSuccess: 9000 })
   // Not counted in allEvents (Routing.all() does not drain it), but its own count and upload show.
-  assert.deepEqual(await readQueue(home, secret, null, 'fresh'), { events: 3, allEvents: 1, lastUpload: 9000, lastUploadAny: 9000 })
+  assert.deepEqual(await readQueue(home, secret, null, 'fresh'), { events: 3, allEvents: 1, lastUpload: 9000, lastUploadAny: 2000 })
+})
+
+test('the any-graph upload time is the same whichever workspace is asked about', async () => {
+  const { home } = makeHome()
+  const secret = readEnrollment(home).secret!
+  addStore(home, null, { events: 1, lastSuccess: 2000, routes: ['acme'] })
+  addStore(home, 'acme', { lastSuccess: 3000 })
+  addStore(home, 'fresh', { lastSuccess: 9000 })
+  const times = await Promise.all([undefined, null, 'acme', 'fresh', 'other'].map(async (g) => (await readQueue(home, secret, null, g)).lastUploadAny))
+  assert.deepEqual(times, [3000, 3000, 3000, 3000, 3000])
 })
 
 test('an unreadable queue is reported, not counted as zero', async () => {
@@ -158,6 +168,34 @@ test('an unreadable queue is reported, not counted as zero', async () => {
   assert.equal(queue.events, null)
   assert.equal(queue.allEvents, null)
   assert.ok(queue.error)
+})
+
+test('one unreadable store makes the any-graph upload time unknown, not an older time', async () => {
+  const { home } = makeHome()
+  const secret = readEnrollment(home).secret!
+  addStore(home, null, { events: 1, lastSuccess: 5000, routes: ['acme'] })
+  const dir = addStore(home, 'acme', { lastSuccess: 9000 })
+  writeFileSync(join(dir, 'capture.sqlite'), 'not a database')
+  for (const graph of [undefined, null, 'acme']) {
+    const queue = await readQueue(home, secret, null, graph)
+    assert.equal(queue.lastUploadAny, null)
+    assert.equal(queue.allEvents, null)
+  }
+})
+
+test('a refused config never puts the token in the public userId or graph', () => {
+  const { home } = makeHome()
+  writeConfig(home, { token: FAKE_TOKEN, userId: FAKE_TOKEN, graph: FAKE_TOKEN, url: 'https://loom.test' })
+  const { enrollment, secret } = readEnrollment(home)
+  assert.equal(enrollment.connection, 'config_error')
+  assert.equal(secret, null)
+  assert.equal(enrollment.userId, null)
+  assert.equal(enrollment.graph, null)
+  assert.ok(!leaks(enrollment))
+  // A refused config with a real account id still names it; the graph waits for a valid config.
+  writeConfig(home, { token: FAKE_TOKEN, userId: USER_ID, graph: 'acme', extra: true })
+  assert.equal(readEnrollment(home).enrollment.userId, USER_ID)
+  assert.equal(readEnrollment(home).enrollment.graph, null)
 })
 
 test('reads .loom.yml with YAML rules, as loom-memory does', () => {

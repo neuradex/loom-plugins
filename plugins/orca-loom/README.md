@@ -8,12 +8,16 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
   loom-memory finds it), the graphs you can pick, queued records, and the last upload for
   this workspace's graph and for any graph of the account ("unknown" when it could not be
   read, "none yet" only when it was read and nothing has uploaded).
-- **Folder workspaces.** Orca names a focused folder workspace `folder:<id>`, but
-  `workspace.list` does not list it under that id (Orca 1.4.302). The worker matches it to
-  the one folder row whose id is `<id>` (or ends in `:<id>`), else to the one folder row with
-  the name Orca shows. Two candidates, or a truncated list, leave it unknown. Picks for it are
-  stored under `folder:<id>`, the id a launch there carries.
-  A **Log in** button opens the login page (setting `loginUrl`), only when pressed.
+- **Workspace matching.** A workspace is read only through the `workspace.list` row listed
+  under exactly its id (Orca 1.4.302 lists a folder workspace as `folder:<id>`, the id
+  readContext and launches give it). A truncated list, two rows with that id, or a `folder:` id
+  on a non-folder row leave it unknown: no other row is borrowed by name, bare id or suffix.
+  A pick is stored under that listed id only, and clearing it removes it.
+- **Last upload, any graph** is the newest upload across the graphs loom-memory drains for
+  this account, the same whichever workspace is shown, and "unknown" if any of those stores
+  could not be read.
+  A **Log in** button opens `https://withloom.ai/login`, only when pressed. The URL is fixed
+  in the panel: the worker sends the panel no URL from settings or config.
 - **Status bar** item `Loom: <graph> ✓/✗`; pressing it toggles the right sidebar.
 - **Worker** (`src/worker.ts`, `src/loom.ts`): reads `LOOM_MEMORY_HOME` or
   `~/.loom/agent-memory` (`config.json`, and this account's `accounts/*/capture.sqlite`
@@ -52,8 +56,10 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
 
 ## Check the graph env without moving focus
 
-The panel picks only for the focused workspace. A dev request can pick for any workspace
-Orca lists, then run the launch hook for it, so nobody has to click:
+The panel picks only for the focused workspace. A dev request can read and pick for any
+workspace Orca lists, without reading or moving focus: pass its listed id (`identity:…`,
+`folder:<id>`), or a raw worktree id `<repo>::<path>` as a launch carries it (it resolves to
+its `identity:` row, whose id is then the pick's key). Then run the launch hook for it:
 
 ```sh
 orca plugin dev load . --approve <fingerprint>
