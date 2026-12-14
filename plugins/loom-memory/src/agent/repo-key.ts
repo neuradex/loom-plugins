@@ -18,18 +18,25 @@ export const MAX_REPO_KEY_LENGTH = 200;
 
 /** 保存庫キーとして扱う URL のスキーム。file: は含めない。 */
 const URL_SCHEME = /^(?:git\+)?(?:ssh|https?|git|ftps?):\/\//i;
-/** git の scp 形式 `[user[:password]@]host:path`。最初の ":" より前に "/" がないものだけ。 */
-const SCP_LIKE = /^(?:[^@/\s]+@)?([^:/\s@]+):(.+)$/;
+/** スキームの付いた値すべて。上の一覧にないスキームは scp 形式として読み直さず、キーを作らない。 */
+const ANY_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
+/**
+ * git の scp 形式 `[user[:password]@]host:path`。ユーザー情報にもホストにも @ / ? # を含めない。
+ * ユーザー情報に ? や # を許すと、`host:repo?x=a@evil:秘密` の `host:repo?x=a@` がユーザー情報として
+ * 読まれ、クエリの中身がホストと経路になってしまう。
+ */
+const SCP_LIKE = /^(?:[^@/?#\s]+@)?([^:/?#\s@]+):(.+)$/;
 /** ホスト名の形 (小文字化した後に検査する)。 */
 const HOST = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/;
-/** Windows のドライブパス (`C:/…`、`C:\…`)。scp 形式に見えるがローカルパスである。 */
-const DRIVE_PATH = /^[a-z]:[\\/]/i;
+/** Windows のドライブパス (`C:/…`、`C:\…`、スラッシュのないドライブ相対の `C:repo`)。scp 形式に見えるがローカルパスである。 */
+const DRIVE_PATH = /^[a-z]:/i;
 
 export function repoKey(remote: string): string | null {
 	const value = remote.trim();
 	if (!value || /\s/.test(value) || value.includes("\\") || DRIVE_PATH.test(value) || /^file:/i.test(value)) return null;
 	let host: string;
 	let path: string;
+	if (!URL_SCHEME.test(value) && ANY_SCHEME.test(value)) return null;
 	if (URL_SCHEME.test(value)) {
 		let url: URL;
 		try { url = new URL(value.replace(/^git\+/i, "")); } catch { return null; }
@@ -39,6 +46,9 @@ export function repoKey(remote: string): string | null {
 	} else {
 		const scp = SCP_LIKE.exec(value);
 		if (!scp) return null;
+		// ホストの後ろに @ が残るなら、@ や / や ? や # を含むパスワードがホストより前にあったか、
+		// クエリ・フラグメントに @ がある。どこまでが資格情報か決められないので、キーを作らない。
+		if (scp[2]!.includes("@")) return null;
 		host = scp[1]!;
 		// scp 形式に URL のような ? や # が付いていても、その先は送らない。
 		path = scp[2]!.split(/[?#]/, 1)[0]!;

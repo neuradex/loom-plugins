@@ -111,6 +111,29 @@ describe("workspace.repo sent with each recall", () => {
 		expect((await f.sent(remote)).workspace).toBeUndefined();
 	});
 
+	// 権限 (資格情報): scp 形式の読み違いで資格情報がキーになる表記。キーを作らず workspace ごと省く。
+	it.each([
+		// 知らないスキームは scp 形式として読まない。
+		[`custom://user:${SECRET}@github.com/acme/widgets.git`, "unknown scheme with user info"],
+		[`custom://github.com/acme/${SECRET}`, "unknown scheme without user info"],
+		// scp 形式のクエリ・フラグメントの中の @host: を、ホストと秘密の入った経路として読み直さない。
+		[`github.com:widgets.git?x=a@evil.example:${SECRET}`, "scp query holding @host:"],
+		[`github.com:widgets.git#a@evil.example:${SECRET}`, "scp fragment holding @host:"],
+		// scp 形式のパスワードに @ や / が入っても、パスワードをキーにしない。
+		[`git:p@ss${SECRET}@github.com:acme/widgets.git`, "scp password with @"],
+		[`git:se/cret${SECRET}@github.com:acme/widgets.git`, "scp password with /"],
+		// スラッシュのないドライブ相対パスはローカルパスである。
+		["C:fake-secret/repo.git", "drive-relative path"],
+		[`C:${SECRET}`, "drive-relative path with a token"],
+		[`C:Users/${SECRET}/widgets`, "drive-relative nested path"],
+	])("sends no key for %s (%s)", async (remote) => {
+		const f = fixture(); const { raw, workspace } = await f.sent(remote);
+		expect(workspace).toBeUndefined();
+		// キーは小文字にされるので、大文字小文字を区別せずに探す。
+		expect(raw.toLowerCase()).not.toContain(SECRET.toLowerCase());
+		expect(raw).not.toContain("fake-secret");
+	});
+
 	// 失敗: git の外・origin なし・cwd なし・存在しない cwd でも recall は届く。
 	it("omits workspace when there is no repository, no origin or no cwd", async () => {
 		const f = fixture();
