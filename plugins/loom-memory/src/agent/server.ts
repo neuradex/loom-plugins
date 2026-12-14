@@ -5,7 +5,7 @@ import { Store } from "./store.js";
 import { digest, NotConnectedError } from "./config.js";
 import type { Scope } from "./routing.js";
 import { accessToken } from "./auth.js";
-import { SERVER_INSTRUCTIONS } from "./hooks.js";
+import { currentTurn, SERVER_INSTRUCTIONS } from "./hooks.js";
 import { createMemoryClient } from "../memory.js";
 import { AuthRefreshError, httpMarginMs, memoryFailureMessage, TOOL_DEADLINE_MS, ToolDeadlineError } from "./failure.js";
 import { RoutingError } from "./routing.js";
@@ -38,7 +38,9 @@ function boardSession(store: Store, receipt: string): string {
 function lockedBoardSession(store: Store, receipt: string, call: { signal: AbortSignal }): string {
 	call.signal.throwIfAborted();
 	const session = boardSession(store, receipt);
-	if (!turnOpen(store.home, session, receipt)) throw new Error("This receipt's turn has ended. Use the receipt from the current turn's Loom context.");
+	// The hooks record the turn in SQLite and in the board file; either one that has
+	// moved on, or a board file the hooks could not write, refuses the write.
+	if (currentTurn(store, session) !== receipt || !turnOpen(store.home, session, receipt)) throw new Error("This receipt's turn has ended. Use the receipt from the current turn's Loom context.");
 	return session;
 }
 const boardReceipt = z.string().uuid().describe("Receipt from the current turn's Loom context. Without one (recall off or unavailable this turn) the board cannot tell which session it belongs to.");

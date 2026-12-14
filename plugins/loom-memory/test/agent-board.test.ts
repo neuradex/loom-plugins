@@ -9,7 +9,7 @@ import { validateConfig } from "../src/agent/config.js";
 import { handleHook } from "../src/agent/hooks.js";
 import { createAgentServer } from "../src/agent/server.js";
 import { captureLock } from "../src/agent/capture-lock.js";
-import { BOARD_TAG_OPEN, BOARD_TTL_MS, BUDGET_CHARS, CLOSED_KEPT, closeInquiry, NO_RECEIPT, OPEN_TRIGGER, openInquiry, readBoard, renderBoardBlock } from "../src/agent/board.js";
+import { BOARD_TAG_OPEN, BOARD_TTL_MS, BUDGET_CHARS, CLOSED_KEPT, closeInquiry, ID_LIMIT, NO_RECEIPT, OPEN_TRIGGER, openInquiry, readBoard, renderBoardBlock } from "../src/agent/board.js";
 
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
@@ -32,6 +32,18 @@ function fixture() {
 		return { output, context, receipt: /Receipt: ([\w-]+)/.exec(context)?.[1] };
 	};
 	return { home, store, requests, fetcher, hook, prompt };
+}
+/** A fetcher whose first /retrieve waits for release(). */
+function gate(fetcher: typeof fetch) {
+	let release!: () => void; let called!: () => void;
+	const opened = new Promise<void>((resolve) => { release = resolve; });
+	const asked = new Promise<void>((resolve) => { called = resolve; });
+	let first = true;
+	const gated = (async (url, init) => {
+		if (first && new URL(String(url)).pathname === "/retrieve") { first = false; called(); await opened; }
+		return fetcher(url, init);
+	}) as typeof fetch;
+	return { gated, release, asked };
 }
 async function mcp(store: Store, fetcher: typeof fetch) {
 	const [a, b] = InMemoryTransport.createLinkedPair();
@@ -208,6 +220,49 @@ describe("working board: local ledger", () => {
 		expect(readBoard(home, "host-session").inquiries).toEqual([]);
 	});
 
+	it("stores a receipt sealed when its turn ended while recall was out, even if the board could not be written", async () => {
+		for (const writable of [false, true]) {
+			const { home, store, fetcher } = fixture();
+			const call = await mcp(store, fetcher);
+			const { gated, release, asked } = gate(fetcher);
+			const base = { session_id: "host-session", transcript_path: join(home, "session.jsonl"), cwd: home };
+			const pending = handleHook(store, { ...base, hook_event_name: "UserPromptSubmit", prompt: "held" }, gated);
+			await asked;
+			const dir = join(home, "board");
+			if (!writable) chmodSync(dir, 0o500);
+			try { await handleHook(store, { ...base, hook_event_name: "SessionEnd" }, fetcher); }
+			finally { chmodSync(dir, 0o700); }
+			release();
+			const receipt = /Receipt: ([\w-]+)/.exec(String(((await pending).hookSpecificOutput as any)?.additionalContext ?? ""))?.[1];
+			expect(store.db.prepare("SELECT state FROM receipts WHERE id=?").get(receipt!)!.state).toBe("unknown");
+			const late = await call("inquiry_open", { question: "after the end", receipt });
+			expect(late.isError).toBe(true); expect(late.value.error).toContain("receipt is not active");
+			expect(readBoard(home, "host-session").inquiries).toEqual([]);
+		}
+	});
+
+	it("refuses an earlier prompt's late receipt when the next prompt could not write the board", async () => {
+		const { home, store, fetcher } = fixture();
+		const call = await mcp(store, fetcher);
+		const { gated, release, asked } = gate(fetcher);
+		const base = { session_id: "host-session", transcript_path: join(home, "session.jsonl"), cwd: home };
+		const first = handleHook(store, { ...base, hook_event_name: "UserPromptSubmit", prompt: "held" }, gated);
+		await asked;
+		const dir = join(home, "board");
+		chmodSync(dir, 0o500);
+		let second;
+		try { second = await handleHook(store, { ...base, hook_event_name: "UserPromptSubmit", prompt: "next" }, fetcher); }
+		finally { chmodSync(dir, 0o700); }
+		release();
+		const receipt = (output: Record<string, unknown>) => /Receipt: ([\w-]+)/.exec(String((output.hookSpecificOutput as any)?.additionalContext ?? ""))?.[1];
+		const stale = receipt(await first);
+		expect(store.db.prepare("SELECT state FROM receipts WHERE id=?").get(stale!)!.state).toBe("unknown");
+		expect((await call("inquiry_open", { question: "stale", receipt: stale })).isError).toBe(true);
+		// The board still names the first prompt's receipt, so the current one waits for the next prompt.
+		expect((await call("inquiry_open", { question: "current", receipt: receipt(second) })).isError).toBe(true);
+		expect(readBoard(home, "host-session").inquiries).toEqual([]);
+	});
+
 	it("keeps the question closed last even when it was opened first", () => {
 		const { home } = fixture();
 		const ids = Array.from({ length: CLOSED_KEPT + 1 }, (_, i) => openInquiry(home, "s", `question ${i}`).id);
@@ -295,6 +350,32 @@ describe("working board: local ledger", () => {
 		expect(ids).toEqual(["q1000000000", "q1000000001"]);
 		expect(closeInquiry(home, "s", "q1000000000", { answer: "x" }).ok).toBe(true);
 		expect(readBoard(home, "s").inquiries.filter((item) => item.state === "open").map((item) => item.id)).toEqual(["q999999999", "q1000000001"]);
+	});
+
+	it("issues distinct ids past the highest fifteen-digit id, and closes each one", () => {
+		const { home } = fixture();
+		openInquiry(home, "s", "seed");
+		const dir = join(home, "board");
+		const [name] = readdirSync(dir);
+		const row = (id: string) => ({ id, question: `question ${id}`, why: null, state: "open", answer: null, opened_at: 1, closed_at: null });
+		writeFileSync(join(dir, name!), JSON.stringify({ version: 1, next: 2, inquiries: [row("q999999999999999")] }));
+		const ids = [openInquiry(home, "s", "a").id, openInquiry(home, "s", "b").id];
+		expect(ids).toEqual(["q1000000000000000", "q1000000000000001"]);
+		expect(readBoard(home, "s").next).toBe(1000000000000002);
+		for (const id of ids) expect(closeInquiry(home, "s", id, { answer: "x" }).ok).toBe(true);
+		expect(readBoard(home, "s").inquiries.filter((item) => item.state === "open").map((item) => item.id)).toEqual(["q999999999999999"]);
+	});
+
+	it("stops issuing ids at the limit instead of repeating one", () => {
+		const { home } = fixture();
+		openInquiry(home, "s", "seed");
+		const dir = join(home, "board");
+		const [name] = readdirSync(dir);
+		const row = (id: string) => ({ id, question: `question ${id}`, why: null, state: "open", answer: null, opened_at: 1, closed_at: null });
+		writeFileSync(join(dir, name!), JSON.stringify({ version: 1, next: 2, inquiries: [row(`q${ID_LIMIT - 1}`)] }));
+		expect(openInquiry(home, "s", "last").id).toBe(`q${ID_LIMIT}`);
+		expect(() => openInquiry(home, "s", "past")).toThrow("every id");
+		expect(readBoard(home, "s").inquiries.map((item) => item.id)).toEqual([`q${ID_LIMIT - 1}`, `q${ID_LIMIT}`]);
 	});
 
 	it("treats an unreadable board as empty", () => {

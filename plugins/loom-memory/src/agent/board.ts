@@ -24,6 +24,8 @@ export const BOARD_TAG_CLOSE = "</loom.system.board>";
 export const BUDGET_CHARS = 1200;
 export const QUESTION_MAX = 2_000;
 export const ANSWER_MAX = 32_000;
+/** The highest id number the board issues: one past it is still a safe integer. */
+export const ID_LIMIT = Number.MAX_SAFE_INTEGER - 1;
 /** Closed questions kept per session (the most recently closed); open ones are always kept. */
 export const CLOSED_KEPT = 100;
 /** Board files neither written nor shown with open questions for this long are
@@ -44,9 +46,9 @@ export interface Board {
 	 * it: a prompt opens the turn; Stop, Interrupt and SessionEnd end it. The board
 	 * tools write only during an open turn, whatever state the receipt is in. */
 	turn?: "open" | "ended";
-	/** The receipt id the open turn's recall issues (or would have issued). Recall
-	 * inserts it outside capture.lock, so an earlier prompt's receipt can appear after
-	 * a later prompt opened its turn; only this turn's receipt writes. */
+	/** The receipt id the open turn's recall issues (or would have issued). The
+	 * hooks write it best effort: the turn of record is the one they keep in SQLite
+	 * (hooks.ts currentTurn), and a board write needs both to name the receipt. */
 	turnReceipt?: string;
 }
 export type CloseResult = { ok: true; item: Inquiry } | { ok: false; reason: "not_found" | "already_closed" | "empty_answer" };
@@ -65,16 +67,17 @@ export function readBoard(home: string, session: string): Board {
 	if (!parsed || typeof parsed !== "object" || parsed.version !== 1 || !Array.isArray(parsed.inquiries)) return empty();
 	// A file edited by hand or cut short keeps its well-formed rows; the rest are dropped.
 	const inquiries = parsed.inquiries.map(validInquiry).filter((item): item is Inquiry => item !== null);
-	// Ids the board could have issued only: a longer number (written by hand) neither
-	// overflows the next id nor holds it back. A loop, not a spread: a board can hold
-	// more rows than a call can take arguments.
-	// Fifteen digits stay exact as a number, with room to count on.
+	// Ids the board could have issued only: a number past ID_LIMIT (written by hand)
+	// neither overflows the next id nor holds it back. Every id up to ID_LIMIT is
+	// counted, and a saved next up to ID_LIMIT + 1 is kept, so an id the board issued
+	// is always below the next one. A loop, not a spread: a board can hold more rows
+	// than a call can take arguments.
 	let highest = 0;
 	for (const item of inquiries) {
-		const number = Number(/^q(\d{1,15})$/.exec(item.id)?.[1] ?? 0);
-		if (number > highest) highest = number;
+		const number = Number(/^q(\d{1,16})$/.exec(item.id)?.[1] ?? 0);
+		if (number <= ID_LIMIT && number > highest) highest = number;
 	}
-	const saved = Number.isSafeInteger(parsed.next) && parsed.next! > 0 && parsed.next! < 1e15 ? parsed.next! : 1;
+	const saved = Number.isSafeInteger(parsed.next) && parsed.next! > 0 && parsed.next! <= ID_LIMIT + 1 ? parsed.next! : 1;
 	return { version: 1, next: Math.max(saved, highest + 1), touched: parsed.touched === true, inquiries,
 		...(parsed.turn === "open" || parsed.turn === "ended" ? { turn: parsed.turn } : {}),
 		...(typeof parsed.turnReceipt === "string" ? { turnReceipt: parsed.turnReceipt } : {}) };
@@ -140,6 +143,7 @@ export function openInquiry(home: string, session: string, question: string, why
 	if (!text) throw new Error("The question is empty.");
 	const reason = gist(why ?? "", QUESTION_MAX);
 	const board = readBoard(home, session);
+	if (board.next > ID_LIMIT) throw new Error("This session's board has issued every id it can. Close questions on the board you have.");
 	// One past the highest id ever issued, so a pruned row never makes an id repeat.
 	const item: Inquiry = { id: `q${board.next}`, question: text, why: reason || null, state: "open", answer: null, opened_at: Date.now(), closed_at: null };
 	writeBoard(home, session, { ...board, next: board.next + 1, inquiries: [...board.inquiries, item] });
@@ -222,17 +226,18 @@ export function boardHook(home: string, input: JsonRecord, receipt?: string): Bo
 		const board = readBoard(home, session);
 		// Writing the open turn also refreshes the file's time: a board still shown is
 		// not idle under BOARD_TTL_MS, though nothing else writes it.
+		// A failed write leaves an earlier turn's receipt in the file; the turn the
+		// hooks keep in SQLite has moved to this prompt, so that receipt cannot write.
 		try { writeBoard(home, session, { ...board, turn: "open", ...(receipt ? { turnReceipt: receipt } : {}) }); }
 		catch { /* The board is shown as read; its tools refuse until a turn is recorded. */ }
 		return board;
 	}
-	// Recall finishes outside capture.lock, so a receipt can be issued after its turn
-	// ended (a Stop racing the prompt's recall), and a session that ends without a
-	// Stop leaves its receipt open. The ended turn closes the board either way.
+	// The ended turn closes the board. The write is best effort: the hooks end the
+	// turn in SQLite as well, and a receipt recall issues afterwards is stored sealed.
 	if (event === "Stop" && input.stop_hook_active !== true || event === "Interrupt" || event === "SessionEnd") {
 		const board = readBoard(home, session);
 		if (board.turn === "open") {
-			try { writeBoard(home, session, { ...board, turn: "ended" }); } catch { /* best effort; the receipt is sealed as well */ }
+			try { writeBoard(home, session, { ...board, turn: "ended" }); } catch { /* the turn already ended in SQLite */ }
 		}
 	}
 	return undefined;

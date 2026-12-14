@@ -161,6 +161,19 @@ describe("Redactor", () => {
 		}
 	});
 
+	it("takes a lone carriage return as a line break, raw and at any escaping depth", () => {
+		const other = synthetic("other"); const plain = new Redactor([]);
+		for (const printed of [`"refreshToken":\r  "${other}"`, `"refreshToken"\r\r:\r\t"${other}"`, `{\r  "accessToken":\r\n\r    "${other}"\r}`]) {
+			expect(plain.text(printed)).not.toContain(other);
+			let nested = printed;
+			for (let depth = 1; depth <= 5; depth++) {
+				nested = JSON.stringify(nested);
+				expect(plain.text(nested), `depth ${depth}`).not.toContain(other);
+			}
+			expect(plain.json(JSON.stringify({ tool_response: nested }))).not.toContain(other);
+		}
+	});
+
 	it("leaves placeholder and prose values of OAuth fields alone", () => {
 		const plain = new Redactor([]);
 		for (const text of ['"refresh_token": "string"', "{'client_secret': 'see docs for value'}", '"has_access_token": "yes"',
@@ -182,6 +195,8 @@ describe("Redactor", () => {
 			`${"`refresh_token=".repeat(20_000)}${"a".repeat(100_000)}é`,
 			`authorization:${" ".repeat(8)}"${" ".repeat(8)}`.repeat(20_000),
 			`"refreshToken"${`${"\\".repeat(31)}n`.repeat(64)}:${`${"\\".repeat(31)}x`.repeat(64)}`.repeat(25),
+			`"refreshToken"${`${"\\".repeat(31)}r`.repeat(64)}:${`${"\\".repeat(31)}x`.repeat(64)}`.repeat(25),
+			`"refreshToken"${"\r".repeat(64)}:${"\r ".repeat(64)}`.repeat(1_000),
 		];
 		for (const input of inputs) {
 			const started = performance.now(); redactor.json(JSON.stringify({ content: input })); redactor.text(input);
@@ -261,6 +276,15 @@ describe("capture scrubs the plugin's own credentials before queueing", () => {
 			tool_input: { command: "cat ~/.loom/agent-memory/config.json" }, tool_response: { stdout: printedConfig(access, refresh) } });
 		const stored = queued(store);
 		expect(stored).toContain(REDACTED); expect(stored).not.toContain(access); expect(stored).not.toContain(refresh);
+	});
+
+	it("scrubs a field split by a lone carriage return from a hook observation", async () => {
+		const { store } = await fixture();
+		const other = synthetic("other");
+		captureHook(store, { hook_event_name: "PostToolUse", session_id: "hook-only", tool_name: "Bash",
+			tool_input: { command: "cat creds" }, tool_response: { stdout: `{\r  "refreshToken":\r    "${other}"\r}` } });
+		const stored = queued(store);
+		expect(stored).toContain(REDACTED); expect(stored).not.toContain(other);
 	});
 
 	it("scrubs a credential pasted into a prompt from the recall query and receipt", async () => {
