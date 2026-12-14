@@ -15033,7 +15033,7 @@ var require_cross_spawn = __commonJS({
 });
 
 // plugins/loom-memory/src/agent/auth.ts
-import { access, lstat, mkdir as mkdir2, readFile as readFile2, rename as rename2, rm as rm2, stat, writeFile as writeFile2 } from "node:fs/promises";
+import { access, lstat, mkdir as mkdir2, open, readFile as readFile2, rename as rename2, rm as rm2, stat, writeFile as writeFile2 } from "node:fs/promises";
 import { chmodSync, constants } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join as join2 } from "node:path";
@@ -31331,11 +31331,12 @@ var AuthLockReleaseError = class extends Error {
    * directory this process cannot write). `unverified` says why that rename could not be
    * checked (a sticky data directory of another user, or a trial rename that failed for
    * another reason than a denial): no takeover is promised then. `unmarked` says why no
-   * marker could be made. */
+   * marker could be made. `leftover` names a trial directory that checking the rename left
+   * behind because it could not be removed (it is not auth.lock; nothing waits on it). */
   constructor(marked, result = void 0, reason2 = "busy", guard = "auth.guard", next = {}) {
     const lock = lockPath(guard);
     const stuck = `sign-in and token refresh stay unavailable until ${lock} is removed.`;
-    super(`Loom's authentication lock could not be released (${reason2 === "busy" ? "another process held its guard busy" : reason2 === "guard" ? `its guard, ${guard}, could not be opened` : reason2 === "fault" ? `${lock} is not a lock directory, or could not be moved aside` : "it could not be checked"})${marked ? "; it is marked released, so the next attempt takes it over at once. Retry shortly." : reason2 === "guard" ? `; sign-in and token refresh stay unavailable until ${guard} is a file the current user can open, or is removed.` : next.movable === false ? `${next.unmarked && !next.immediate ? `; it could not be marked released (${next.unmarked})` : ""}; the next attempt has to move it aside${reason2 === "fault" ? " too" : ", which the data directory does not allow,"} and ${next.immediate ? "fails the same way immediately" : "waits for it as for a held lock until this process exits or the lock is 30 s old, then fails the same way"}, so ${stuck}` : next.unverified ? `${next.unmarked && !next.immediate ? `; it could not be marked released (${next.unmarked})` : ""}; whether the next attempt can move it aside could not be checked (${next.unverified}), so no takeover is promised: the next attempt ${next.immediate ? "tries it at once" : "waits for it as for a held lock until this process exits or the lock is 30 s old"}, and if that move is refused, ${stuck}` : `${next.unmarked ? `; it could not be marked released (${next.unmarked})` : ""}; the next attempt waits for it as for a held lock until this process exits or the lock is 30 s old, so retry after that.`}`);
+    super(`Loom's authentication lock could not be released (${reason2 === "busy" ? "another process held its guard busy" : reason2 === "guard" ? `its guard, ${guard}, could not be opened` : reason2 === "fault" ? `${lock} is not a lock directory, or could not be moved aside` : "it could not be checked"})${marked ? "; it is marked released, so the next attempt takes it over at once. Retry shortly." : reason2 === "guard" ? `; sign-in and token refresh stay unavailable until ${guard} is a file the current user can open, or is removed.` : next.movable === false ? `${next.unmarked && !next.immediate ? `; it could not be marked released (${next.unmarked})` : ""}; the next attempt has to move it aside${reason2 === "fault" ? " too" : ", which the data directory does not allow,"} and ${next.immediate ? "fails the same way immediately" : "waits for it as for a held lock until this process exits or the lock is 30 s old, then fails the same way"}, so ${stuck}` : next.unverified ? `${next.unmarked && !next.immediate ? `; it could not be marked released (${next.unmarked})` : ""}; whether the next attempt can move it aside could not be checked (${next.unverified}), so no takeover is promised: the next attempt ${next.immediate ? "tries it at once" : "waits for it as for a held lock until this process exits or the lock is 30 s old"}, and if that move is refused, ${stuck}` : `${next.unmarked ? `; it could not be marked released (${next.unmarked})` : ""}; the next attempt waits for it as for a held lock until this process exits or the lock is 30 s old, so retry after that.`}` + (next.leftover ? ` A trial directory made to check that, ${next.leftover}, could not be removed; remove it.` : ""));
     this.marked = marked;
     this.result = result;
     this.reason = reason2;
@@ -31547,14 +31548,14 @@ async function authLock(home, fn, waitMs = 1e4) {
     }
     const found = published && !foreign && await takeover();
     if (published && !foreign && !found && unmarked === void 0) unmarked = "its owner file no longer names this holder, or the marker is missing";
-    const move = fault ? false : await renamable();
+    const { move, leftover } = fault ? { move: false } : await renamable();
     const movable = move === true;
     throw new AuthLockReleaseError(
       reason2 !== "guard" && found && movable,
       result2,
       reason2,
       join2(home, "auth.guard"),
-      { immediate: foreign || found, ...typeof move === "string" ? { unverified: move } : { movable: move }, unmarked: foreign ? void 0 : unmarked }
+      { immediate: foreign || found, ...typeof move === "string" ? { unverified: move } : { movable: move }, unmarked: foreign ? void 0 : unmarked, leftover }
     );
   }
   async function takeover() {
@@ -31564,27 +31565,57 @@ async function authLock(home, fn, waitMs = 1e4) {
     return released(path);
   }
   async function renamable() {
-    if (!await access(home, constants.W_OK | constants.X_OK).then(() => true, () => false)) return false;
+    const text = (error51) => error51 instanceof Error ? error51.message : String(error51);
+    if (!await access(home, constants.W_OK | constants.X_OK).then(() => true, () => false)) return { move: false };
     const uid = process.getuid?.();
     const info = await stat(home).catch((error51) => error51 instanceof Error ? error51 : new Error(String(error51)));
-    if (info instanceof Error) return `${home} could not be inspected: ${info.message}`;
-    if (info.mode & 512 && uid !== void 0 && uid !== 0 && info.uid !== uid) return `${home} is sticky and owned by another user, so a waiter that does not own auth.lock may not move it`;
+    if (info instanceof Error) return { move: `${home} could not be inspected: ${info.message}` };
+    if (info.mode & 512 && uid !== void 0) {
+      if (info.uid !== uid) return { move: `${home} is sticky and owned by another user, so a waiter that does not own auth.lock may not move it` };
+      if (info.mode & 18) return { move: `${home} is sticky and other users can write it, so a waiter of another user may not move auth.lock` };
+    }
+    if (uid !== void 0) {
+      const lock = await inspectLock(info.dev, uid);
+      if (lock !== true) return { move: lock };
+    }
     const probe2 = `${path}.${randomBytes(8).toString("hex")}.probe`;
     try {
       await mkdir2(probe2, { mode: 448 });
     } catch (error51) {
-      return `a trial rename in ${home} could not be set up: ${error51 instanceof Error ? error51.message : String(error51)}`;
+      return { move: `a trial rename in ${home} could not be set up: ${text(error51)}` };
     }
+    const remove = (dir) => rm2(dir, { recursive: true, force: true }).then(() => void 0, (error51) => `${dir} (${text(error51)})`);
     try {
       await rename2(probe2, `${probe2}.moved`);
     } catch (error51) {
-      await rm2(probe2, { recursive: true, force: true }).catch(() => {
-      });
-      return code(error51) === "EACCES" || code(error51) === "EPERM" ? false : `a trial rename in ${home} failed: ${error51 instanceof Error ? error51.message : String(error51)}`;
+      const leftover2 = await remove(probe2);
+      return { move: code(error51) === "EACCES" || code(error51) === "EPERM" ? false : `a trial rename in ${home} failed: ${text(error51)}`, ...leftover2 ? { leftover: leftover2 } : {} };
     }
-    await rm2(`${probe2}.moved`, { recursive: true, force: true }).catch(() => {
-    });
-    return true;
+    const leftover = await remove(`${probe2}.moved`);
+    return { move: true, ...leftover ? { leftover } : {} };
+  }
+  async function inspectLock(dev, uid) {
+    let handle;
+    try {
+      handle = await open(path, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0));
+    } catch (error51) {
+      return `${path} could not be opened to check it: ${error51 instanceof Error ? error51.message : String(error51)}`;
+    }
+    try {
+      const lock = await handle.stat();
+      if (!lock.isDirectory() || mine !== void 0 && lock.ino !== mine) return `${path} is no longer this holder's lock directory`;
+      if (lock.uid !== uid) return `${path} belongs to another user`;
+      if (lock.dev !== dev) return `${path} is a mount point, which cannot be renamed`;
+      try {
+        await handle.utimes(lock.atime, lock.mtime);
+      } catch (error51) {
+        return code(error51) === "EPERM" || code(error51) === "EACCES" ? false : `${path} could not be checked: ${error51 instanceof Error ? error51.message : String(error51)}`;
+      }
+      return true;
+    } finally {
+      await handle.close().catch(() => {
+      });
+    }
   }
 }
 async function connectionRequest(home = dataHome(), lockWaitMs) {
@@ -31684,7 +31715,7 @@ async function enroll(home, tokens, userId, fetcher = fetch, issuer) {
     await rm2(join2(home, "connection.json"), { force: true }).catch(() => {
     });
   }).catch((error51) => {
-    if (!saved || !(error51 instanceof AuthLockReleaseError) || !error51.marked) throw error51;
+    if (!saved || !(error51 instanceof AuthLockReleaseError) || !error51.marked || error51.next.leftover) throw error51;
   });
 }
 async function completeConnection(encrypted, home = dataHome(), fetcher = fetch) {
@@ -33554,80 +33585,130 @@ function moveAside(file2, aside) {
   }
 }
 var errno = (error51) => error51.code;
+var LINKS_SYMLINKS = process.platform === "linux";
 function names(file2, ino) {
   try {
     const info = lstatSync(file2, { bigint: true });
-    if (info.isFile() && info.ino === ino) return { result: "restored" };
+    if (info.ino === ino && !info.isDirectory()) return { result: "restored", ino };
     return { result: "displaced", error: new Error(`something else replaced the copy put back at ${file2}`) };
   } catch (error51) {
     return { result: "displaced", error: error51 };
   }
 }
 function placeLink(target, file2) {
+  if (LINKS_SYMLINKS) {
+    const scratch = `${file2}.${randomUUID3()}.link`;
+    try {
+      symlinkSync(target, scratch);
+    } catch (error51) {
+      return { result: "failed", error: error51 };
+    }
+    let linked;
+    try {
+      const ino = lstatSync(scratch, { bigint: true }).ino;
+      try {
+        linkSync(scratch, file2);
+        linked = names(file2, ino);
+        if (linked.result === "restored" && readlinkSync(file2) !== target) linked = { result: "displaced", error: new Error(`the symlink put back at ${file2} does not point to ${target}`) };
+      } catch (error51) {
+        linked = { result: errno(error51) === "EEXIST" ? "occupied" : "failed", error: error51 };
+      }
+    } catch (error51) {
+      linked = { result: "failed", error: error51 };
+    }
+    let left;
+    try {
+      rmSync(scratch, { force: true });
+    } catch (error51) {
+      left = `${scratch} (${reason(error51)})`;
+    }
+    if (linked.result === "restored") return left ? { ...linked, left } : linked;
+    if (left) linked = { result: linked.result, error: new Error(`${reason(linked.error)}; a scratch symlink is left at ${left}, which can be removed`) };
+    if (linked.result !== "failed") return linked;
+  }
   try {
     symlinkSync(target, file2);
   } catch (error51) {
     return { result: errno(error51) === "EEXIST" ? "occupied" : "failed", error: error51 };
   }
   try {
-    if (lstatSync(file2).isSymbolicLink() && readlinkSync(file2) === target) return { result: "restored" };
-    return { result: "displaced", error: new Error(`something else replaced the symlink put back at ${file2}`) };
+    const same = lstatSync(file2).isSymbolicLink() && readlinkSync(file2) === target;
+    return { result: "displaced", error: new Error(same ? `${file2} points to ${target} again, but whether it is the symlink the undo made could not be confirmed` : `something else replaced the symlink put back at ${file2}`) };
   } catch (error51) {
     return { result: "displaced", error: error51 };
   }
 }
 function putBack(from, file2) {
+  let info;
+  try {
+    info = lstatSync(from, { bigint: true });
+  } catch (error51) {
+    return { result: "failed", error: error51 };
+  }
+  const relink = () => {
+    let target;
+    try {
+      target = readlinkSync(from);
+    } catch (error51) {
+      return { result: "failed", error: error51 };
+    }
+    return placeLink(target, file2);
+  };
+  if (info.isSymbolicLink() && !LINKS_SYMLINKS) return relink();
   try {
     linkSync(from, file2);
-    let ino;
-    try {
-      ino = lstatSync(from, { bigint: true }).ino;
-    } catch (error51) {
-      return { result: "displaced", error: error51 };
-    }
-    return names(file2, ino);
+    return names(file2, info.ino);
   } catch (error51) {
     if (errno(error51) === "EEXIST") return { result: "occupied", error: error51 };
-    let info;
-    try {
-      info = lstatSync(from);
-    } catch (cause) {
-      return { result: "failed", error: cause };
-    }
-    if (info.isSymbolicLink()) {
-      let target;
-      try {
-        target = readlinkSync(from);
-      } catch (cause) {
-        return { result: "failed", error: cause };
-      }
-      return placeLink(target, file2);
-    }
+    if (info.isSymbolicLink()) return relink();
     if (!info.isFile()) return { result: "failed", error: error51 };
-    let fd;
-    try {
-      fd = openSync(file2, "wx", info.mode & 4095);
-    } catch (cause) {
-      return { result: errno(cause) === "EEXIST" ? "occupied" : "failed", error: cause };
-    }
-    let failure, ino;
-    try {
-      writeFileSync(fd, readFileSync2(from));
-      fchmodSync(fd, info.mode & 4095);
-      ino = fstatSync(fd, { bigint: true }).ino;
-    } catch (cause) {
-      failure = cause;
-    }
-    try {
-      closeSync(fd);
-    } catch (cause) {
-      failure ??= cause;
-    }
-    if (failure !== void 0 || ino === void 0) return { result: "failed", error: failure };
-    return names(file2, ino);
   }
+  const mode = Number(info.mode & 0o7777n);
+  let fd;
+  try {
+    fd = openSync(file2, "wx", mode);
+  } catch (cause) {
+    return { result: errno(cause) === "EEXIST" ? "occupied" : "failed", error: cause };
+  }
+  let failure, ino;
+  try {
+    writeFileSync(fd, readFileSync2(from));
+    fchmodSync(fd, mode);
+    ino = fstatSync(fd, { bigint: true }).ino;
+  } catch (cause) {
+    failure = cause;
+  }
+  try {
+    closeSync(fd);
+  } catch (cause) {
+    failure ??= cause;
+  }
+  if (failure !== void 0 || ino === void 0) return { result: "partial", error: failure };
+  return names(file2, ino);
 }
 var reason = (error51) => error51 instanceof Error ? error51.message : String(error51);
+function capture(path) {
+  try {
+    const info = lstatSync(path);
+    if (info.isSymbolicLink()) return { link: readlinkSync(path) };
+    if (info.isFile()) return { bytes: readFileSync2(path), mode: info.mode & 4095 };
+    return { error: new Error(`${path} is no longer a file`) };
+  } catch (error51) {
+    return { error: error51 };
+  }
+}
+function recreate(path, saved) {
+  try {
+    if ("link" in saved) symlinkSync(saved.link, path);
+    else {
+      writeFileSync(path, saved.bytes, { flag: "wx", mode: saved.mode });
+      chmodSync2(path, saved.mode);
+    }
+    return void 0;
+  } catch (error51) {
+    return error51 ?? new Error("unknown error");
+  }
+}
 function projectFileSnapshot(file2) {
   let before;
   try {
@@ -33643,7 +33724,10 @@ function projectFileSnapshot(file2) {
       ours = write;
     },
     undo() {
-      if (ours === void 0 || holds(file2, ours) !== "yes") return;
+      if (ours === void 0) return;
+      const first = holds(file2, ours);
+      if (first === "no") return;
+      const unchecked = first === "yes" ? void 0 : first.error;
       let previous;
       if (before.kind === "file") {
         previous = `${file2}.${randomUUID3()}.previous`;
@@ -33651,15 +33735,18 @@ function projectFileSnapshot(file2) {
           writeFileSync(previous, before.bytes, { flag: "wx", mode: before.mode });
           chmodSync2(previous, before.mode);
         } catch (error51) {
+          const at = unchecked === void 0 ? `${file2} still holds the switch's write` : `what ${file2} holds could not be checked (${reason(unchecked)})`;
           try {
             rmSync(previous, { force: true });
           } catch {
-            throw new Error(`.loom.yml could not be put back (${reason(error51)}): ${file2} still holds the switch's write; a partial copy of the file it replaced is left at ${previous}, which can be removed.`);
+            throw new Error(`.loom.yml could not be put back (${reason(error51)}): ${at}; a partial copy of the file it replaced is left at ${previous}, which can be removed.`);
           }
-          throw error51;
+          if (unchecked === void 0) throw error51;
+          throw new Error(`.loom.yml could not be put back (${reason(error51)}): ${at}, and the file it replaced could not be saved beside it.`);
         }
       }
       const replaced = previous ? `the file it replaced is kept at ${previous}` : before.kind === "link" ? `the symlink it replaced pointed to ${before.target}` : void 0;
+      if (unchecked !== void 0) throw new Error(`.loom.yml could not be put back (${reason(unchecked)}): what ${file2} holds could not be checked, so nothing was changed there${replaced ? `; ${replaced}` : before.kind === "missing" ? "; there was no .loom.yml before the switch" : ""}.`);
       const discard = (done, ...paths) => {
         const left = [];
         for (const path of paths) if (path) {
@@ -33671,12 +33758,47 @@ function projectFileSnapshot(file2) {
         }
         if (left.length) throw new Error(`.loom.yml ${done}, but ${left.join(" and ")} could not be removed; remove ${left.length > 1 ? "them" : "it"}.`);
       };
+      const release2 = (ino, first2, copies) => {
+        const kept = copies.filter((copy) => copy[1] !== void 0);
+        const gone = [];
+        const left = [];
+        const still = () => {
+          const now = names(file2, ino);
+          if (now.result === "restored") return;
+          const failed = new Map(gone.map(({ path, saved }) => [path, recreate(path, saved)]));
+          const parts = kept.map(([label, path]) => failed.get(path) !== void 0 ? `${label} was deleted from ${path} and could not be made again there (${reason(failed.get(path))})` : `${label} is kept at ${path}`);
+          if (before.kind === "link") parts.push(`the symlink it replaced pointed to ${before.target}`);
+          throw new Error(`.loom.yml could not be put back (${first2 !== void 0 ? `${reason(first2)}; then ` : ""}${reason(now.error)}): ${file2} no longer holds what the undo put back there, and whatever is there now is kept; ${parts.join("; ")}. ${kept.length > 1 ? "Both copies stay where they are" : "That copy stays where it is"}: nothing was moved onto what is at ${file2}.`);
+        };
+        for (const [, path] of kept) {
+          const saved = capture(path);
+          if ("error" in saved) {
+            left.push(`${path} (${reason(saved.error)})`);
+            continue;
+          }
+          still();
+          try {
+            rmSync(path, { force: true });
+            gone.push({ path, saved });
+          } catch (error51) {
+            left.push(`${path} (${reason(error51)})`);
+          }
+        }
+        still();
+        return left;
+      };
+      const settle = (ino, done, copies, scratch) => {
+        const left = release2(ino, void 0, copies);
+        if (scratch) left.push(scratch);
+        if (left.length) throw new Error(`.loom.yml ${done}, but ${left.join(" and ")} could not be removed; remove ${left.length > 1 ? "them" : "it"}.`);
+      };
       const unfinished = (cause, at, aside2, move2) => {
         const copies = [aside2, previous].filter(Boolean);
         return new Error(`.loom.yml could not be put back (${reason(cause)}): ${at}${aside2 ? `; the switch's write is kept at ${aside2}` : ""}${replaced ? `; ${replaced}` : ""}.` + (move2 && copies.length ? ` Move ${copies.length > 1 ? "one of them" : "it"} to ${file2}.` : move2 && before.kind === "link" ? ` Recreate that symlink at ${file2}.` : copies.length ? ` ${copies.length > 1 ? "Both copies stay" : "That copy stays"} where ${copies.length > 1 ? "they are" : "it is"}: nothing was moved onto what is at ${file2}.` : ""));
       };
       const taken = `${file2} already holds something else (another change made during the undo, or a partial copy the undo could not finish), which is kept`;
-      const lost = (back2) => `${file2} no longer holds the copy the undo put there (${reason(back2.error)}); whatever is there now is kept`;
+      const lost = (back2) => `${file2} could not be confirmed to hold the copy the undo put there (${reason(back2.error)}); whatever is there now is kept`;
+      const partial2 = (back2) => `${file2} holds a copy the undo created but could not finish${back2 ? ` (${reason(back2.error)})` : ""}, or whatever replaced it since, which is kept`;
       const aside = `${file2}.${randomUUID3()}.undo`;
       const move = moveAside(file2, aside);
       if (!move.moved) {
@@ -33694,24 +33816,33 @@ function projectFileSnapshot(file2) {
         const back2 = putBack(aside, file2);
         if (back2.result === "restored") {
           if (check3 === "no") {
-            discard("holds again the change made to it during the undo", aside, previous);
+            settle(
+              back2.ino,
+              "holds again the change made to it during the undo",
+              [["a change made to it during the undo", aside], ["the file the switch replaced", previous]],
+              back2.left
+            );
             return;
           }
-          discard("holds again what was there during the undo", aside);
-          throw new Error(`.loom.yml could not be put back (${reason(check3.error)}): what was at ${file2} during the undo could not be checked, so it was put back there unchanged${replaced ? `; ${replaced}` : ""}.`);
+          const left = release2(back2.ino, check3.error, [["what was at it during the undo", aside]]);
+          if (back2.left) left.push(back2.left);
+          throw new Error(`.loom.yml could not be put back (${reason(check3.error)}): what was at ${file2} during the undo could not be checked, so it was put back there unchanged${left.length ? `; a second copy of it is left at ${left.join(" and ")}, which can be removed` : ""}${replaced ? `; ${replaced}` : ""}.`);
         }
-        const where = back2.result === "occupied" ? `; ${taken}` : back2.result === "displaced" ? `; ${lost(back2)}` : "";
+        const where = back2.result === "occupied" ? `; ${taken}` : back2.result === "displaced" ? `; ${lost(back2)}` : back2.result === "partial" ? `; ${partial2()}` : "";
         throw new Error(`.loom.yml could not be put back (${reason(back2.error)}): ${check3 === "no" ? "a change made to it during the undo" : "what was at it during the undo"} is kept at ${aside}${where}${replaced ? `; ${replaced}` : ""}.` + (back2.result === "failed" ? ` Move ${previous ? "one of them" : "it"} to ${file2}.` : ` ${previous ? "Both copies stay" : "That copy stays"} where ${previous ? "they are" : "it is"}: nothing was moved onto what is at ${file2}.`));
       }
-      let restore = { result: "restored" };
-      if (before.kind === "link") restore = placeLink(before.target, file2);
-      else if (previous) restore = putBack(previous, file2);
+      if (before.kind === "missing") {
+        discard("was put back as it was before the switch", aside);
+        return;
+      }
+      const restore = before.kind === "link" ? placeLink(before.target, file2) : putBack(previous, file2);
       if (restore.result === "restored") {
-        discard("was put back as it was before the switch", aside, previous);
+        settle(restore.ino, "was put back as it was before the switch", [["the switch's write", aside], ["the file it replaced", previous]], restore.left);
         return;
       }
       if (restore.result === "occupied") throw unfinished(restore.error, taken, aside, false);
       if (restore.result === "displaced") throw unfinished(restore.error, lost(restore), aside, false);
+      if (restore.result === "partial") throw unfinished(restore.error, partial2(), aside, false);
       const back = putBack(aside, file2);
       if (back.result === "restored") {
         try {
@@ -33721,7 +33852,7 @@ function projectFileSnapshot(file2) {
         }
         throw unfinished(restore.error, `${file2} holds the switch's write again`, void 0, false);
       }
-      throw unfinished(restore.error, back.result === "occupied" ? taken : back.result === "displaced" ? lost(back) : `${file2} could not be restored either (${reason(back.error)})`, aside, back.result === "failed");
+      throw unfinished(restore.error, back.result === "occupied" ? taken : back.result === "displaced" ? lost(back) : back.result === "partial" ? partial2(back) : `${file2} could not be restored either (${reason(back.error)})`, aside, back.result === "failed");
     }
   };
 }
@@ -43383,7 +43514,7 @@ var EMPTY_COMPLETION_RESULT = {
 
 // plugins/loom-memory/src/agent/bug-report.ts
 import { randomUUID as randomUUID8 } from "node:crypto";
-import { open } from "node:fs/promises";
+import { open as open2 } from "node:fs/promises";
 import { arch, platform, release } from "node:os";
 var VERSION = "0.4.6";
 var MAX_TRANSCRIPT_BYTES = 1536 * 1024;
@@ -43416,7 +43547,7 @@ function scrub(text, store) {
 async function transcript(store, session) {
   const sources = store.sources().filter((source) => source.session === session && source.path && !source.sealed);
   if (sources.length !== 1) throw new Error("No unique registered transcript for this session. Prepare without an attachment or pass the correct receipt/session_id.");
-  const file2 = await open(sources[0].path, "r").catch(() => {
+  const file2 = await open2(sources[0].path, "r").catch(() => {
     throw new Error("The registered transcript cannot be read. Prepare without an attachment.");
   });
   try {

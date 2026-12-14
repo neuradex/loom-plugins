@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 /** What the data directory looks like to the holder: sticky and another user's, or with a
  * delete right (an ACL) that access() does not report, so renames in it are refused. */
-const dir = vi.hoisted(() => ({ home: "", foreignSticky: false, denyRename: false }));
+const dir = vi.hoisted(() => ({ home: "", foreignSticky: false, denyRename: false, lockRefuses: false, keep: "" }));
 vi.mock("node:fs/promises", async original => {
 	const fs = await original<typeof import("node:fs/promises")>();
 	return { ...fs,
@@ -15,22 +15,35 @@ vi.mock("node:fs/promises", async original => {
 			if (dir.foreignSticky && String(args[0]) === dir.home) return Object.assign(Object.create(Object.getPrototypeOf(info)), info, { mode: Number(info.mode) | 0o1000, uid: Number(info.uid) + 1 });
 			return info;
 		},
+		/** auth.lock refuses a change to itself (an immutable or append-only attribute). */
+		open: async (...args: Parameters<typeof fs.open>) => {
+			const handle = await fs.open(...args);
+			if (dir.lockRefuses && String(args[0]) === `${dir.home}/auth.lock`) handle.utimes = async () => { throw Object.assign(new Error("EPERM: operation not permitted, futime"), { code: "EPERM" }); };
+			return handle;
+		},
+		/** A trial directory whose name ends with `keep` cannot be removed. */
+		rm: async (...args: Parameters<typeof fs.rm>) => {
+			if (dir.keep && String(args[0]).endsWith(dir.keep)) throw Object.assign(new Error("EBUSY: resource busy, rmdir"), { code: "EBUSY" });
+			return fs.rm(...args);
+		},
 		rename: async (...args: Parameters<typeof fs.rename>) => {
 			if (dir.denyRename && String(args[0]).startsWith(dir.home)) throw Object.assign(new Error("EACCES: permission denied, rename"), { code: "EACCES" });
 			return fs.rename(...args);
 		},
 	};
 });
-const { AuthLockReleaseError, authLock } = await import("../src/agent/auth.js");
+const { AuthLockReleaseError, authLock, enroll } = await import("../src/agent/auth.js");
+const { SignJWT } = await import("jose");
 
 const cleanup: Array<() => void> = [];
-afterEach(() => { dir.home = ""; dir.foreignSticky = dir.denyRename = false; for (const fn of cleanup.splice(0).reverse()) fn(); });
+afterEach(() => { dir.home = dir.keep = ""; dir.foreignSticky = dir.denyRename = dir.lockRefuses = false; vi.restoreAllMocks(); for (const fn of cleanup.splice(0).reverse()) fn(); });
 
 /** A release refused because the guard is busy: the lock is marked released, and whether a
  * takeover is promised rests on what the next waiter's rename can do. */
-async function busyRelease() {
+async function busyRelease(mode?: number) {
 	const home = mkdtempSync(join(tmpdir(), "loom-rename-check-")); dir.home = home;
-	cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+	cleanup.push(() => { dir.keep = ""; rmSync(home, { recursive: true, force: true }); });
+	if (mode !== undefined) chmodSync(home, mode);
 	const other = new DatabaseSync(join(home, "auth.guard"));
 	cleanup.push(() => { try { other.exec("ROLLBACK"); } catch { /* not begun */ } other.close(); });
 	const refused = authLock(home, async () => { other.exec("BEGIN IMMEDIATE"); return "done"; });
@@ -56,10 +69,62 @@ describe.skipIf(process.getuid?.() === 0 || process.platform === "win32")("promi
 		// The trial leaves nothing behind.
 		expect(readdirSync(home).filter(name => name.includes(".probe"))).toEqual([]);
 	}, 10_000);
-	it("still promises it in the user's own data directory", async () => {
+	it("does not promise it when auth.lock itself refuses a change, although a fresh directory renames", async () => {
+		dir.lockRefuses = true;
+		const { refused } = await busyRelease();
+		await expect(refused).rejects.toMatchObject({ marked: false, reason: "busy", result: "done" });
+		await expect(refused).rejects.not.toThrow("takes it over at once");
+	}, 10_000);
+	it("does not promise it to root in a sticky data directory of another user", async () => {
+		vi.spyOn(process, "getuid").mockReturnValue(0);
+		dir.foreignSticky = true;
+		const { refused } = await busyRelease();
+		await expect(refused).rejects.toMatchObject({ marked: false, reason: "busy" });
+		await expect(refused).rejects.toThrow("sticky and owned by another user");
+	}, 10_000);
+	it("does not promise it in a sticky data directory of this user that other users can write", async () => {
+		const { refused } = await busyRelease(0o1770);
+		await expect(refused).rejects.toMatchObject({ marked: false, reason: "busy" });
+		await expect(refused).rejects.toThrow("other users can write it");
+	}, 10_000);
+	it("names a trial directory it could not remove, without withdrawing the promise", async () => {
+		dir.keep = ".probe.moved";
 		const { home, refused } = await busyRelease();
 		await expect(refused).rejects.toMatchObject({ marked: true });
-		expect(readdirSync(home).filter(name => name.includes(".probe"))).toEqual([]);
-		expect(existsSync(join(home, "auth.lock"))).toBe(true);
+		const left = readdirSync(home).filter(name => name.endsWith(".probe.moved"));
+		expect(left).toHaveLength(1);
+		await expect(refused).rejects.toThrow(join(home, left[0]!));
+		await expect(refused).rejects.toThrow("could not be removed; remove it.");
+	}, 10_000);
+	it("names a trial directory it could not remove after a refused trial rename", async () => {
+		dir.denyRename = true; dir.keep = ".probe";
+		const { home, refused } = await busyRelease();
+		await expect(refused).rejects.toMatchObject({ marked: false });
+		const left = readdirSync(home).filter(name => name.endsWith(".probe"));
+		expect(left).toHaveLength(1);
+		await expect(refused).rejects.toThrow(join(home, left[0]!));
+	}, 10_000);
+	it("still promises it in the user's own data directory, sticky or not", async () => {
+		for (const mode of [undefined, 0o1700]) {
+			const { home, refused } = await busyRelease(mode);
+			await expect(refused).rejects.toMatchObject({ marked: true });
+			expect(readdirSync(home).filter(name => name.includes(".probe"))).toEqual([]);
+			expect(existsSync(join(home, "auth.lock"))).toBe(true);
+		}
+	}, 15_000);
+	it("does not report a saved enrollment as plain success when a trial directory was left behind", async () => {
+		const home = mkdtempSync(join(tmpdir(), "loom-rename-check-")); dir.home = home;
+		cleanup.push(() => { dir.keep = ""; rmSync(home, { recursive: true, force: true }); });
+		const user = "22222222-2222-4222-8222-222222222222";
+		const token = await new SignJWT({ scope: "memory:read memory:write" }).setProtectedHeader({ alg: "HS256" })
+			.setSubject(user).setAudience("mcp").setIssuedAt().setExpirationTime("1h").sign(new TextEncoder().encode("fixture-secret"));
+		const graphs = { result: { content: [{ type: "text", text: JSON.stringify({ graphs: [{ kind: "personal", id: user }] }) }] } };
+		const fetcher = (async () => new Response(JSON.stringify(graphs), { headers: { "content-type": "application/json" } })) as typeof fetch;
+		const other = new DatabaseSync(join(home, "auth.guard")); other.exec("BEGIN IMMEDIATE");
+		cleanup.push(() => { other.exec("ROLLBACK"); other.close(); });
+		dir.keep = ".probe.moved";
+		const refused = enroll(home, { access_token: token, refresh_token: "saved", expires_in: 3600, scope: "memory:read memory:write" }, user, fetcher, "https://api.neuradex.ai");
+		await expect(refused).rejects.toMatchObject({ marked: true });
+		await expect(refused).rejects.toThrow(".probe.moved");
 	}, 10_000);
 });

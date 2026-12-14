@@ -1,4 +1,4 @@
-import { access, lstat, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { chmodSync, constants } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
@@ -53,9 +53,10 @@ export class AuthLockReleaseError extends Error {
 	 * directory this process cannot write). `unverified` says why that rename could not be
 	 * checked (a sticky data directory of another user, or a trial rename that failed for
 	 * another reason than a denial): no takeover is promised then. `unmarked` says why no
-	 * marker could be made. */
+	 * marker could be made. `leftover` names a trial directory that checking the rename left
+	 * behind because it could not be removed (it is not auth.lock; nothing waits on it). */
 	constructor(readonly marked: boolean, readonly result: unknown = undefined, readonly reason: ReleaseFailure = "busy", readonly guard = "auth.guard",
-		readonly next: { immediate?: boolean; movable?: boolean; unverified?: string | undefined; unmarked?: string | undefined } = {}) {
+		readonly next: { immediate?: boolean; movable?: boolean; unverified?: string | undefined; unmarked?: string | undefined; leftover?: string | undefined } = {}) {
 		const lock = lockPath(guard);
 		const stuck = `sign-in and token refresh stay unavailable until ${lock} is removed.`;
 		super(`Loom's authentication lock could not be released (${reason === "busy" ? "another process held its guard busy"
@@ -70,7 +71,8 @@ export class AuthLockReleaseError extends Error {
 			: next.unverified ? `${next.unmarked && !next.immediate ? `; it could not be marked released (${next.unmarked})` : ""}; whether the next attempt can move it aside could not be checked (${next.unverified}), so no takeover is promised: the next attempt ${next.immediate
 				? "tries it at once"
 				: "waits for it as for a held lock until this process exits or the lock is 30 s old"}, and if that move is refused, ${stuck}`
-			: `${next.unmarked ? `; it could not be marked released (${next.unmarked})` : ""}; the next attempt waits for it as for a held lock until this process exits or the lock is 30 s old, so retry after that.`}`);
+			: `${next.unmarked ? `; it could not be marked released (${next.unmarked})` : ""}; the next attempt waits for it as for a held lock until this process exits or the lock is 30 s old, so retry after that.`}`
+			+ (next.leftover ? ` A trial directory made to check that, ${next.leftover}, could not be removed; remove it.` : ""));
 	}
 }
 
@@ -279,10 +281,10 @@ export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 1
 		// process cannot write).
 		const found = published && !foreign && await takeover();
 		if (published && !foreign && !found && unmarked === undefined) unmarked = "its owner file no longer names this holder, or the marker is missing";
-		const move = fault ? false : await renamable();
+		const { move, leftover } = fault ? { move: false } : await renamable();
 		const movable = move === true;
 		throw new AuthLockReleaseError(reason !== "guard" && found && movable, result, reason, join(home, "auth.guard"),
-			{ immediate: foreign || found, ...(typeof move === "string" ? { unverified: move } : { movable: move }), unmarked: foreign ? undefined : unmarked });
+			{ immediate: foreign || found, ...(typeof move === "string" ? { unverified: move } : { movable: move }), unmarked: foreign ? undefined : unmarked, leftover });
 	}
 	/** Whether the next waiter's released() check would pass on this holder's lock. */
 	async function takeover(): Promise<boolean> {
@@ -291,30 +293,63 @@ export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 1
 		if (await readFile(join(path, "owner"), "utf8").catch(() => undefined) !== owner) return false;
 		return released(path);
 	}
-	/** Whether the next waiter's eviction can rename auth.lock aside: true when checked,
-	 * false when refused, or why it could not be checked. It writes the data directory, which
-	 * a read-only parent or filesystem does not allow (access() tells). In a sticky directory
-	 * only its owner or the lock's owner may rename, and the next waiter may be neither: the
-	 * data directory this plugin creates (mode 0700 under the user's home) is the user's
-	 * own, where any waiter of that user may; one of another user is not promised. A delete
-	 * right that access() does not report (an ACL) is tried: a directory of this process's own,
-	 * made beside auth.lock, is renamed and removed. */
-	async function renamable(): Promise<boolean | string> {
-		if (!await access(home, constants.W_OK | constants.X_OK).then(() => true, () => false)) return false;
+	/** Whether the next waiter's eviction can rename auth.lock aside: `move` is true when
+	 * checked, false when refused, or why it could not be checked; `leftover` names a trial
+	 * directory that could not be removed. Renaming needs write access to the data directory,
+	 * which a read-only parent or filesystem does not allow (access() tells). In a sticky
+	 * directory only its owner or the lock's owner may rename, and the next waiter may be
+	 * neither: the promise is kept only for a sticky directory of this user's own that no
+	 * other user can write (the data directory this plugin creates is mode 0700 under the
+	 * user's home), never for root in another's, or for a directory others can write. What
+	 * would refuse auth.lock's own name but not a fresh one is looked at on auth.lock itself:
+	 * it has to be this holder's directory, of this user, not a mount point, and accept a
+	 * change of its own times back to themselves (an immutable or append-only attribute
+	 * refuses that, as it refuses the rename). A delete right that access() does not report
+	 * (an ACL) is tried: a directory of this process's own, made beside auth.lock, is renamed
+	 * and removed. */
+	async function renamable(): Promise<{ move: boolean | string; leftover?: string }> {
+		const text = (error: unknown) => error instanceof Error ? error.message : String(error);
+		if (!await access(home, constants.W_OK | constants.X_OK).then(() => true, () => false)) return { move: false };
 		const uid = process.getuid?.();
 		const info = await stat(home).catch((error: unknown) => error instanceof Error ? error : new Error(String(error)));
-		if (info instanceof Error) return `${home} could not be inspected: ${info.message}`;
-		if ((info.mode & 0o1000) && uid !== undefined && uid !== 0 && info.uid !== uid) return `${home} is sticky and owned by another user, so a waiter that does not own auth.lock may not move it`;
+		if (info instanceof Error) return { move: `${home} could not be inspected: ${info.message}` };
+		if ((info.mode & 0o1000) && uid !== undefined) {
+			if (info.uid !== uid) return { move: `${home} is sticky and owned by another user, so a waiter that does not own auth.lock may not move it` };
+			if (info.mode & 0o022) return { move: `${home} is sticky and other users can write it, so a waiter of another user may not move auth.lock` };
+		}
+		if (uid !== undefined) {
+			const lock = await inspectLock(info.dev, uid);
+			if (lock !== true) return { move: lock };
+		}
 		const probe = `${path}.${randomBytes(8).toString("hex")}.probe`;
 		try { await mkdir(probe, { mode: 0o700 }); }
-		catch (error) { return `a trial rename in ${home} could not be set up: ${error instanceof Error ? error.message : String(error)}`; }
+		catch (error) { return { move: `a trial rename in ${home} could not be set up: ${text(error)}` }; }
+		// A trial directory that cannot be removed is named, never left in silence; an empty
+		// one left behind does not withdraw what the trial showed.
+		const remove = (dir: string) => rm(dir, { recursive: true, force: true }).then(() => undefined, (error: unknown) => `${dir} (${text(error)})`);
 		try { await rename(probe, `${probe}.moved`); }
 		catch (error) {
-			await rm(probe, { recursive: true, force: true }).catch(() => {});
-			return code(error) === "EACCES" || code(error) === "EPERM" ? false : `a trial rename in ${home} failed: ${error instanceof Error ? error.message : String(error)}`;
+			const leftover = await remove(probe);
+			return { move: code(error) === "EACCES" || code(error) === "EPERM" ? false : `a trial rename in ${home} failed: ${text(error)}`, ...(leftover ? { leftover } : {}) };
 		}
-		await rm(`${probe}.moved`, { recursive: true, force: true }).catch(() => {});
-		return true;
+		const leftover = await remove(`${probe}.moved`);
+		return { move: true, ...(leftover ? { leftover } : {}) };
+	}
+	/** What refuses auth.lock's own name but would not refuse a fresh directory: true when
+	 * none of it is seen, false when the lock refuses a change, or why it is not promised. */
+	async function inspectLock(dev: number, uid: number): Promise<boolean | string> {
+		let handle;
+		try { handle = await open(path, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0)); }
+		catch (error) { return `${path} could not be opened to check it: ${error instanceof Error ? error.message : String(error)}`; }
+		try {
+			const lock = await handle.stat();
+			if (!lock.isDirectory() || (mine !== undefined && lock.ino !== mine)) return `${path} is no longer this holder's lock directory`;
+			if (lock.uid !== uid) return `${path} belongs to another user`;
+			if (lock.dev !== dev) return `${path} is a mount point, which cannot be renamed`;
+			try { await handle.utimes(lock.atime, lock.mtime); }
+			catch (error) { return code(error) === "EPERM" || code(error) === "EACCES" ? false : `${path} could not be checked: ${error instanceof Error ? error.message : String(error)}`; }
+			return true;
+		} finally { await handle.close().catch(() => {}); }
 	}
 }
 
@@ -414,8 +449,9 @@ export async function enroll(home: string, tokens: z.infer<typeof tokensSchema>,
 	}).catch((error: unknown) => {
 		// The credential is saved and the lock is marked released for the next waiter, so
 		// sign-in succeeded. A lock left unmarked keeps authentication busy for up to 30 s:
-		// that is not reported as success.
-		if (!saved || !(error instanceof AuthLockReleaseError) || !error.marked) throw error;
+		// that is not reported as success, and neither is a trial directory left behind.
+		// A trial directory left behind is reported too, never swallowed with the success.
+		if (!saved || !(error instanceof AuthLockReleaseError) || !error.marked || error.next.leftover) throw error;
 	});
 }
 
