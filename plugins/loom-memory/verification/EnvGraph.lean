@@ -1,9 +1,10 @@
 /-!
 # The LOOM_MEMORY_GRAPH routing rule, as a small model
 
-Mirrors `decideGraph` (src/agent/graph-source.ts) and the routing ledger
-(src/agent/routing.ts). Paths are real paths (after realpath) as lists of
-components from the filesystem root. See README.md for what is and is not modelled.
+Mirrors `decideGraph` (src/agent/graph-source.ts) and the routing ledger's receiptless lookup
+(`Routing.select` with only a cwd, src/agent/routing.ts). Paths are real paths: lists of
+components from the filesystem root, after realpath, or for a folder that does not exist,
+after the realpath of its nearest existing ancestor (`located`). See README.md.
 -/
 
 abbrev Path := List String
@@ -48,7 +49,7 @@ inductive Lexical where
   | dflt                       -- no .loom.yml: the account default
   deriving DecidableEq
 
-/-- Where a session's graph comes from. `env g` is the graph LOOM_MEMORY_GRAPH chose. -/
+/-- Where a new session's graph comes from. `env g` is the graph LOOM_MEMORY_GRAPH chose. -/
 inductive Choice where
   | env (g : Option String)
   | file (g : Option String)
@@ -59,112 +60,126 @@ def Lexical.toChoice : Lexical → Choice
   | .file g => .file g
   | .dflt => .dflt
 
+/-- The graph a choice captures to; `cfg` is config.json's account default. -/
+def Choice.slug (cfg : Option String) : Choice → Option String
+  | .env g | .file g => g
+  | .dflt => cfg
+
+/-- A .loom.yml keeps this folder personal (`pinsPersonal` in graph-source.ts). -/
+def Choice.pinsPersonal : Choice → Bool
+  | .file none => true
+  | _ => false
+
 /-- LOOM_MEMORY_GRAPH_ROOT: unset or empty; not absolute or its realpath fails; or a real path. -/
 inductive Root where
   | unset
   | invalid
   | real (r : Path)
 
-/-- Without the variable's effect: the lexical result, except that a personal nearest file on
-the real path wins over a lexical one that is not personal (a symlink out of a private project). -/
-def fallback (w : World) (cwd : Option Path) (lex : Lexical) : Choice :=
-  match cwd, lex with
-  | some c, .file (some _) | some c, .dflt =>
-    if ((nearest w c).map Pin.empty).getD false then .file none else lex.toChoice
-  | _, _ => lex.toChoice
+/-- Without the variable's effect: the lexical result, except that a nearest file on the real
+path that binds personal wins over a lexical result that is not personal. -/
+def fallback (w : World) (c : Path) (lex : Lexical) : Choice :=
+  match lex with
+  | .file (some _) | .dflt => if ((nearest w c).map Pin.empty).getD false then .file none else lex.toChoice
+  | .file none => lex.toChoice
 
-/-- Without a root: the nearest real-path file has a graph key, or any real-path ancestor pins
+/-- Without a root: the nearest real-path file has a graph key, any real-path ancestor pins
 personal, or the lexical walk found such a pin (`lexPinned`). -/
 def pinned (w : World) (c : Path) (lexPinned : Bool) : Bool :=
   lexPinned || ((nearest w c).map Pin.hasGraph).getD false || (prefixes c).any (fun q => (w q).pinsBelow)
 
-/-- The hook's decision for a new session. `cwd` is its real path, none when realpath fails. -/
-def decide (w : World) (e : Option String) (root : Root) (cwd : Option Path) (lex : Lexical) (lexPinned : Bool) : Choice :=
-  match root, cwd with
-  | .real r, some c => if r.isPrefixOf c then .env e else fallback w cwd lex
-  | .unset, some c => if pinned w c lexPinned then fallback w cwd lex else .env e
-  | _, _ => fallback w cwd lex
+/-- The decision for a new session at real path `c`. `resolved`: realpath of the cwd itself
+succeeded (false for a folder that does not exist; `c` is then placed by its nearest existing
+ancestor). Only a resolved path can be inside the root. -/
+def route (w : World) (e : Option String) (root : Root) (c : Path) (resolved : Bool) (lex : Lexical) (lexPinned : Bool) : Choice :=
+  match root with
+  | .real r => if resolved && r.isPrefixOf c then .env e else fallback w c lex
+  | .unset => if !resolved || pinned w c lexPinned then fallback w c lex else .env e
+  | .invalid => fallback w c lex
 
-theorem fallback_not_env (w : World) (cwd : Option Path) (lex : Lexical) (g : Option String) :
-    fallback w cwd lex ≠ .env g := by
-  unfold fallback
-  cases cwd <;> cases lex <;> simp [Lexical.toChoice]
-  all_goals (try split) <;> simp_all [Lexical.toChoice]
-  all_goals (try split) <;> simp_all
+theorem fallback_not_env (w : World) (c : Path) (lex : Lexical) (g : Option String) :
+    fallback w c lex ≠ .env g := by
+  cases lex with
+  | dflt => simp only [fallback, Lexical.toChoice]; split <;> simp
+  | file x => cases x <;> simp only [fallback, Lexical.toChoice] <;> (try split) <;> simp
 
-/-- **P1.** With a root, the variable's graph is chosen only when the real cwd resolves and is
-inside the real root. A real cwd outside it, or one that does not resolve, never gets it. -/
-theorem outside_root_never_env (w : World) (e g : Option String) (r : Path) (cwd : Option Path)
-    (lex : Lexical) (lp : Bool) (h : decide w e (.real r) cwd lex lp = .env g) :
-    ∃ c, cwd = some c ∧ r.isPrefixOf c = true := by
-  cases cwd with
-  | none => exact absurd h (fallback_not_env w none lex g)
-  | some c =>
-    refine ⟨c, rfl, ?_⟩
-    simp only [decide] at h
-    split at h
-    · assumption
-    · exact absurd h (fallback_not_env w (some c) lex g)
+/-- **P1.** With a root, the variable's graph is chosen only when the cwd's realpath succeeds
+and lies inside the root's real path. A real cwd outside it, or one that does not resolve,
+never gets it. -/
+theorem outside_root_never_env (w : World) (e g : Option String) (r c : Path) (resolved : Bool)
+    (lex : Lexical) (lp : Bool) (h : route w e (.real r) c resolved lex lp = .env g) :
+    resolved = true ∧ r.isPrefixOf c = true := by
+  simp only [route] at h
+  split at h
+  · rename_i hc; simpa using hc
+  · exact absurd h (fallback_not_env w c lex g)
 
-theorem invalid_root_never_env (w : World) (e g : Option String) (cwd : Option Path) (lex : Lexical) (lp : Bool) :
-    decide w e .invalid cwd lex lp ≠ .env g := by
-  cases cwd <;> exact fallback_not_env w _ lex g
+theorem invalid_root_never_env (w : World) (e g : Option String) (c : Path) (resolved : Bool) (lex : Lexical) (lp : Bool) :
+    route w e .invalid c resolved lex lp ≠ .env g :=
+  fallback_not_env w c lex g
 
 theorem mem_prefixes_any (w : World) (c q : Path) (hq : q ∈ prefixes c) (hp : w q = .personal) :
     (prefixes c).any (fun q => (w q).pinsBelow) = true :=
   List.any_eq_true.mpr ⟨q, hq, by simp [hp, Pin.pinsBelow]⟩
 
 /-- **P2.** A `graph: ""` pin on the real ancestry is never overridden by the variable, unless
-the real cwd is inside a real root. -/
+the cwd resolves inside a real root. -/
 theorem personal_pin_never_overridden (w : World) (e g : Option String) (root : Root) (c q : Path)
-    (lex : Lexical) (lp : Bool) (hq : q ∈ prefixes c) (hp : w q = .personal)
-    (hroot : ∀ r, root = .real r → r.isPrefixOf c = false) :
-    decide w e root (some c) lex lp ≠ .env g := by
+    (resolved : Bool) (lex : Lexical) (lp : Bool) (hq : q ∈ prefixes c) (hp : w q = .personal)
+    (hroot : ∀ r, root = .real r → resolved = true → r.isPrefixOf c = false) :
+    route w e root c resolved lex lp ≠ .env g := by
   cases root with
   | unset =>
     have hpin : pinned w c lp = true := by simp [pinned, mem_prefixes_any w c q hq hp]
-    simp only [decide, hpin, if_true]
-    exact fallback_not_env w _ lex g
-  | invalid => exact fallback_not_env w _ lex g
+    simp only [route, hpin, Bool.or_true, ite_true]
+    exact fallback_not_env w c lex g
+  | invalid => exact fallback_not_env w c lex g
   | real r =>
-    simp only [decide, hroot r rfl]
-    exact fallback_not_env w _ lex g
+    simp only [route]
+    cases resolved with
+    | false => simpa using fallback_not_env w c lex g
+    | true => simp only [hroot r rfl rfl]; simpa using fallback_not_env w c lex g
 
-/-! ## Hooks and receiptless tool calls agree
+/-! ## Receiptless tool calls
 
-The ledger keys bindings by real path. A hook binds a new session to the decision at its real
-cwd, or keeps an existing session's graph and records its latest real cwd (`last`). A tool call
-with only a cwd answers the graph of the bindings matching that real path, refuses (none) when
-they disagree, and otherwise uses the same decision a new session there would get. -/
+The ledger keys bindings by real path (`ledgerKey`). A hook binds a new session to the decision
+at its real cwd, or keeps an existing session's graph and records its latest real cwd (`last`).
+A tool call with only a cwd answers the graph of the bindings matching that real path, refuses
+(none) when they disagree, and otherwise uses the decision a new session there would get. In a
+folder a .loom.yml keeps personal, only personal bindings count. -/
 
 structure Binding where
   session : Nat
   key : Path
   last : Option Path
-  graph : Choice
+  graph : Option String
 
 abbrev Ledger := List Binding
 
 def Binding.matches (k : Path) (b : Binding) : Bool := b.key == k || b.last == some k
 
-def hook (L : Ledger) (s : Nat) (k : Path) (fresh : Choice) : Ledger × Choice :=
+/-- Whether a binding may answer a tool call at `k`, given the decision `f` there. -/
+def counts (k : Path) (f : Choice) (b : Binding) : Bool :=
+  b.matches k && (!f.pinsPersonal || b.graph == none)
+
+def hook (L : Ledger) (s : Nat) (k : Path) (fresh : Option String) : Ledger × Option String :=
   match L.find? (·.session == s) with
   | some b => (L.map (fun x => if x.session == s then { x with last := some k } else x), b.graph)
   | none => ({ session := s, key := k, last := none, graph := fresh } :: L, fresh)
 
-def tool (L : Ledger) (k : Path) (fresh : Choice) : Option Choice :=
-  match L.filter (Binding.matches k) with
-  | [] => some fresh
+def tool (L : Ledger) (k : Path) (f : Choice) (cfg : Option String) : Option (Option String) :=
+  match L.filter (counts k f) with
+  | [] => some (f.slug cfg)
   | b :: rest => if rest.all (fun x => x.graph == b.graph) then some b.graph else none
 
 /-- switch_graph changes a session's graph and keeps `last` (an upsert, not a replace). -/
-def switch (L : Ledger) (s : Nat) (g : Choice) : Ledger :=
+def switch (L : Ledger) (s : Nat) (g : Option String) : Ledger :=
   L.map (fun x => if x.session == s then { x with graph := g } else x)
 
-/-- Any binding matching a real path decides what a tool call there may answer. -/
-theorem tool_answers_binding (L : Ledger) (k : Path) (f g : Choice) (b : Binding)
-    (hb : b ∈ L) (hm : b.matches k = true) (ht : tool L k f = some g) : g = b.graph := by
-  have hf : b ∈ L.filter (Binding.matches k) := List.mem_filter.mpr ⟨hb, hm⟩
+/-- Whatever a tool call answers comes from one counting binding, and all of them agree. -/
+theorem tool_answers_counting (L : Ledger) (k : Path) (f : Choice) (cfg g : Option String) (b : Binding)
+    (hb : b ∈ L) (hc : counts k f b = true) (ht : tool L k f cfg = some g) : g = b.graph := by
+  have hf : b ∈ L.filter (counts k f) := List.mem_filter.mpr ⟨hb, hc⟩
   unfold tool at ht
   split at ht
   · rename_i heq; rw [heq] at hf; cases hf
@@ -181,6 +196,29 @@ theorem tool_answers_binding (L : Ledger) (k : Path) (f g : Choice) (b : Binding
         exact this.symm
     · cases ht
 
+/-- **Pins win for tools.** Where a .loom.yml keeps the folder personal, a tool call answers
+personal memory or refuses, whatever sessions moved there. -/
+theorem tool_respects_pin (L : Ledger) (k : Path) (f : Choice) (cfg g : Option String)
+    (hp : f.pinsPersonal = true) (ht : tool L k f cfg = some g) : g = none := by
+  have hf : f = .file none := by cases f <;> simp_all [Choice.pinsPersonal] <;> split at hp <;> simp_all
+  unfold tool at ht
+  split at ht
+  · cases ht; simp [hf, Choice.slug]
+  · rename_i b rest heq
+    have hb : b ∈ L.filter (counts k f) := by rw [heq]; exact List.mem_cons_self ..
+    have := (List.mem_filter.mp hb).2
+    simp [counts, hp] at this
+    split at ht
+    · cases ht; exact this.2
+    · cases ht
+
+theorem tool_answers_binding (L : Ledger) (k : Path) (f : Choice) (cfg g : Option String) (b : Binding)
+    (hb : b ∈ L) (hm : b.matches k = true) (ht : tool L k f cfg = some g) :
+    g = b.graph ∨ (f.pinsPersonal = true ∧ g = none) := by
+  cases hp : f.pinsPersonal with
+  | true => exact Or.inr ⟨rfl, tool_respects_pin L k f cfg g hp ht⟩
+  | false => exact Or.inl (tool_answers_counting L k f cfg g b hb (by simp [counts, hm, hp]) ht)
+
 theorem find_some_mem {L : Ledger} {s : Nat} {b : Binding} (h : L.find? (·.session == s) = some b) :
     b ∈ L ∧ b.session = s := by
   have hm := List.mem_of_find?_eq_some h
@@ -189,28 +227,33 @@ theorem find_some_mem {L : Ledger} {s : Nat} {b : Binding} (h : L.find? (·.sess
   exact ⟨hm, hs⟩
 
 /-- **Agreement.** After a session's hook at real path k, a tool call at k answers that hook's
-graph or refuses as ambiguous; it never answers another graph. -/
-theorem hook_then_tool_agree (L : Ledger) (s : Nat) (k : Path) (fresh f g : Choice)
-    (ht : tool (hook L s k fresh).1 k f = some g) : g = (hook L s k fresh).2 := by
-  unfold hook at ht ⊢
-  split at ht
-  · rename_i b hfind
-    simp only [hfind] at ⊢
+graph, refuses as ambiguous, or, only where a .loom.yml keeps k personal, answers personal. -/
+theorem hook_then_tool_agree (L : Ledger) (s : Nat) (k : Path) (fresh : Option String) (f : Choice)
+    (cfg g : Option String) (ht : tool (hook L s k fresh).1 k f cfg = some g) :
+    g = (hook L s k fresh).2 ∨ (f.pinsPersonal = true ∧ g = none) := by
+  cases hfind : L.find? (·.session == s) with
+  | some b =>
+    simp only [hook, hfind] at ht ⊢
     obtain ⟨hb, hs⟩ := find_some_mem hfind
-    let b' : Binding := { b with last := some k }
-    have hb' : b' ∈ L.map (fun x => if x.session == s then { x with last := some k } else x) :=
-      List.mem_map.mpr ⟨b, hb, by simp [hs, b']⟩
-    exact tool_answers_binding _ k f g b' hb' (by simp [Binding.matches, b']) ht
-  · rename_i hfind
-    simp only [hfind] at ⊢
-    exact tool_answers_binding _ k f g _ (List.mem_cons_self ..) (by simp [Binding.matches]) ht
+    refine tool_answers_binding _ k f cfg g { b with last := some k } ?_ (by simp [Binding.matches]) ht
+    exact List.mem_map.mpr ⟨b, hb, by simp [hs]⟩
+  | none =>
+    simp only [hook, hfind] at ht ⊢
+    exact tool_answers_binding _ k f cfg g _ (List.mem_cons_self ..) (by simp [Binding.matches]) ht
 
-/-- A switch keeps every binding matching the paths it matched, so agreement survives it: a tool
-call where the session last ran answers the switched graph or refuses. -/
-theorem switch_then_tool_agree (L : Ledger) (s : Nat) (k : Path) (g' f g : Choice) (b : Binding)
-    (hb : b ∈ L) (hs : b.session = s) (hm : b.matches k = true)
-    (ht : tool (switch L s g') k f = some g) : g = g' := by
+/-- A switch keeps the paths a binding matches, so agreement survives it: a tool call where the
+session last ran answers the switched graph, refuses, or answers personal in a pinned folder. -/
+theorem switch_then_tool_agree (L : Ledger) (s : Nat) (k : Path) (g' : Option String) (f : Choice)
+    (cfg g : Option String) (b : Binding) (hb : b ∈ L) (hs : b.session = s) (hm : b.matches k = true)
+    (ht : tool (switch L s g') k f cfg = some g) : g = g' ∨ (f.pinsPersonal = true ∧ g = none) := by
   have hb' : { b with graph := g' } ∈ switch L s g' :=
     List.mem_map.mpr ⟨b, hb, by simp [hs]⟩
-  have := tool_answers_binding _ k f g _ hb' (by simpa [Binding.matches] using hm) ht
-  simpa using this
+  exact tool_answers_binding _ k f cfg g _ hb' (by simpa [Binding.matches] using hm) ht
+
+/-! check.sh fails if any of these depends on `sorryAx`. -/
+#print axioms outside_root_never_env
+#print axioms invalid_root_never_env
+#print axioms personal_pin_never_overridden
+#print axioms tool_respects_pin
+#print axioms hook_then_tool_agree
+#print axioms switch_then_tool_agree

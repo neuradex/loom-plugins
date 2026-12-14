@@ -151,9 +151,10 @@ it(`holds P1, P2 and hook/tool agreement on ${RUNS} random trees`, async () => {
 						if (!used && graph === TEAM) expect(mayUseEnv(at)).toBe(true);
 						if (!mayUseEnv(at) && nearestPlacedEmpty(at)) expect(graph).toBeNull(); // pins win, never ambiguous
 					} else {
-						// switch_graph writes .loom.yml in the session's folder, which a hook's cwd always is;
-						// a folder that does not exist cannot take one (as before this PR).
-						if (!latest.has(session) || !existsSync(latest.get(session)!)) continue;
+						// switch_graph writes .loom.yml in the folder the session was bound in, which a real
+						// hook's cwd always is; a folder that does not exist cannot take one (as before this PR).
+						const bound = (await db()).prepare("SELECT cwd FROM project_sessions WHERE session=?").get(session) as { cwd: string } | undefined;
+						if (!latest.has(session) || !bound || !existsSync(bound.cwd)) continue;
 						await runtime.routing.switchGraph({ session, cwd: latest.get(session) }, step.graph);
 						await agree(session);
 					}

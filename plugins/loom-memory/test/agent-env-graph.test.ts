@@ -380,6 +380,15 @@ describe("session routing with LOOM_MEMORY_GRAPH", () => {
 		expect(orientation.systemMessage).toContain("LOOM_MEMORY_GRAPH");
 	});
 
+	it("records a switch to the graph an env-routed session already has as pinned by .loom.yml", async () => {
+		const { home, workspace } = await layout();
+		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace });
+		await runtime.routing.select({ session: "keep", cwd: workspace });
+		const result = await runtime.routing.switchGraph({ session: "keep", cwd: workspace }, "acme/team") as Record<string, unknown>;
+		expect(result).toMatchObject({ switched: false });
+		expect(await binding(runtime, "keep")).toMatchObject({ graph: "acme/team", source: ".loom.yml" });
+	});
+
 	it("records a switch of an env-routed session as pinned by .loom.yml, and says new sessions still follow the variable", async () => {
 		const { home, workspace } = await layout();
 		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace });
