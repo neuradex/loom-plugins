@@ -329,6 +329,10 @@ describe("session routing with LOOM_MEMORY_GRAPH", () => {
 		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "Not A Slug", LOOM_MEMORY_GRAPH_ROOT: workspace });
 		await expect(runtime.routing.select({ session: "bad", cwd: workspace })).rejects.toThrow("LOOM_MEMORY_GRAPH");
 		expect(await binding(runtime, "bad")).toBeUndefined();
+		runtime.close();
+		// The next hook, once the launcher sets a valid value, binds the session normally.
+		const fixed = runtimeWith(home, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace });
+		expect((await fixed.routing.select({ session: "bad", cwd: workspace })).store.config.graph).toBe("acme/team");
 	});
 
 	it("keeps a pre-upgrade session in its original graph whatever the variable says", async () => {
@@ -344,6 +348,18 @@ describe("session routing with LOOM_MEMORY_GRAPH", () => {
 		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace });
 		expect((await runtime.routing.select({ cwd: workspace })).store.config.graph).toBe("acme/team");
 		expect((await runtime.status({ cwd: workspace }) as Record<string, unknown>).graph_source).toBe("env");
+	});
+
+	it("reads a binding made before sources were recorded as before: its .loom.yml, else the default", async () => {
+		const { home, workspace, outside } = await layout();
+		writeFileSync(join(workspace, ".loom.yml"), "graph: acme/team\n");
+		const runtime = runtimeWith(home, {});
+		const base = await runtime.routing.base();
+		const insert = base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)");
+		insert.run("old-file", workspace, join(workspace, ".loom.yml"), "acme/team");
+		insert.run("old-default", outside, null, null);
+		expect(await runtime.status({ cwd: workspace })).toMatchObject({ graph: "acme/team", graph_source: ".loom.yml" });
+		expect(await runtime.status({ cwd: outside })).toMatchObject({ graph: "personal", graph_source: "default" });
 	});
 
 	it("reports today's sources without the variable", async () => {
