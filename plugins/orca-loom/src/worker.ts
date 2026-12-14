@@ -137,6 +137,30 @@ export function scrubGraphs(value: Graphs, credentials: readonly string[]): Grap
   return { graphs, accountName }
 }
 
+/** A status with every shown value that reveals one of `credentials` hidden again. status()
+ * runs it after its last await, with the tokens read then, so a token that rotated while the
+ * status was being read (to a slug, say) is never published. */
+export function scrubStatus(s: LoomStatus, credentials: readonly string[]): LoomStatus {
+  const hidden = (v: string | null) => v !== null && exposes(v, credentials)
+  const graphs = s.graphs && scrubGraphs({ graphs: s.graphs, accountName: null }, credentials).graphs
+  return {
+    ...s,
+    accountName: hidden(s.accountName) ? null : s.accountName,
+    userId: hidden(s.userId) ? null : s.userId,
+    apiOrigin: hidden(s.apiOrigin) ? null : s.apiOrigin,
+    loomYml:
+      s.loomYml && hidden(s.loomYml.graph)
+        ? { file: s.loomYml.file, graph: null, error: 'The graph in .loom.yml looks like a credential, so it is not shown.' }
+        : s.loomYml,
+    destination:
+      s.destination.known && hidden(s.destination.graph)
+        ? { known: false, reason: 'The graph this workspace captures to looks like a credential, so it is not shown.' }
+        : s.destination,
+    picked: s.picked && hidden(s.picked.graph) ? null : s.picked,
+    graphs
+  }
+}
+
 /** `Loom: <graph> ✓` within Orca's 64 characters, the graph cut first. */
 export function statusText(graph: string, mark: string): string {
   const fixed = `Loom:  ${mark}`.length
@@ -288,12 +312,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       graphsError,
       queue: await readQueue(home, secret, secret?.graph ?? null, real.known ? real.graph : undefined)
     }
+    // The tokens may have changed while this read waited (readContext, the graph list, storage,
+    // the queue): everything is checked again with the tokens read now, right before each
+    // publication, and with the ones it started with.
+    const scrub = (s: LoomStatus) => scrubStatus(s, [...credentials, ...readEnrollment(home).credentials])
+    let out = scrub(result)
+    if (target) return out
     // A slower, older read must not replace a newer one on screen: checked again after the
     // status bar call, since a newer read can start and post while that call is pending.
-    if (target) return result
-    if (mine === seq) await showInStatusBar(result)
-    if (mine === seq) orca.panels.post('loom.status', result)
-    return result
+    if (mine === seq) await showInStatusBar(out)
+    out = scrub(out)
+    if (mine === seq) orca.panels.post('loom.status', out)
+    return out
   }
 
   async function showInStatusBar(s: LoomStatus): Promise<void> {
@@ -371,18 +401,31 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
     }
     if (!still()) return refuse('The Loom sign-in changed while the graph list loaded; nothing was changed.')
-    // Stored only once it is checked, so a refused pick never reaches a later launch.
-    await orca.storage.set(pickKey(workspace.id), { graph, account })
-    // The sign-in can change while storage writes: if the slug now reveals a credential (or the
-    // account changed), the pick is taken back, and the reply names no slug.
-    if (!still()) {
-      await orca.storage.delete(pickKey(workspace.id)).catch(() => undefined)
-      return refuse('The Loom sign-in changed while the pick was saved; the pick was not kept.')
+    const key = pickKey(workspace.id)
+    // Takes a stored pick back. A failed delete is overwritten with a value storedPick never
+    // accepts (not null, which is personal memory); only if that fails too does the slug stay,
+    // and the reply says so. storedPick still refuses a slug that reveals a credential.
+    const takeBack = async (): Promise<Picked> => {
+      let gone = await orca.storage.delete(key).then(() => true, () => false)
+      if (!gone) gone = await orca.storage.set(key, { revoked: true }).then(() => true, () => false)
+      return refuse(
+        gone
+          ? 'The Loom sign-in changed while the pick was saved; the pick was not kept.'
+          : 'The Loom sign-in changed while the pick was saved, and the pick could not be removed; it will not be used while it matches a credential.'
+      )
     }
+    // Stored only once it is checked, so a refused pick never reaches a later launch.
+    await orca.storage.set(key, { graph, account })
+    // The sign-in can change while storage writes or while the reply's status is read: checked
+    // after each, with no await between the last check and the reply. The reply never names the
+    // slug, so it cannot echo one that has just become a credential.
+    if (!still()) return takeBack()
+    const shown = await after()
+    if (!still()) return takeBack()
     return {
       applied: 'env',
-      message: `New agents in this workspace should start with ${GRAPH_ENV}=${graph ?? ''} (not yet checked on a real Orca launch). loom-memory does not read it yet, so capture is unchanged.`,
-      status: await after()
+      message: `New agents in this workspace should start with ${GRAPH_ENV} set to the picked graph (not yet checked on a real Orca launch). loom-memory does not read it yet, so capture is unchanged.`,
+      status: shown
     }
   })
 

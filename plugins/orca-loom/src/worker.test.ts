@@ -788,3 +788,99 @@ test('a token that rotates during storage.set leaves no pick and no slug in the 
   assert.equal(store.size, 0)
   assert.ok(!JSON.stringify(picked).toLowerCase().includes('acme'), 'the reply names the slug that is now a credential')
 })
+
+// --- Review of bc00754 ---
+
+/** A storage the test controls: `on` runs before each call, so a token can rotate mid-call. */
+function controlledStorage(on: { get?: () => void; set?: () => void; delete?: () => void }) {
+  const store = new Map<string, unknown>()
+  const results = {
+    'storage.get': ({ key }: { key: string }) => (on.get?.(), store.get(key) ?? null),
+    'storage.set': ({ key, value }: { key: string; value: unknown }) => (on.set?.(), store.set(key, value), { ok: true }),
+    'storage.delete': ({ key }: { key: string }) => (on.delete?.(), store.delete(key), { ok: true })
+  }
+  return { store, results }
+}
+
+test('a token that rotates during the reply’s status read leaves no pick, no slug and no applied env', async () => {
+  let home = ''
+  let armed = false
+  const { store, results } = controlledStorage({
+    set: () => void (armed = true),
+    get: () => void (armed && rotate(home, { token: 'acme' }))
+  })
+  const env = setup({ results: () => results })
+  home = env.home
+  worker = await mountWorker(main, { host: env.host })
+  await worker.request('loom.status', { refresh: true })
+  const picked = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
+  assert.equal(picked.applied, 'none')
+  assert.ok(!JSON.stringify(picked).toLowerCase().includes('acme'), 'the reply names the slug that is now a credential')
+  assert.ok(![...store.values()].some((v) => JSON.stringify(v).includes('acme')), 'the secret slug stayed stored')
+})
+
+test('a success reply never names the slug', async () => {
+  const { host } = setup()
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', { refresh: true })
+  const picked = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme-research' })
+  assert.equal(picked.applied, 'env')
+  assert.ok(!picked.message.includes('acme-research'))
+})
+
+test('status publishes nothing that a refresh token changed during the read now reveals', async () => {
+  // Fresh read: the refresh token changes while Loom answers.
+  const fresh = setup()
+  worker = await mountWorker(main, { host: fresh.host })
+  const answer = fakeLoom()
+  globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+    rotate(fresh.home, { refreshToken: 'acme' })
+    return answer(...args)
+  }) as typeof fetch
+  const status = await worker.request('loom.status', { refresh: true })
+  assert.ok(!JSON.stringify([status.graphs, worker.posts.at(-1)]).toLowerCase().includes('acme'))
+  await worker.deactivate()
+  worker = undefined
+  // Cached read: the refresh token changes while storage answers.
+  let home = ''
+  let armed = false
+  const { results } = controlledStorage({ get: () => void (armed && rotate(home, { refreshToken: 'acme' })) })
+  const cached = setup({ results: () => results })
+  home = cached.home
+  worker = await mountWorker(main, { host: cached.host })
+  assert.ok((await worker.request('loom.status', {})).graphs?.some((g) => g.slug === 'acme'))
+  armed = true
+  const again = await worker.request('loom.status', {})
+  assert.ok(!JSON.stringify([again.graphs, worker.posts.at(-1)]).toLowerCase().includes('acme'))
+})
+
+test('a delete that fails after the token rotates leaves no secret slug and no false claim', async () => {
+  let home = ''
+  const failing = { delete: true, set2: false }
+  let sets = 0
+  const { store, results } = controlledStorage({
+    set: () => {
+      sets += 1
+      if (sets === 1) rotate(home, { token: 'acme' })
+      else if (failing.set2) throw new Error('storage unavailable')
+    },
+    delete: () => {
+      if (failing.delete) throw new Error('storage unavailable')
+    }
+  })
+  const env = setup({ results: () => results })
+  home = env.home
+  worker = await mountWorker(main, { host: env.host })
+  await worker.request('loom.status', { refresh: true })
+  const picked = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
+  assert.equal(picked.applied, 'none')
+  assert.ok(![...store.values()].some((v) => JSON.stringify(v).includes('acme')), 'the secret slug stayed stored')
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), {})
+  // Delete and overwrite both fail: the reply must not say the pick is gone.
+  rotate(home, {})
+  sets = 0
+  failing.set2 = true
+  const again = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
+  assert.equal(again.applied, 'none')
+  assert.ok(!again.message.includes('not kept'), 'a failed removal was reported as done')
+})
