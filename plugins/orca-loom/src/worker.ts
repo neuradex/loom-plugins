@@ -172,6 +172,10 @@ export function statusText(graph: string, mark: string): string {
 export default function activate(orca: OrcaWorkerApi): void {
   let graphsCache: { credential: string; at: number; value: Graphs } | null = null
   let seq = 0
+  /** Per pick key, which pickGraph request wrote it last. A request only takes back a pick it
+   * wrote itself and that no newer request has written since. */
+  const lastWriter = new Map<string, number>()
+  let writes = 0
 
   async function setting<T>(key: string, fallback: T): Promise<T> {
     try {
@@ -320,14 +324,35 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (target) return out
     // A slower, older read must not replace a newer one on screen: checked again after the
     // status bar call, since a newer read can start and post while that call is pending.
-    if (mine === seq) await showInStatusBar(out)
+    if (mine === seq) await showInStatusBar(out, () => readEnrollment(home).credentials)
     out = scrub(out)
     if (mine === seq) orca.panels.post('loom.status', out)
     return out
   }
 
-  async function showInStatusBar(s: LoomStatus): Promise<void> {
+  /** Shows `s` in the status bar. The tokens can change while Orca applies the update, so they
+   * are read again once it returns: if the text or tooltip now reveals one, the bar is set again
+   * from the status scrubbed with them, up to three times, then hidden. An older status never
+   * overwrites a newer one. */
+  async function showInStatusBar(s: LoomStatus, credentialsNow: () => string[]): Promise<void> {
+    let shown = s
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (s.seq !== seq) return
+      const bar = barOf(shown)
+      try {
+        await orca.host.call('statusBar.update', { id: STATUS_ITEM, ...bar, visible: true })
+      } catch {
+        return // Desktop only; a browser client or a test host without it has no status bar.
+      }
+      const now = credentialsNow()
+      if (!exposes(bar.text, now) && !exposes(bar.tooltip, now)) return
+      shown = scrubStatus(shown, now)
+    }
     if (s.seq !== seq) return
+    await orca.host.call('statusBar.update', { id: STATUS_ITEM, visible: false }).catch(() => undefined)
+  }
+
+  function barOf(s: LoomStatus): { text: string; tone: 'neutral' | 'warning' | 'danger'; tooltip: string } {
     const where = s.destination.known ? (s.destination.graph ?? 'personal') : '?'
     const ok = s.connection === 'connected'
     const tone = ok ? (s.graphsError ? 'warning' : 'neutral') : s.connection === 'expired' ? 'warning' : 'danger'
@@ -336,16 +361,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       : s.connection === 'expired'
         ? 'Loom: the access token has expired; it renews the next time an agent uses Loom.'
         : 'Loom is not signed in. Open the Loom panel to log in.'
-    try {
-      await orca.host.call('statusBar.update', {
-        id: STATUS_ITEM,
-        text: statusText(where, ok ? '✓' : '✗'),
-        tone,
-        tooltip: tooltip.slice(0, 200)
-      })
-    } catch {
-      // Desktop only; a browser client or a test host without it has no status bar.
-    }
+    return { text: statusText(where, ok ? '✓' : '✗'), tone, tooltip: tooltip.slice(0, 200) }
   }
 
   // `workspaceId` (dev requests; the panel never sends it) reads that workspace without
@@ -371,6 +387,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
     }
     if (clear) {
+      lastWriter.set(pickKey(workspace.id), ++writes) // a clear is a newer write too
       await orca.storage.delete(pickKey(workspace.id))
       return { applied: 'none', message: 'The pick for this workspace was cleared.', status: await after() }
     }
@@ -405,8 +422,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     // Takes a stored pick back. A failed delete is overwritten with a value storedPick never
     // accepts (not null, which is personal memory); only if that fails too does the slug stay,
     // and the reply says so. storedPick still refuses a slug that reveals a credential.
+    const write = ++writes
     const takeBack = async (): Promise<Picked> => {
+      // A newer request stored its own pick for this workspace meanwhile: that one stays.
+      if (lastWriter.get(key) !== write) {
+        return refuse('The Loom sign-in changed while the pick was saved; a newer pick for this workspace replaced it.')
+      }
       let gone = await orca.storage.delete(key).then(() => true, () => false)
+      if (!gone && lastWriter.get(key) !== write) {
+        return refuse('The Loom sign-in changed while the pick was saved; a newer pick for this workspace replaced it.')
+      }
       if (!gone) gone = await orca.storage.set(key, { revoked: true }).then(() => true, () => false)
       return refuse(
         gone
@@ -415,6 +440,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
     }
     // Stored only once it is checked, so a refused pick never reaches a later launch.
+    lastWriter.set(key, write)
     await orca.storage.set(key, { graph, account })
     // The sign-in can change while storage writes or while the reply's status is read: checked
     // after each, with no await between the last check and the reply. The reply never names the

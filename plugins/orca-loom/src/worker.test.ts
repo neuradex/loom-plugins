@@ -772,7 +772,7 @@ test('a token that rotates during storage.set leaves no pick and no slug in the 
   const store = new Map<string, unknown>()
   const { host } = setup({
     results: (dirs) => ({
-      'storage.get': ({ key }: { key: string }) => store.get(key) ?? null,
+      'storage.get': ({ key }: { key: string }) => ({ value: store.get(key) ?? null }),
       'storage.delete': ({ key }: { key: string }) => (store.delete(key), { ok: true }),
       'storage.set': ({ key, value }: { key: string; value: unknown }) => {
         rotate(dirs.home, { token: 'acme' })
@@ -795,7 +795,7 @@ test('a token that rotates during storage.set leaves no pick and no slug in the 
 function controlledStorage(on: { get?: () => void; set?: () => void; delete?: () => void }) {
   const store = new Map<string, unknown>()
   const results = {
-    'storage.get': ({ key }: { key: string }) => (on.get?.(), store.get(key) ?? null),
+    'storage.get': ({ key }: { key: string }) => (on.get?.(), { value: store.get(key) ?? null }),
     'storage.set': ({ key, value }: { key: string; value: unknown }) => (on.set?.(), store.set(key, value), { ok: true }),
     'storage.delete': ({ key }: { key: string }) => (on.delete?.(), store.delete(key), { ok: true })
   }
@@ -883,4 +883,85 @@ test('a delete that fails after the token rotates leaves no secret slug and no f
   const again = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
   assert.equal(again.applied, 'none')
   assert.ok(!again.message.includes('not kept'), 'a failed removal was reported as done')
+})
+
+// --- Review of 749ef07 ---
+
+test('a token that rotates while statusBar.update waits is not left in the status bar', async () => {
+  for (const change of [{ refreshToken: 'acme' }, { token: 'acme' }]) {
+    let home = ''
+    let armed = false
+    const env = setup({
+      loomYml: 'graph: acme\n',
+      results: () => ({
+        'statusBar.update': () => {
+          if (armed) {
+            armed = false
+            rotate(home, change)
+          }
+          return { ok: true }
+        }
+      })
+    })
+    home = env.home
+    worker = await mountWorker(main, { host: env.host })
+    await worker.request('loom.status', { refresh: true })
+    assert.equal((env.host.callsOf('statusBar.update').at(-1) as { text: string }).text, 'Loom: acme ✓')
+    armed = true
+    await worker.request('loom.status', {})
+    const bar = env.host.callsOf('statusBar.update').at(-1) as { text?: string; tooltip?: string; visible?: boolean }
+    assert.ok(!JSON.stringify(bar).toLowerCase().includes('acme'), `the status bar still shows ${JSON.stringify(bar)}`)
+    await worker.deactivate()
+    worker = undefined
+  }
+})
+
+test('an older pick request never removes a pick a newer request stored', async () => {
+  // Orca's mock host answers host calls in order, so the older request pauses in Loom's graph
+  // list (a fetch, not a host call): its reply's status refetches once the list is stale.
+  const realNow = Date.now
+  let release: (() => void) | null = null
+  let armFetch = false
+  const store = new Map<string, unknown>()
+  const env = setup({
+    results: () => ({
+      'storage.get': ({ key }: { key: string }) => ({ value: store.get(key) ?? null }),
+      'storage.set': ({ key, value }: { key: string; value: unknown }) => {
+        if (store.size === 0 && (value as { graph?: string }).graph === 'acme') {
+          Date.now = () => realNow() + 10 * 60_000
+          armFetch = true
+        }
+        store.set(key, value)
+        return { ok: true }
+      },
+      'storage.delete': ({ key }: { key: string }) => (store.delete(key), { ok: true })
+    })
+  })
+  const answer = fakeLoom()
+  globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+    if (armFetch) {
+      armFetch = false
+      await new Promise<void>((resolve) => (release = resolve))
+    }
+    return answer(...args)
+  }) as typeof fetch
+  try {
+    worker = await mountWorker(main, { host: env.host })
+    await worker.request('loom.status', { refresh: true })
+    const older = worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
+    for (let i = 0; i < 200 && !release; i++) await new Promise((r) => setTimeout(r, 5))
+    assert.ok(release, 'the older request never reached its status read')
+    // The access token rotates; the newer request picks and stores its graph.
+    rotate(env.home, { token: 'rotated-access-token-0001' })
+    const newer = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme-research' })
+    assert.equal(newer.applied, 'env')
+    ;(release as unknown as () => void)()
+    const old = await older
+    assert.equal(old.applied, 'none')
+    assert.equal((store.get('pick:wt-1') as { graph?: string } | undefined)?.graph, 'acme-research', 'the newer pick was removed')
+    Date.now = realNow
+    assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme-research' })
+  } finally {
+    Date.now = realNow
+  }
 })

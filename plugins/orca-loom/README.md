@@ -35,9 +35,11 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
   token and checked again on every answer, cached or not. A pick, and a launch's environment,
   are checked against the tokens once more after the last host call, so a token that rotates
   meanwhile never lets its slug be stored, echoed or injected. Every status is checked again
-  with the tokens read after its last await, before it is shown. A pick's reply never names the
+  with the tokens read after its last await, before it is shown; the status bar is checked
+  again after Orca applies each update and corrected (or hidden) if a token rotated meanwhile. A pick's reply never names the
   slug; a pick taken back is deleted, or overwritten if the delete fails, and the reply says
-  plainly when neither worked. An expired token is not refreshed here (only loom-memory
+  plainly when neither worked. A request takes back only the pick it wrote itself, never one a
+  newer request (or a clear) wrote after it. An expired token is not refreshed here (only loom-memory
   rotates it); the panel says it has expired.
 - **Graph pick** (setting `graphMode`):
   - `env` (default): an `agent.launch.before` hook starts new agents in that workspace with
