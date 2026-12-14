@@ -33,6 +33,9 @@ interface Turn {
 	 * 分からないのでそのミリ秒の最後 (同じミリ秒の中のプロンプトはどれも新しくない)、時刻が分からなければ
 	 * "" (時刻のあるどのプロンプトよりも古い)。 */
 	order: string | null;
+	/** 以前の版から移したターンのミリ秒の始め。ツール呼び出しはこれより前なら前のターンのもの
+	 * (同じミリ秒の中では前後が分からないので、持ち主から外さない)。 */
+	floor?: string;
 	/** このターンの想起の取得を始めたか (同じプロンプトの再送で二度取得しない)。 */
 	claimed?: boolean;
 	receipt?: string;
@@ -143,12 +146,13 @@ function migrate(scope: GrokScope, session: string): GrokLedger {
 		// Grok のトランスクリプトから、ユーザーの発言 (伏せ字も切り詰めも無い元の文) で照合する。どちらでも一致
 		// しなければ (トランスクリプトが読めないときも) promptId のあるターンとしてミリ秒の規則のまま。
 		// id の形 (64 桁の 16 進) では決めない: promptId がその形のこともある。
+		// 想起に失敗したターンには receipt が無いので、トランスクリプトだけで照合する。
 		const context = typeof saved?.context === "string" ? saved.context : undefined;
-		const fallback = context !== undefined && (turn === digest(JSON.stringify([session, null, context]))
-			|| userPrompts(scope, session).some((prompt) => turn === digest(JSON.stringify([session, null, prompt]))));
+		const fallback = (context !== undefined && turn === digest(JSON.stringify([session, null, context])))
+			|| userPrompts(scope, session).some((prompt) => turn === digest(JSON.stringify([session, null, prompt])));
 		const at = !fallback && typeof state.current === "object" && typeof state.current.promptAt === "number" && state.current.promptAt > 0 ? state.current.promptAt : undefined;
 		const order = at !== undefined ? msOrder(at, true) : ledger.turns[turn]?.order ?? "";
-		ledger.turns[turn] = { ...ledger.turns[turn], order, claimed: true };
+		ledger.turns[turn] = { ...ledger.turns[turn], order, claimed: true, ...(at !== undefined ? { floor: msOrder(at) } : {}) };
 		if (!best || order > best.order) best = { order, turn, state };
 	}
 	if (best) {
@@ -278,7 +282,8 @@ export function noteTool(scope: GrokScope, session: string, input: JsonRecord): 
 		if (scope.home.get<ToolOwner | null>(key, null)) return;
 		const current = ledger.current ? ledger.turns[ledger.current] : undefined;
 		const at = orderOf(input.timestamp);
-		const stale = at !== null && current?.order != null && at < current.order;
+		const since = current?.floor ?? current?.order;
+		const stale = at !== null && since != null && at < since;
 		scope.home.set(key, { turn: ledger.current && current && !current.ended && !stale ? ledger.current : "" });
 	});
 }

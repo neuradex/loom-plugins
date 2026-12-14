@@ -7,6 +7,7 @@ import { digest, validateConfig } from "../src/agent/config.js";
 import { actorOf, appendRecord, collect, shapeOf } from "../src/agent/collector.js";
 import { captureHook, currentTurn, handleHook, recallHook, RECALL_TIMEOUT_MESSAGE, sealsOpenReceipts, type GrokScope } from "../src/agent/hooks.js";
 import { isGrokHook } from "../src/agent/grok.js";
+import { openInquiry, readBoard } from "../src/agent/board.js";
 import { orderOf } from "../src/agent/grok-turns.js";
 
 // grok 2.0.21 の agent-transcripts/<id>/<id>.jsonl で実測した 4 種類の行の形 (本文は架空)。
@@ -597,7 +598,8 @@ describe("Grok turns: sub-millisecond legacy order, evicted owners and crash-win
 	it("1. does not give a migrated turn's card to a tool call stamped before its prompt", async () => {
 		const { a, on, withTranscript, tool } = graphs();
 		legacy(a, Date.parse(ORIGINAL));
-		const early = { tool_use_id: "early", timestamp: "2026-12-14T07:00:02.123000001+00:00" };
+		// 移したターンはミリ秒までしか分からないので、前のミリ秒の呼び出しは前のターンのもの。
+		const early = { tool_use_id: "early", timestamp: "2026-12-14T07:00:02.122999999+00:00" };
 		await on(a, withTranscript("PreToolUse", early));
 		expect(context(await on(a, withTranscript("PostToolUse", { ...early, tool_response: "ok" })))).toBeUndefined();
 		expect(context(await tool(a, "fresh"))).toContain("LEGACY CARD");
@@ -790,5 +792,55 @@ describe("Grok turns and the working board's current turn", () => {
 		expect(context(await tool("c"))).toContain(`Receipt: ${turn}`);
 		await handleHook(store, withTranscript("StopCancelled", { promptId: "p1", reason: "user_interrupt" }), card("x"));
 		expect(currentTurn(store, "grok-session")).toBeUndefined();
+	});
+});
+
+// 595a236 で見つかった穴の回帰テスト。どれも 595a236 では失敗する。
+describe("Grok turns: failed fallback recall, same-millisecond tools, and the board", () => {
+	it("1. treats a transcript-proven 7c1af89 fallback whose recall failed as no time", async () => {
+		const { a, b, on, grok, withTranscript, states } = graphs();
+		// 想起に失敗したターン: receipt は無く、預かりは失敗の 1 行だけ。プロンプトはトランスクリプトに残る。
+		const raw = "x".repeat(4001);
+		const turn = digest(JSON.stringify(["grok-session", null, raw]));
+		const transcript = join(a.home, "legacy-grok.jsonl");
+		writeFileSync(transcript, JSON.stringify({ role: "user", message: { content: [{ type: "text", text: raw }] } }) + "\n");
+		a.source("grok-session", transcript);
+		a.set("grokRecall:grok-session", { current: { turn, promptAt: Date.now() }, receipts: {},
+			pending: { turn, at: Date.now(), context: "OLD FAILURE NOTE" } });
+		const earlier = new Date(Date.now() - 1000).toISOString().replace("Z", "456789+00:00");
+		await on(b, grok("UserPromptSubmit", { prompt: "newer", promptId: "p3", timestamp: earlier }), card("NEWER"));
+		expect(states(b)).toEqual(["open"]);
+		await on(b, withTranscript("PreToolUse", { tool_use_id: "c", timestamp: undefined }));
+		const delivered = context(await on(b, withTranscript("PostToolUse", { tool_use_id: "c", tool_response: "ok", timestamp: undefined })));
+		expect(delivered).toContain("NEWER");
+		expect(delivered).not.toContain("OLD FAILURE NOTE");
+	});
+	it("2. gives a migrated turn's card to a later tool call in the same millisecond", async () => {
+		const { a, on, withTranscript } = graphs();
+		const original = "2026-12-14T07:00:02.123456789+00:00";
+		a.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,?,?)").run("legacy-receipt", "grok-session", "q", "[]");
+		a.set("grokRecall:grok-session", { current: { turn: "p2", promptAt: Date.parse(original) }, receipts: { p2: "legacy-receipt" },
+			pending: { turn: "p2", at: Date.now(), context: "LEGACY CARD Receipt: legacy-receipt" } });
+		const later = { tool_use_id: "later", timestamp: "2026-12-14T07:00:02.123999000+00:00" };
+		await on(a, withTranscript("PreToolUse", later));
+		expect(context(await on(a, withTranscript("PostToolUse", { ...later, tool_response: "ok" })))).toContain("LEGACY CARD");
+	});
+	for (const [event, extra] of [["StopCancelled", { reason: "user_interrupt" }], ["StopFailure", { error: "server_error" }]] as const) {
+		it(`3. closes the board when a named ${event} ends the turn`, async () => {
+			const { store, fetcher, grok, withTranscript, tool } = fixture();
+			await handleHook(store, grok("UserPromptSubmit", { prompt: "q", promptId: "p1" }), fetcher);
+			expect(readBoard(store.home, "grok-session").turn).toBe("open");
+			await handleHook(store, withTranscript(event, { promptId: "p1", ...extra }), fetcher);
+			expect(readBoard(store.home, "grok-session").turn).toBe("ended");
+			expect(context(await tool("c"))).toBeUndefined();
+		});
+	}
+	it("4. hands the open questions to the first tool even when recall is disabled", async () => {
+		const { store, fetcher, grok, tool, retrieves } = fixture();
+		(store.config as { recall: boolean }).recall = false;
+		openInquiry(store.home, "grok-session", "which module owns the cursor");
+		await handleHook(store, grok("UserPromptSubmit", { prompt: "q", promptId: "p1" }), fetcher);
+		expect(retrieves).toHaveLength(0);
+		expect(context(await tool("c"))).toContain("which module owns the cursor");
 	});
 });

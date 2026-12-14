@@ -35148,10 +35148,10 @@ function migrate(scope, session) {
     const receipt = typeof state.receipts?.[turn] === "string" ? state.receipts[turn] : void 0;
     const saved = receipt ? store.db.prepare("SELECT context FROM receipts WHERE id=?").get(receipt) : void 0;
     const context = typeof saved?.context === "string" ? saved.context : void 0;
-    const fallback = context !== void 0 && (turn === digest2(JSON.stringify([session, null, context])) || userPrompts(scope, session).some((prompt) => turn === digest2(JSON.stringify([session, null, prompt]))));
+    const fallback = context !== void 0 && turn === digest2(JSON.stringify([session, null, context])) || userPrompts(scope, session).some((prompt) => turn === digest2(JSON.stringify([session, null, prompt])));
     const at = !fallback && typeof state.current === "object" && typeof state.current.promptAt === "number" && state.current.promptAt > 0 ? state.current.promptAt : void 0;
     const order = at !== void 0 ? msOrder(at, true) : ledger.turns[turn]?.order ?? "";
-    ledger.turns[turn] = { ...ledger.turns[turn], order, claimed: true };
+    ledger.turns[turn] = { ...ledger.turns[turn], order, claimed: true, ...at !== void 0 ? { floor: msOrder(at) } : {} };
     if (!best || order > best.order) best = { order, turn, state };
   }
   if (best) {
@@ -35256,7 +35256,8 @@ function noteTool(scope, session, input) {
     if (scope.home.get(key, null)) return;
     const current = ledger.current ? ledger.turns[ledger.current] : void 0;
     const at = orderOf(input.timestamp);
-    const stale = at !== null && current?.order != null && at < current.order;
+    const since = current?.floor ?? current?.order;
+    const stale = at !== null && since != null && at < since;
     scope.home.set(key, { turn: ledger.current && current && !current.ended && !stale ? ledger.current : "" });
   });
 }
@@ -35516,6 +35517,14 @@ function boardHook(home, input, receipt) {
   }
   return void 0;
 }
+function endBoardTurn(home, session, receipt) {
+  const board = readBoard(home, session);
+  if (board.turn !== "open" || board.turnReceipt !== receipt) return;
+  try {
+    writeBoard(home, session, { ...board, turn: "ended" });
+  } catch {
+  }
+}
 function withBoard(output, board, event, receipt) {
   const block = board ? renderBoardBlock(board, { receipt }) : null;
   if (!block) return output;
@@ -35664,6 +35673,7 @@ function captureHook(store, input, receipt, scope = soleScope(store)) {
       const ended = endTurn(scope, session, input, how);
       if (ended) {
         closeReceipt(scope.stores, ended, how);
+        endBoardTurn(store.home, session, ended);
         for (const each of scope.stores) if (currentTurn(each, session) === ended) setTurn(each, session, void 0);
       }
     }
@@ -35700,6 +35710,10 @@ async function recallReply(store, input, fetcher, projectFile, captureError, tur
     };
   }
   if (event !== "UserPromptSubmit" || !store.config.recall || typeof input.prompt !== "string" || !input.prompt.trim() || grok && isGrokSubagent(input)) {
+    if (grok && event === "UserPromptSubmit" && !isGrokSubagent(input) && board) {
+      const block = withHeldBoard("", board, false);
+      if (block && claimRetrieval(scope, session, input)) holdRecall(scope, session, input, block);
+    }
     return captureError ? { systemMessage: captureError } : {};
   }
   if (grok && !claimRetrieval(scope, session, input)) return captureError ? { systemMessage: captureError } : {};
