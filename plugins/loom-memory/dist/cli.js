@@ -277,9 +277,9 @@ var require_directives = __commonJS({
         this.tags = Object.assign({}, _Directives.defaultTags, tags);
       }
       clone() {
-        const copy = new _Directives(this.yaml, this.tags);
-        copy.docStart = this.docStart;
-        return copy;
+        const copy2 = new _Directives(this.yaml, this.tags);
+        copy2.docStart = this.docStart;
+        return copy2;
       }
       /**
        * During parsing, get a Directives instance for the current document and
@@ -588,10 +588,10 @@ var require_Node = __commonJS({
       }
       /** Create a copy of this node.  */
       clone() {
-        const copy = Object.create(Object.getPrototypeOf(this), Object.getOwnPropertyDescriptors(this));
+        const copy2 = Object.create(Object.getPrototypeOf(this), Object.getOwnPropertyDescriptors(this));
         if (this.range)
-          copy.range = this.range.slice();
-        return copy;
+          copy2.range = this.range.slice();
+        return copy2;
       }
       /** A plain JavaScript representation of this node. */
       toJS(doc, { mapAsMap, maxAliasCount, onAnchor, reviver } = {}) {
@@ -885,13 +885,13 @@ var require_Collection = __commonJS({
        * @param schema - If defined, overwrites the original's schema
        */
       clone(schema2) {
-        const copy = Object.create(Object.getPrototypeOf(this), Object.getOwnPropertyDescriptors(this));
+        const copy2 = Object.create(Object.getPrototypeOf(this), Object.getOwnPropertyDescriptors(this));
         if (schema2)
-          copy.schema = schema2;
-        copy.items = copy.items.map((it) => identity.isNode(it) || identity.isPair(it) ? it.clone(schema2) : it);
+          copy2.schema = schema2;
+        copy2.items = copy2.items.map((it) => identity.isNode(it) || identity.isPair(it) ? it.clone(schema2) : it);
         if (this.range)
-          copy.range = this.range.slice();
-        return copy;
+          copy2.range = this.range.slice();
+        return copy2;
       }
       /**
        * Adds a value to the collection. For `!!map` and `!!omap` the value must
@@ -1186,8 +1186,8 @@ var require_stringifyString = __commonJS({
             case "u":
               {
                 str += json2.slice(start, i);
-                const code = json2.substr(i + 2, 4);
-                switch (code) {
+                const code2 = json2.substr(i + 2, 4);
+                switch (code2) {
                   case "0000":
                     str += "\\0";
                     break;
@@ -1213,8 +1213,8 @@ var require_stringifyString = __commonJS({
                     str += "\\P";
                     break;
                   default:
-                    if (code.substr(0, 2) === "00")
-                      str += "\\x" + code.substr(2);
+                    if (code2.substr(0, 2) === "00")
+                      str += "\\x" + code2.substr(2);
                     else
                       str += json2.substr(i, 6);
                 }
@@ -3310,9 +3310,9 @@ var require_Schema = __commonJS({
         this.sortMapEntries = typeof sortMapEntries === "function" ? sortMapEntries : sortMapEntries === true ? sortMapEntriesByKey : null;
       }
       clone() {
-        const copy = Object.create(_Schema.prototype, Object.getOwnPropertyDescriptors(this));
-        copy.tags = this.tags.slice();
-        return copy;
+        const copy2 = Object.create(_Schema.prototype, Object.getOwnPropertyDescriptors(this));
+        copy2.tags = this.tags.slice();
+        return copy2;
       }
     };
     exports.Schema = Schema;
@@ -3455,21 +3455,21 @@ var require_Document = __commonJS({
        * Custom Node values that inherit from `Object` still refer to their original instances.
        */
       clone() {
-        const copy = Object.create(_Document.prototype, {
+        const copy2 = Object.create(_Document.prototype, {
           [identity.NODE_TYPE]: { value: identity.DOC }
         });
-        copy.commentBefore = this.commentBefore;
-        copy.comment = this.comment;
-        copy.errors = this.errors.slice();
-        copy.warnings = this.warnings.slice();
-        copy.options = Object.assign({}, this.options);
+        copy2.commentBefore = this.commentBefore;
+        copy2.comment = this.comment;
+        copy2.errors = this.errors.slice();
+        copy2.warnings = this.warnings.slice();
+        copy2.options = Object.assign({}, this.options);
         if (this.directives)
-          copy.directives = this.directives.clone();
-        copy.schema = this.schema.clone();
-        copy.contents = identity.isNode(this.contents) ? this.contents.clone(copy.schema) : this.contents;
+          copy2.directives = this.directives.clone();
+        copy2.schema = this.schema.clone();
+        copy2.contents = identity.isNode(this.contents) ? this.contents.clone(copy2.schema) : this.contents;
         if (this.range)
-          copy.range = this.range.slice();
-        return copy;
+          copy2.range = this.range.slice();
+        return copy2;
       }
       /** Adds a value to the document. */
       add(value2) {
@@ -3713,22 +3713,22 @@ var require_errors = __commonJS({
   "node_modules/yaml/dist/errors.js"(exports) {
     "use strict";
     var YAMLError = class extends Error {
-      constructor(name, pos, code, message2) {
+      constructor(name, pos, code2, message2) {
         super();
         this.name = name;
-        this.code = code;
+        this.code = code2;
         this.message = message2;
         this.pos = pos;
       }
     };
     var YAMLParseError = class extends YAMLError {
-      constructor(pos, code, message2) {
-        super("YAMLParseError", pos, code, message2);
+      constructor(pos, code2, message2) {
+        super("YAMLParseError", pos, code2, message2);
       }
     };
     var YAMLWarning = class extends YAMLError {
-      constructor(pos, code, message2) {
-        super("YAMLWarning", pos, code, message2);
+      constructor(pos, code2, message2) {
+        super("YAMLWarning", pos, code2, message2);
       }
     };
     var prettifyError2 = (src, lc) => (error51) => {
@@ -4637,7 +4637,7 @@ var require_resolve_flow_scalar = __commonJS({
       const { offset, type, source, end } = scalar;
       let _type;
       let value2;
-      const _onError = (rel, code, msg) => onError(offset + rel, code, msg);
+      const _onError = (rel, code2, msg) => onError(offset + rel, code2, msg);
       switch (type) {
         case "scalar":
           _type = Scalar.Scalar.PLAIN;
@@ -4835,9 +4835,9 @@ var require_resolve_flow_scalar = __commonJS({
     function parseCharCode(source, offset, length, onError) {
       const cc = source.substr(offset, length);
       const ok = cc.length === length && /^[0-9a-fA-F]+$/.test(cc);
-      const code = ok ? parseInt(cc, 16) : NaN;
+      const code2 = ok ? parseInt(cc, 16) : NaN;
       try {
-        return String.fromCodePoint(code);
+        return String.fromCodePoint(code2);
       } catch {
         const raw = source.substr(offset - 2, length + 2);
         onError(offset - 2, "BAD_DQ_ESCAPE", `Invalid escape sequence ${raw}`);
@@ -5159,12 +5159,12 @@ var require_composer = __commonJS({
         this.prelude = [];
         this.errors = [];
         this.warnings = [];
-        this.onError = (source, code, message2, warning) => {
+        this.onError = (source, code2, message2, warning) => {
           const pos = getErrorPos(source);
           if (warning)
-            this.warnings.push(new errors.YAMLWarning(pos, code, message2));
+            this.warnings.push(new errors.YAMLWarning(pos, code2, message2));
           else
-            this.errors.push(new errors.YAMLParseError(pos, code, message2));
+            this.errors.push(new errors.YAMLParseError(pos, code2, message2));
         };
         this.directives = new directives.Directives({ version: options.version || "1.2" });
         this.options = options;
@@ -5326,12 +5326,12 @@ var require_cst_scalar = __commonJS({
     var stringifyString = require_stringifyString();
     function resolveAsScalar(token, strict = true, onError) {
       if (token) {
-        const _onError = (pos, code, message2) => {
+        const _onError = (pos, code2, message2) => {
           const offset = typeof pos === "number" ? pos : Array.isArray(pos) ? pos[0] : pos.offset;
           if (onError)
-            onError(offset, code, message2);
+            onError(offset, code2, message2);
           else
-            throw new errors.YAMLParseError([offset, offset + 1], code, message2);
+            throw new errors.YAMLParseError([offset, offset + 1], code2, message2);
         };
         switch (token.type) {
           case "scalar":
@@ -7398,9 +7398,9 @@ var require_code = __commonJS({
     };
     exports.Name = Name;
     var _Code = class extends _CodeOrName {
-      constructor(code) {
+      constructor(code2) {
         super();
-        this._items = typeof code === "string" ? [code] : code;
+        this._items = typeof code2 === "string" ? [code2] : code2;
       }
       toString() {
         return this.str;
@@ -7427,13 +7427,13 @@ var require_code = __commonJS({
     exports._Code = _Code;
     exports.nil = new _Code("");
     function _(strs, ...args) {
-      const code = [strs[0]];
+      const code2 = [strs[0]];
       let i = 0;
       while (i < args.length) {
-        addCodeArg(code, args[i]);
-        code.push(strs[++i]);
+        addCodeArg(code2, args[i]);
+        code2.push(strs[++i]);
       }
-      return new _Code(code);
+      return new _Code(code2);
     }
     exports._ = _;
     var plus = new _Code("+");
@@ -7449,13 +7449,13 @@ var require_code = __commonJS({
       return new _Code(expr);
     }
     exports.str = str;
-    function addCodeArg(code, arg) {
+    function addCodeArg(code2, arg) {
       if (arg instanceof _Code)
-        code.push(...arg._items);
+        code2.push(...arg._items);
       else if (arg instanceof Name)
-        code.push(arg);
+        code2.push(arg);
       else
-        code.push(interpolate(arg));
+        code2.push(interpolate(arg));
     }
     exports.addCodeArg = addCodeArg;
     function optimize(expr) {
@@ -7639,7 +7639,7 @@ var require_scope = __commonJS({
         }, usedValues, getCode);
       }
       _reduceValues(values, valueCode, usedValues = {}, getCode) {
-        let code = code_1.nil;
+        let code2 = code_1.nil;
         for (const prefix in values) {
           const vs = values[prefix];
           if (!vs)
@@ -7652,16 +7652,16 @@ var require_scope = __commonJS({
             let c = valueCode(name);
             if (c) {
               const def = this.opts.es5 ? exports.varKinds.var : exports.varKinds.const;
-              code = (0, code_1._)`${code}${def} ${name} = ${c};${this.opts._n}`;
+              code2 = (0, code_1._)`${code2}${def} ${name} = ${c};${this.opts._n}`;
             } else if (c = getCode === null || getCode === void 0 ? void 0 : getCode(name)) {
-              code = (0, code_1._)`${code}${c}${this.opts._n}`;
+              code2 = (0, code_1._)`${code2}${c}${this.opts._n}`;
             } else {
               throw new ValueError(name);
             }
             nameSet.set(name, UsedValueState.Completed);
           });
         }
-        return code;
+        return code2;
       }
     };
     exports.ValueScope = ValueScope;
@@ -7746,11 +7746,11 @@ var require_codegen = __commonJS({
         const rhs = this.rhs === void 0 ? "" : ` = ${this.rhs}`;
         return `${varKind} ${this.name}${rhs};` + _n;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants3) {
         if (!names[this.name.str])
           return;
         if (this.rhs)
-          this.rhs = optimizeExpr(this.rhs, names, constants);
+          this.rhs = optimizeExpr(this.rhs, names, constants3);
         return this;
       }
       get names() {
@@ -7767,10 +7767,10 @@ var require_codegen = __commonJS({
       render({ _n }) {
         return `${this.lhs} = ${this.rhs};` + _n;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants3) {
         if (this.lhs instanceof code_1.Name && !names[this.lhs.str] && !this.sideEffects)
           return;
-        this.rhs = optimizeExpr(this.rhs, names, constants);
+        this.rhs = optimizeExpr(this.rhs, names, constants3);
         return this;
       }
       get names() {
@@ -7821,9 +7821,9 @@ var require_codegen = __commonJS({
       }
     };
     var AnyCode = class extends Node {
-      constructor(code) {
+      constructor(code2) {
         super();
-        this.code = code;
+        this.code = code2;
       }
       render({ _n }) {
         return `${this.code};` + _n;
@@ -7831,8 +7831,8 @@ var require_codegen = __commonJS({
       optimizeNodes() {
         return `${this.code}` ? this : void 0;
       }
-      optimizeNames(names, constants) {
-        this.code = optimizeExpr(this.code, names, constants);
+      optimizeNames(names, constants3) {
+        this.code = optimizeExpr(this.code, names, constants3);
         return this;
       }
       get names() {
@@ -7845,7 +7845,7 @@ var require_codegen = __commonJS({
         this.nodes = nodes;
       }
       render(opts) {
-        return this.nodes.reduce((code, n) => code + n.render(opts), "");
+        return this.nodes.reduce((code2, n) => code2 + n.render(opts), "");
       }
       optimizeNodes() {
         const { nodes } = this;
@@ -7861,12 +7861,12 @@ var require_codegen = __commonJS({
         }
         return nodes.length > 0 ? this : void 0;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants3) {
         const { nodes } = this;
         let i = nodes.length;
         while (i--) {
           const n = nodes[i];
-          if (n.optimizeNames(names, constants))
+          if (n.optimizeNames(names, constants3))
             continue;
           subtractNames(names, n.names);
           nodes.splice(i, 1);
@@ -7893,10 +7893,10 @@ var require_codegen = __commonJS({
         this.condition = condition;
       }
       render(opts) {
-        let code = `if(${this.condition})` + super.render(opts);
+        let code2 = `if(${this.condition})` + super.render(opts);
         if (this.else)
-          code += "else " + this.else.render(opts);
-        return code;
+          code2 += "else " + this.else.render(opts);
+        return code2;
       }
       optimizeNodes() {
         super.optimizeNodes();
@@ -7919,12 +7919,12 @@ var require_codegen = __commonJS({
           return void 0;
         return this;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants3) {
         var _a3;
-        this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants);
-        if (!(super.optimizeNames(names, constants) || this.else))
+        this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants3);
+        if (!(super.optimizeNames(names, constants3) || this.else))
           return;
-        this.condition = optimizeExpr(this.condition, names, constants);
+        this.condition = optimizeExpr(this.condition, names, constants3);
         return this;
       }
       get names() {
@@ -7947,10 +7947,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.iteration})` + super.render(opts);
       }
-      optimizeNames(names, constants) {
-        if (!super.optimizeNames(names, constants))
+      optimizeNames(names, constants3) {
+        if (!super.optimizeNames(names, constants3))
           return;
-        this.iteration = optimizeExpr(this.iteration, names, constants);
+        this.iteration = optimizeExpr(this.iteration, names, constants3);
         return this;
       }
       get names() {
@@ -7986,10 +7986,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.varKind} ${this.name} ${this.loop} ${this.iterable})` + super.render(opts);
       }
-      optimizeNames(names, constants) {
-        if (!super.optimizeNames(names, constants))
+      optimizeNames(names, constants3) {
+        if (!super.optimizeNames(names, constants3))
           return;
-        this.iterable = optimizeExpr(this.iterable, names, constants);
+        this.iterable = optimizeExpr(this.iterable, names, constants3);
         return this;
       }
       get names() {
@@ -8017,12 +8017,12 @@ var require_codegen = __commonJS({
     Return.kind = "return";
     var Try = class extends BlockNode {
       render(opts) {
-        let code = "try" + super.render(opts);
+        let code2 = "try" + super.render(opts);
         if (this.catch)
-          code += this.catch.render(opts);
+          code2 += this.catch.render(opts);
         if (this.finally)
-          code += this.finally.render(opts);
-        return code;
+          code2 += this.finally.render(opts);
+        return code2;
       }
       optimizeNodes() {
         var _a3, _b;
@@ -8031,11 +8031,11 @@ var require_codegen = __commonJS({
         (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNodes();
         return this;
       }
-      optimizeNames(names, constants) {
+      optimizeNames(names, constants3) {
         var _a3, _b;
-        super.optimizeNames(names, constants);
-        (_a3 = this.catch) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants);
-        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names, constants);
+        super.optimizeNames(names, constants3);
+        (_a3 = this.catch) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants3);
+        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names, constants3);
         return this;
       }
       get names() {
@@ -8139,18 +8139,18 @@ var require_codegen = __commonJS({
       }
       // returns code for object literal for the passed argument list of key-value pairs
       object(...keyValues) {
-        const code = ["{"];
+        const code2 = ["{"];
         for (const [key, value2] of keyValues) {
-          if (code.length > 1)
-            code.push(",");
-          code.push(key);
+          if (code2.length > 1)
+            code2.push(",");
+          code2.push(key);
           if (key !== value2 || this.opts.es5) {
-            code.push(":");
-            (0, code_1.addCodeArg)(code, value2);
+            code2.push(":");
+            (0, code_1.addCodeArg)(code2, value2);
           }
         }
-        code.push("}");
-        return new code_1._Code(code);
+        code2.push("}");
+        return new code_1._Code(code2);
       }
       // `if` clause (or statement if `thenBody` and, optionally, `elseBody` are passed)
       if(condition, thenBody, elseBody) {
@@ -8336,7 +8336,7 @@ var require_codegen = __commonJS({
     function addExprNames(names, from) {
       return from instanceof code_1._CodeOrName ? addNames(names, from.names) : names;
     }
-    function optimizeExpr(expr, names, constants) {
+    function optimizeExpr(expr, names, constants3) {
       if (expr instanceof code_1.Name)
         return replaceName(expr);
       if (!canOptimize(expr))
@@ -8351,14 +8351,14 @@ var require_codegen = __commonJS({
         return items;
       }, []));
       function replaceName(n) {
-        const c = constants[n.str];
+        const c = constants3[n.str];
         if (c === void 0 || names[n.str] !== 1)
           return n;
         delete names[n.str];
         return c;
       }
       function canOptimize(e) {
-        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants[c.str] !== void 0);
+        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants3[c.str] !== void 0);
       }
     }
     function subtractNames(names, from) {
@@ -10469,22 +10469,22 @@ var require_utils = __commonJS({
     }
     function stringArrayToHexStripped(input) {
       let acc = "";
-      let code = 0;
+      let code2 = 0;
       let i = 0;
       for (i = 0; i < input.length; i++) {
-        code = input[i].charCodeAt(0);
-        if (code === 48) {
+        code2 = input[i].charCodeAt(0);
+        if (code2 === 48) {
           continue;
         }
-        if (!(code >= 48 && code <= 57 || code >= 65 && code <= 70 || code >= 97 && code <= 102)) {
+        if (!(code2 >= 48 && code2 <= 57 || code2 >= 65 && code2 <= 70 || code2 >= 97 && code2 <= 102)) {
           return "";
         }
         acc += input[i];
         break;
       }
       for (i += 1; i < input.length; i++) {
-        code = input[i].charCodeAt(0);
-        if (!(code >= 48 && code <= 57 || code >= 65 && code <= 70 || code >= 97 && code <= 102)) {
+        code2 = input[i].charCodeAt(0);
+        if (!(code2 >= 48 && code2 <= 57 || code2 >= 65 && code2 <= 70 || code2 >= 97 && code2 <= 102)) {
           return "";
         }
         acc += input[i];
@@ -10726,15 +10726,15 @@ var require_utils = __commonJS({
         if (isPathCharacter(ch)) {
           output += ch;
         } else {
-          const code = input.charCodeAt(i);
-          if (code < 128) {
-            output += isEscapeSafe(code) ? ch : BYTE_HEX[code];
-          } else if (code < 55296 || code > 57343) {
-            output += percentEncodeNonAscii(code);
-          } else if (code <= 56319 && i + 1 < input.length) {
+          const code2 = input.charCodeAt(i);
+          if (code2 < 128) {
+            output += isEscapeSafe(code2) ? ch : BYTE_HEX[code2];
+          } else if (code2 < 55296 || code2 > 57343) {
+            output += percentEncodeNonAscii(code2);
+          } else if (code2 <= 56319 && i + 1 < input.length) {
             const low = input.charCodeAt(i + 1);
             if (low >= 56320 && low <= 57343) {
-              output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
+              output += percentEncodeNonAscii(65536 + (code2 - 55296 << 10) + (low - 56320));
               i++;
             } else {
               output += percentEncodeNonAscii(65533);
@@ -10765,15 +10765,15 @@ var require_utils = __commonJS({
         if (isPathCharacter(ch) && (ch !== ":" || !firstSegment)) {
           output += ch;
         } else {
-          const code = input.charCodeAt(i);
-          if (code < 128) {
-            output += BYTE_HEX[code];
-          } else if (code < 55296 || code > 57343) {
-            output += percentEncodeNonAscii(code);
-          } else if (code <= 56319 && i + 1 < input.length) {
+          const code2 = input.charCodeAt(i);
+          if (code2 < 128) {
+            output += BYTE_HEX[code2];
+          } else if (code2 < 55296 || code2 > 57343) {
+            output += percentEncodeNonAscii(code2);
+          } else if (code2 <= 56319 && i + 1 < input.length) {
             const low = input.charCodeAt(i + 1);
             if (low >= 56320 && low <= 57343) {
-              output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
+              output += percentEncodeNonAscii(65536 + (code2 - 55296 << 10) + (low - 56320));
               i++;
             } else {
               output += percentEncodeNonAscii(65533);
@@ -10800,15 +10800,15 @@ var require_utils = __commonJS({
         if (isAllowed(ch)) {
           output += ch;
         } else {
-          const code = input.charCodeAt(i);
-          if (code < 128) {
-            output += BYTE_HEX[code];
-          } else if (code < 55296 || code > 57343) {
-            output += percentEncodeNonAscii(code);
-          } else if (code <= 56319 && i + 1 < input.length) {
+          const code2 = input.charCodeAt(i);
+          if (code2 < 128) {
+            output += BYTE_HEX[code2];
+          } else if (code2 < 55296 || code2 > 57343) {
+            output += percentEncodeNonAscii(code2);
+          } else if (code2 <= 56319 && i + 1 < input.length) {
             const low = input.charCodeAt(i + 1);
             if (low >= 56320 && low <= 57343) {
-              output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
+              output += percentEncodeNonAscii(65536 + (code2 - 55296 << 10) + (low - 56320));
               i++;
             } else {
               output += percentEncodeNonAscii(65533);
@@ -10853,15 +10853,15 @@ var require_utils = __commonJS({
         if (isQueryFragmentCharacter(ch)) {
           output += ch;
         } else {
-          const code = input.charCodeAt(i);
-          if (code < 128) {
-            output += isEscapeSafe(code) ? ch : BYTE_HEX[code];
-          } else if (code < 55296 || code > 57343) {
-            output += percentEncodeNonAscii(code);
-          } else if (code <= 56319 && i + 1 < input.length) {
+          const code2 = input.charCodeAt(i);
+          if (code2 < 128) {
+            output += isEscapeSafe(code2) ? ch : BYTE_HEX[code2];
+          } else if (code2 < 55296 || code2 > 57343) {
+            output += percentEncodeNonAscii(code2);
+          } else if (code2 <= 56319 && i + 1 < input.length) {
             const low = input.charCodeAt(i + 1);
             if (low >= 56320 && low <= 57343) {
-              output += percentEncodeNonAscii(65536 + (code - 55296 << 10) + (low - 56320));
+              output += percentEncodeNonAscii(65536 + (code2 - 55296 << 10) + (low - 56320));
               i++;
             } else {
               output += percentEncodeNonAscii(65533);
@@ -13794,8 +13794,8 @@ var require_format = __commonJS({
             }
           }
           function getFormat(fmtDef) {
-            const code = fmtDef instanceof RegExp ? (0, codegen_1.regexpCode)(fmtDef) : opts.code.formats ? (0, codegen_1._)`${opts.code.formats}${(0, codegen_1.getProperty)(schema2)}` : void 0;
-            const fmt = gen.scopeValue("formats", { key: schema2, ref: fmtDef, code });
+            const code2 = fmtDef instanceof RegExp ? (0, codegen_1.regexpCode)(fmtDef) : opts.code.formats ? (0, codegen_1._)`${opts.code.formats}${(0, codegen_1.getProperty)(schema2)}` : void 0;
+            const fmt = gen.scopeValue("formats", { key: schema2, ref: fmtDef, code: code2 });
             if (typeof fmtDef == "object" && !(fmtDef instanceof RegExp)) {
               return [fmtDef.type || "string", fmtDef.validate, (0, codegen_1._)`${fmt}.validate`];
             }
@@ -15033,8 +15033,10 @@ var require_cross_spawn = __commonJS({
 });
 
 // plugins/loom-memory/src/agent/auth.ts
-import { mkdir as mkdir2, readFile as readFile2, rm as rm2, stat } from "node:fs/promises";
-import { join as join2 } from "node:path";
+import { access, lstat, mkdir as mkdir2, open, readFile as readFile2, realpath, rename as rename2, rm as rm2, stat, writeFile as writeFile2 } from "node:fs/promises";
+import { chmodSync, constants } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { dirname, join as join2 } from "node:path";
 import { randomBytes } from "node:crypto";
 
 // node_modules/jose/dist/webapi/lib/buffer_utils.js
@@ -15073,11 +15075,11 @@ function uint32be(value2) {
 function encode(string4) {
   const bytes = new Uint8Array(string4.length);
   for (let i = 0; i < string4.length; i++) {
-    const code = string4.charCodeAt(i);
-    if (code > 127) {
+    const code2 = string4.charCodeAt(i);
+    if (code2 > 127) {
       throw new TypeError("non-ASCII string encountered in encode()");
     }
-    bytes[i] = code;
+    bytes[i] = code2;
   }
   return bytes;
 }
@@ -31310,30 +31312,338 @@ function credentialKey(config2) {
 
 // plugins/loom-memory/src/agent/auth.ts
 var API_URL = "https://api.neuradex.ai";
+var AuthBusyError = class extends Error {
+  name = "AuthBusyError";
+  constructor() {
+    super("Loom authentication is busy; retry shortly.");
+  }
+};
+var AuthLockFaultError = class extends Error {
+  name = "AuthLockFaultError";
+  constructor(path) {
+    super(`Loom's authentication lock (${path}) is not a lock directory this plugin can use; remove it.`);
+  }
+};
+var AuthLockReleaseError = class extends Error {
+  /** `next` says what the next waiter meets: `immediate` when it acts on this lock at once
+   * (the marker exists and names this holder, or auth.lock is not a directory at all), and
+   * `movable` false when the rename it then makes fails the same way (a fault, or a data
+   * directory this process cannot write). `unverified` says why that rename could not be
+   * checked (a sticky data directory of another user, or a trial rename that failed for
+   * another reason than a denial): no takeover is promised then. `unmarked` says why no
+   * marker could be made. `leftover` names a trial directory that checking the rename left
+   * behind because it could not be removed (it is not auth.lock; nothing waits on it). */
+  constructor(marked, result = void 0, reason2 = "busy", guard = "auth.guard", next = {}) {
+    const lock = lockPath(guard);
+    const stuck = `sign-in and token refresh stay unavailable until ${lock} is removed.`;
+    super(`Loom's authentication lock could not be released (${reason2 === "busy" ? "another process held its guard busy" : reason2 === "guard" ? `its guard, ${guard}, could not be opened` : reason2 === "fault" ? `${lock} is not a lock directory, or could not be moved aside` : "it could not be checked"})${marked ? `; it is marked released, so the next attempt takes it over at once, unless a rule refuses renaming ${lock} by its name (a security policy on that path): that was not verified, since it cannot be seen without renaming the lock, and the trial rename used another name. Retry shortly.` : reason2 === "guard" ? `; sign-in and token refresh stay unavailable until ${guard} is a file the current user can open, or is removed.` : next.movable === false ? `${next.unmarked && !next.immediate ? `; it could not be marked released (${next.unmarked})` : ""}; the next attempt has to move it aside${reason2 === "fault" ? " too" : ", which the data directory does not allow,"} and ${next.immediate ? "fails the same way immediately" : "waits for it as for a held lock until this process exits or the lock is 30 s old, then fails the same way"}, so ${stuck}` : next.unverified ? `${next.unmarked && !next.immediate ? `; it could not be marked released (${next.unmarked})` : ""}; whether the next attempt can move it aside could not be checked (${next.unverified}), so no takeover is promised: the next attempt ${next.immediate ? "tries it at once" : "waits for it as for a held lock until this process exits or the lock is 30 s old"}, and if that move is refused, ${stuck}` : `${next.unmarked ? `; it could not be marked released (${next.unmarked})` : ""}; the next attempt waits for it as for a held lock until this process exits or the lock is 30 s old, so retry after that.`}` + (next.leftover ? ` A trial directory made to check that, ${next.leftover}, could not be removed; remove it.` : ""));
+    this.marked = marked;
+    this.result = result;
+    this.reason = reason2;
+    this.guard = guard;
+    this.next = next;
+  }
+  marked;
+  result;
+  reason;
+  guard;
+  next;
+  name = "AuthLockReleaseError";
+};
+var lockPath = (guard) => join2(dirname(guard), "auth.lock");
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error51) {
+    return error51.code !== "ESRCH";
+  }
+}
+var code = (error51) => error51.code;
+async function guarded(home, fn, waitMs) {
+  const file2 = join2(home, "auth.guard");
+  let db;
+  try {
+    db = new DatabaseSync(file2);
+    db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY");
+    chmodSync(file2, 384);
+  } catch {
+    try {
+      db?.close();
+    } catch {
+    }
+    throw new AuthLockFaultError(file2);
+  }
+  try {
+    const until = Date.now() + waitMs;
+    for (; ; ) {
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        break;
+      } catch (error51) {
+        if ((error51.errcode ?? 0) % 256 !== 5) throw new AuthLockFaultError(file2);
+        if (Date.now() >= until) return GUARD_BUSY;
+        await new Promise((resolve3) => setTimeout(resolve3, 5));
+      }
+    }
+    try {
+      return await fn();
+    } finally {
+      db.exec("ROLLBACK");
+    }
+  } finally {
+    db.close();
+  }
+}
+var GUARD_BUSY = /* @__PURE__ */ Symbol("busy");
+async function evictIfStale(home, path) {
+  try {
+    if (!(await lstat(path)).isDirectory()) throw new AuthLockFaultError(path);
+  } catch (error51) {
+    if (error51 instanceof AuthLockFaultError) throw error51;
+    if (code(error51) === "ENOENT") return true;
+    throw new AuthLockFaultError(path);
+  }
+  const result = await guarded(home, async () => {
+    let info;
+    try {
+      info = await lstat(path);
+    } catch (error51) {
+      if (code(error51) === "ENOENT") return true;
+      throw new AuthLockFaultError(path);
+    }
+    if (!info.isDirectory()) throw new AuthLockFaultError(path);
+    const pid = Number(await readFile2(join2(path, "pid"), "utf8").catch(() => ""));
+    const dead = Number.isInteger(pid) && pid > 0 && !alive(pid);
+    if (!dead && !await released(path) && Date.now() - info.mtimeMs <= 3e4) return false;
+    const again = await lstat(path).catch(() => void 0);
+    if (!again || again.ino !== info.ino) return true;
+    const tomb = `${path}.${randomBytes(8).toString("hex")}.evicted`;
+    try {
+      await rename2(path, tomb);
+    } catch (error51) {
+      if (code(error51) === "ENOENT") return true;
+      throw new AuthLockFaultError(path);
+    }
+    await rm2(tomb, { recursive: true, force: true }).catch(() => {
+    });
+    return true;
+  }, 0);
+  return result === GUARD_BUSY ? false : result;
+}
+var OWNER = /^[0-9a-f]{32}$/;
+var marker = (path, owner) => join2(path, `released.${owner}`);
+async function released(path) {
+  const owner = await readFile2(join2(path, "owner"), "utf8").catch(() => void 0);
+  if (owner === void 0 || !OWNER.test(owner)) return false;
+  return lstat(marker(path, owner)).then((info) => info.isFile(), () => false);
+}
+var LOCK_SLACK_MS = 20;
+var RELEASE_WAIT_MS = 2e3;
 async function authLock(home, fn, waitMs = 1e4) {
+  const deadline = Date.now() + waitMs;
   await mkdir2(home, { recursive: true, mode: 448 });
   const path = join2(home, "auth.lock");
-  const deadline = Date.now() + waitMs;
-  while (true) {
+  for (; ; ) {
+    if (Date.now() >= deadline) throw new AuthBusyError();
     try {
       await mkdir2(path, { mode: 448 });
       break;
     } catch (error51) {
-      if (error51.code !== "EEXIST") throw error51;
-      const age = await stat(path).then((s) => Date.now() - s.mtimeMs).catch(() => 0);
-      if (age > 3e4) {
-        await rm2(path, { recursive: true, force: true });
-        continue;
-      }
-      if (Date.now() >= deadline) throw new Error("Loom authentication is busy; retry shortly.");
-      await new Promise((resolve3) => setTimeout(resolve3, 50));
+      if (code(error51) !== "EEXIST") throw error51;
+      if (await evictIfStale(home, path)) continue;
+      const left = deadline - Date.now() - LOCK_SLACK_MS;
+      if (left <= 0) throw new AuthBusyError();
+      await new Promise((resolve3) => setTimeout(resolve3, Math.min(50, left)));
     }
   }
+  const mine = await lstat(path).then((info) => info.ino, () => void 0);
+  const owner = randomBytes(16).toString("hex");
+  const published = await writeFile2(join2(path, "pid"), String(process.pid)).then(() => writeFile2(join2(path, "owner"), owner)).then(() => true, () => false);
+  let result;
   try {
-    return await fn();
-  } finally {
-    await rm2(path, { recursive: true, force: true });
+    if (Date.now() >= deadline) throw new AuthBusyError();
+    result = await fn();
+  } catch (error51) {
+    await release2().catch(() => {
+    });
+    throw error51;
   }
+  await release2(result);
+  return result;
+  async function release2(result2) {
+    let entered = false, settled = false, busy2 = false, fault = false, foreign = false;
+    try {
+      const done = await guarded(home, async () => {
+        entered = true;
+        const info = await lstat(path).catch((error51) => {
+          if (code(error51) === "ENOENT") return void 0;
+          throw error51;
+        });
+        if (!info || info.isDirectory() && mine !== void 0 && info.ino !== mine) {
+          settled = true;
+          return;
+        }
+        if (!info.isDirectory()) {
+          fault = foreign = true;
+          throw new AuthLockFaultError(path);
+        }
+        if (published) {
+          const current = await readFile2(join2(path, "owner"), "utf8").catch((error51) => {
+            if (code(error51) === "ENOENT") return void 0;
+            throw error51;
+          });
+          if (current === void 0) {
+            if (mine === void 0) {
+              settled = true;
+              return;
+            }
+            await writeFile2(join2(path, "owner"), owner, { flag: "wx", mode: 384 }).catch((error51) => {
+              if (code(error51) !== "EEXIST") throw error51;
+            });
+            if (await readFile2(join2(path, "owner"), "utf8") !== owner) {
+              settled = true;
+              return;
+            }
+            throw new Error("The lock's owner file was missing.");
+          }
+          if (current !== owner) {
+            settled = true;
+            return;
+          }
+        } else if (mine === void 0) {
+          settled = true;
+          return;
+        }
+        const tomb = `${path}.${randomBytes(8).toString("hex")}.released`;
+        try {
+          await rename2(path, tomb);
+        } catch (error51) {
+          if (code(error51) === "ENOENT") {
+            settled = true;
+            return;
+          }
+          fault = true;
+          throw error51;
+        }
+        settled = true;
+        await rm2(tomb, { recursive: true, force: true }).catch(() => {
+        });
+      }, RELEASE_WAIT_MS);
+      if (done !== GUARD_BUSY) return;
+      busy2 = true;
+    } catch {
+      if (settled) return;
+    }
+    const reason2 = busy2 ? "busy" : fault ? "fault" : entered ? "check" : "guard";
+    let unmarked = published ? void 0 : "its owner was never written";
+    if (published && !foreign) {
+      await writeFile2(marker(path, owner), "", { flag: "wx", mode: 384 }).catch(async (error51) => {
+        if (code(error51) !== "EEXIST") {
+          unmarked = error51 instanceof Error ? error51.message : String(error51);
+          return;
+        }
+        if (!await lstat(marker(path, owner)).then((info) => info.isFile(), () => false)) unmarked = `its marker name, ${marker(path, owner)}, is taken by something that is not a regular file`;
+      });
+    }
+    const found = published && !foreign && await takeover();
+    if (published && !foreign && !found && unmarked === void 0) unmarked = "its owner file no longer names this holder, or the marker is missing";
+    const { move, leftover } = fault ? { move: false } : await renamable().catch((error51) => ({ move: `it could not be checked: ${error51 instanceof Error ? error51.message : String(error51)}`, leftover: void 0 }));
+    const movable = move === true;
+    throw new AuthLockReleaseError(
+      reason2 !== "guard" && found && movable,
+      result2,
+      reason2,
+      join2(home, "auth.guard"),
+      { immediate: foreign || found, ...typeof move === "string" ? { unverified: move } : { movable: move }, unmarked: foreign ? void 0 : unmarked, leftover }
+    );
+  }
+  async function takeover() {
+    const info = await lstat(path).catch(() => void 0);
+    if (!info?.isDirectory() || mine !== void 0 && info.ino !== mine) return false;
+    if (await readFile2(join2(path, "owner"), "utf8").catch(() => void 0) !== owner) return false;
+    return released(path);
+  }
+  async function renamable() {
+    const text = (error51) => error51 instanceof Error ? error51.message : String(error51);
+    if (!await access(home, constants.W_OK | constants.X_OK).then(() => true, () => false)) return { move: false };
+    const uid = process.getuid?.();
+    const info = await stat(home).catch((error51) => error51 instanceof Error ? error51 : new Error(String(error51)));
+    if (info instanceof Error) return { move: `${home} could not be inspected: ${info.message}` };
+    if (info.mode & 512 && uid !== void 0) {
+      if (info.uid !== uid) return { move: `${home} is sticky and owned by another user, so a waiter that does not own auth.lock may not move it` };
+      if (info.mode & 18) return { move: `${home} is sticky and other users can write it, so a waiter of another user may not move auth.lock` };
+    }
+    if (uid !== void 0) {
+      const lock = await inspectLock(info.dev, uid);
+      if (lock !== true) return { move: lock };
+    }
+    const probe2 = `${path}.${randomBytes(8).toString("hex")}.probe`;
+    try {
+      await mkdir2(probe2, { mode: 448 });
+    } catch (error51) {
+      return { move: `a trial rename in ${home} could not be set up: ${text(error51)}` };
+    }
+    const remove = (dir) => rm2(dir, { recursive: true, force: true }).then(() => void 0, (error51) => `${dir} (${text(error51)})`);
+    try {
+      await rename2(probe2, `${probe2}.moved`);
+    } catch (error51) {
+      const leftover2 = await remove(probe2);
+      return { move: code(error51) === "EACCES" || code(error51) === "EPERM" ? false : `a trial rename in ${home} failed: ${text(error51)}`, ...leftover2 ? { leftover: leftover2 } : {} };
+    }
+    const leftover = await remove(`${probe2}.moved`);
+    return { move: true, ...leftover ? { leftover } : {} };
+  }
+  async function inspectLock(dev, uid) {
+    let handle;
+    try {
+      handle = await open(path, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0));
+    } catch (error51) {
+      return `${path} could not be opened to check it: ${error51 instanceof Error ? error51.message : String(error51)}`;
+    }
+    try {
+      let lock;
+      try {
+        lock = await handle.stat();
+      } catch (error51) {
+        return `${path} could not be inspected: ${error51 instanceof Error ? error51.message : String(error51)}`;
+      }
+      if (!lock.isDirectory() || mine !== void 0 && lock.ino !== mine) return `${path} is no longer this holder's lock directory`;
+      if (lock.uid !== uid) return `${path} belongs to another user`;
+      if (lock.dev !== dev) return `${path} is a mount point, which cannot be renamed`;
+      const mounted = await mountPoint(path);
+      if (mounted !== false) return mounted === true ? `${path} is a mount point, which cannot be renamed` : mounted;
+      try {
+        await handle.utimes(lock.atime, lock.mtime);
+      } catch (error51) {
+        return code(error51) === "EPERM" || code(error51) === "EACCES" ? false : `${path} could not be checked: ${error51 instanceof Error ? error51.message : String(error51)}`;
+      }
+      return true;
+    } finally {
+      await handle.close().catch(() => {
+      });
+    }
+  }
+}
+async function mountPoint(path) {
+  if (process.platform !== "linux") return false;
+  const text = (error51) => error51 instanceof Error ? error51.message : String(error51);
+  let real, table;
+  try {
+    real = await realpath(path);
+  } catch (error51) {
+    return `${path} could not be resolved to check whether it is a mount point: ${text(error51)}`;
+  }
+  try {
+    table = await readFile2("/proc/self/mountinfo", "utf8");
+  } catch (error51) {
+    return `whether ${path} is a mount point could not be checked: ${text(error51)}`;
+  }
+  const unescape2 = (field) => field.replace(/\\([0-7]{3})/g, (_, octal) => String.fromCharCode(parseInt(octal, 8)));
+  return table.split("\n").some((line) => {
+    const field = line.split(" ")[4];
+    return field !== void 0 && unescape2(field) === real;
+  });
 }
 async function connectionRequest(home = dataHome(), lockWaitMs) {
   return authLock(home, async () => {
@@ -31416,7 +31726,7 @@ async function enroll(home, tokens, userId, fetcher = fetch, issuer) {
   const result = JSON.parse(text);
   if (!result.graphs?.some((g) => g.kind === "personal" && g.id === userId)) throw new Error("Loom account verification did not match.");
   let saved = false;
-  await authLock(home, async () => {
+  return authLock(home, async () => {
     const previous = await currentEnrollment(home);
     if (connectedOAuth(previous)) throw new AlreadyConnectedError();
     refuseOtherAccount(previous, userId);
@@ -31431,8 +31741,9 @@ async function enroll(home, tokens, userId, fetcher = fetch, issuer) {
     saved = true;
     await rm2(join2(home, "connection.json"), { force: true }).catch(() => {
     });
-  }).catch((error51) => {
-    if (!saved) throw error51;
+  }).then(() => void 0, (error51) => {
+    if (!saved || !(error51 instanceof AuthLockReleaseError) || !error51.marked || error51.next.leftover) throw error51;
+    return error51;
   });
 }
 async function completeConnection(encrypted, home = dataHome(), fetcher = fetch) {
@@ -31447,7 +31758,7 @@ async function completeConnection(encrypted, home = dataHome(), fetcher = fetch)
   const { plaintext } = await compactDecrypt(encrypted, key, { keyManagementAlgorithms: ["ECDH-ES"], contentEncryptionAlgorithms: ["A256GCM"] });
   const payload = external_exports.object({ nonce: external_exports.literal(pending.nonce), user_id: external_exports.string().uuid(), expires_at: external_exports.number() }).and(tokensSchema).parse(JSON.parse(new TextDecoder().decode(plaintext)));
   if (payload.expires_at < Date.now() || payload.expires_at > Date.now() + 18e4) throw new Error("Loom connection response expired.");
-  await enroll(home, payload, payload.user_id, fetcher);
+  return enroll(home, payload, payload.user_id, fetcher);
 }
 async function accessToken(home, current, fetcher = fetch, rejectedToken) {
   if (!current.oauth) return current.token;
@@ -31488,13 +31799,13 @@ async function accessToken(home, current, fetcher = fetch, rejectedToken) {
 }
 
 // plugins/loom-memory/src/agent/capture-lock.ts
-import { mkdir as mkdir3, readFile as readFile3, rename as rename2, rm as rm3, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
+import { mkdir as mkdir3, readFile as readFile3, rename as rename3, rm as rm3, stat as stat2, writeFile as writeFile3 } from "node:fs/promises";
 import { join as join3 } from "node:path";
 import { randomUUID as randomUUID2 } from "node:crypto";
 var DEFAULT_WAIT_MS = 12e3;
 var STALE_HOLD_MS = 12e4;
 var UNPUBLISHED_GRACE_MS = 3e4;
-function alive(pid) {
+function alive2(pid) {
   try {
     process.kill(pid, 0);
     return true;
@@ -31502,7 +31813,7 @@ function alive(pid) {
     return error51.code !== "ESRCH";
   }
 }
-async function evictIfStale(path) {
+async function evictIfStale2(path) {
   let info;
   try {
     info = await stat2(path);
@@ -31512,12 +31823,12 @@ async function evictIfStale(path) {
   const age = Date.now() - info.mtimeMs;
   const pid = Number(await readFile3(join3(path, "pid"), "utf8").catch(() => ""));
   const published = Number.isInteger(pid) && pid > 0;
-  if (published ? alive(pid) && age <= STALE_HOLD_MS : age <= UNPUBLISHED_GRACE_MS) return false;
+  if (published ? alive2(pid) && age <= STALE_HOLD_MS : age <= UNPUBLISHED_GRACE_MS) return false;
   const again = await stat2(path).catch(() => void 0);
   if (!again || again.ino !== info.ino) return true;
   const tomb = `${path}.${randomUUID2()}.evicted`;
   try {
-    await rename2(path, tomb);
+    await rename3(path, tomb);
   } catch {
     return true;
   }
@@ -31534,14 +31845,14 @@ async function captureLock(home, fn, options = {}) {
       await mkdir3(path, { mode: 448 });
     } catch (error51) {
       if (error51.code !== "EEXIST") throw error51;
-      if (await evictIfStale(path)) continue;
+      if (await evictIfStale2(path)) continue;
       if (Date.now() >= deadline) throw new Error("Loom capture is busy. Retry shortly; the queue and graph are retained.");
       await new Promise((done) => setTimeout(done, 25));
       continue;
     }
     try {
-      await writeFile2(join3(path, "pid"), String(process.pid));
-      await writeFile2(join3(path, "owner"), owner);
+      await writeFile3(join3(path, "pid"), String(process.pid));
+      await writeFile3(join3(path, "owner"), owner);
     } catch (error51) {
       await rm3(path, { recursive: true, force: true });
       throw error51;
@@ -33063,23 +33374,23 @@ var ServerResultSchema = union([
   CreateTaskResultSchema
 ]);
 var McpError = class _McpError extends Error {
-  constructor(code, message2, data) {
-    super(`MCP error ${code}: ${message2}`);
-    this.code = code;
+  constructor(code2, message2, data) {
+    super(`MCP error ${code2}: ${message2}`);
+    this.code = code2;
     this.data = data;
     this.name = "McpError";
   }
   /**
    * Factory method to create the appropriate error type based on the error code and data
    */
-  static fromError(code, message2, data) {
-    if (code === ErrorCode.UrlElicitationRequired && data) {
+  static fromError(code2, message2, data) {
+    if (code2 === ErrorCode.UrlElicitationRequired && data) {
       const errorData = data;
       if (errorData.elicitations) {
         return new UrlElicitationRequiredError(errorData.elicitations, message2);
       }
     }
-    return new _McpError(code, message2, data);
+    return new _McpError(code2, message2, data);
   }
 };
 var UrlElicitationRequiredError = class extends McpError {
@@ -33203,11 +33514,11 @@ import { randomUUID as randomUUID6 } from "node:crypto";
 import { existsSync as existsSync2 } from "node:fs";
 
 // plugins/loom-memory/src/agent/collector.ts
-import { openSync as openSync2, closeSync as closeSync2, fstatSync, readSync as readSync2 } from "node:fs";
+import { openSync as openSync3, closeSync as closeSync3, fstatSync as fstatSync2, readSync as readSync2 } from "node:fs";
 
 // plugins/loom-memory/src/agent/store.ts
-import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, chmodSync, statSync as statSync4, openSync, closeSync, readSync } from "node:fs";
+import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+import { mkdirSync, chmodSync as chmodSync3, statSync as statSync4, openSync as openSync2, closeSync as closeSync2, readSync } from "node:fs";
 import { join as join6 } from "node:path";
 import { randomUUID as randomUUID4 } from "node:crypto";
 
@@ -33218,8 +33529,8 @@ import { join as join5 } from "node:path";
 
 // plugins/loom-memory/src/agent/project.ts
 var import_yaml = __toESM(require_dist(), 1);
-import { existsSync, readFileSync as readFileSync2, statSync as statSync2, writeFileSync, renameSync, rmSync } from "node:fs";
-import { dirname, isAbsolute, join as join4, resolve as resolve2 } from "node:path";
+import { chmodSync as chmodSync2, closeSync, constants as constants2, existsSync, fchmodSync, fstatSync, linkSync, lstatSync, openSync, readFileSync as readFileSync2, readlinkSync, statSync as statSync2, symlinkSync, writeFileSync, renameSync, rmSync } from "node:fs";
+import { dirname as dirname2, isAbsolute, join as join4, resolve as resolve2 } from "node:path";
 import { randomUUID as randomUUID3 } from "node:crypto";
 function readProjectFile(file2) {
   try {
@@ -33234,14 +33545,14 @@ function readProjectFile(file2) {
 function resolveProject(cwd) {
   if (!isAbsolute(cwd)) throw new Error("Loom needs an absolute project cwd.");
   const start = resolve2(cwd);
-  for (let dir = start; ; dir = dirname(dir)) {
+  for (let dir = start; ; dir = dirname2(dir)) {
     const file2 = join4(dir, ".loom.yml");
     if (existsSync(file2)) {
       const doc = readProjectFile(file2);
       if (doc.graph != null && typeof doc.graph !== "string") throw new Error("Loom .loom.yml graph must be a string. Capture is paused until it is repaired.");
       return { cwd: start, file: file2, graph: typeof doc.graph === "string" ? doc.graph.trim() || null : null };
     }
-    if (dirname(dir) === dir) return { cwd: start, file: null, graph: null };
+    if (dirname2(dir) === dir) return { cwd: start, file: null, graph: null };
   }
 }
 function writeProjectGraph(file2, graph) {
@@ -33251,12 +33562,428 @@ function writeProjectGraph(file2, graph) {
   if (doc.errors.length) throw new Error("Repair .loom.yml before switching graphs.");
   doc.set("graph", graph ?? "");
   const temporary = `${file2}.${randomUUID3()}.tmp`;
+  const bytes = Buffer.from(doc.toString());
   try {
-    writeFileSync(temporary, doc.toString(), { flag: "wx", mode: existsSync(file2) ? statSync2(file2).mode & 511 : 420 });
+    const fd = openSync(temporary, "wx", existsSync(file2) ? statSync2(file2).mode & 511 : 420);
+    let written;
+    try {
+      writeFileSync(fd, bytes);
+      const info = fstatSync(fd, { bigint: true });
+      written = { dev: info.dev, ino: info.ino, bytes, mode: Number(info.mode & 0o7777n) };
+    } finally {
+      closeSync(fd);
+    }
     renameSync(temporary, file2);
+    return written;
   } finally {
     rmSync(temporary, { force: true });
   }
+}
+var same = (info, id) => info.dev === id.dev && info.ino === id.ino;
+function holds(path, write) {
+  let info;
+  try {
+    info = lstatSync(path, { bigint: true });
+  } catch (error51) {
+    return { error: error51 };
+  }
+  if (!info.isFile() || !same(info, write) || Number(info.mode & 0o7777n) !== write.mode) return "no";
+  try {
+    return readFileSync2(path).equals(write.bytes) ? "yes" : "no";
+  } catch (error51) {
+    return { error: error51 };
+  }
+}
+function moveAside(file2, aside) {
+  try {
+    writeFileSync(aside, "", { flag: "wx", mode: 384 });
+  } catch (error51) {
+    return { moved: false, placeholder: false, left: false, error: error51 };
+  }
+  try {
+    renameSync(file2, aside);
+    return { moved: true };
+  } catch (error51) {
+    let left = false;
+    try {
+      rmSync(aside, { force: true });
+    } catch {
+      left = true;
+    }
+    return { moved: false, placeholder: true, left, error: error51 };
+  }
+}
+var errno = (error51) => error51.code;
+var LINKS_SYMLINKS = process.platform === "linux";
+function confirm(file2, id) {
+  try {
+    const info = lstatSync(file2, { bigint: true });
+    if (same(info, id) && !info.isDirectory()) return void 0;
+    return { error: new Error(`something else replaced the copy put back at ${file2}`) };
+  } catch (error51) {
+    return { error: error51 };
+  }
+}
+function unlinkScratch(path) {
+  try {
+    rmSync(path, { force: true });
+    return void 0;
+  } catch (error51) {
+    return `${path} (${reason(error51)})`;
+  }
+}
+function drop(anchor) {
+  if ("link" in anchor) return unlinkScratch(anchor.link);
+  try {
+    closeSync(anchor.fd);
+  } catch {
+  }
+  return void 0;
+}
+function naming(back, left) {
+  if (!left) return back;
+  if (back.result === "restored") return { ...back, left: back.left ? `${back.left} and ${left}` : left };
+  return { result: back.result, error: new Error(`${reason(back.error)}; a scratch link is left at ${left}, which can be removed`) };
+}
+function placeLink(target, file2) {
+  let left;
+  if (LINKS_SYMLINKS) {
+    const scratch = `${file2}.${randomUUID3()}.link`;
+    try {
+      symlinkSync(target, scratch);
+    } catch (error51) {
+      return { result: "failed", error: error51 };
+    }
+    let linked;
+    let id;
+    try {
+      const info = lstatSync(scratch, { bigint: true });
+      id = { dev: info.dev, ino: info.ino };
+    } catch (error51) {
+      linked = { result: "failed", error: error51 };
+    }
+    if (id !== void 0) {
+      let made = false;
+      try {
+        linkSync(scratch, file2);
+        made = true;
+      } catch (error51) {
+        linked = { result: errno(error51) === "EEXIST" ? "occupied" : "failed", error: error51 };
+      }
+      if (made) {
+        const off = confirm(file2, id);
+        let points = off ?? "";
+        if (!off) {
+          try {
+            points = readlinkSync(file2);
+          } catch (error51) {
+            points = { error: error51 };
+          }
+        }
+        if (points === target) return { result: "restored", id, anchor: { link: scratch } };
+        linked = { result: "displaced", error: typeof points === "string" ? new Error(`the symlink put back at ${file2} does not point to ${target}`) : points.error };
+      }
+    }
+    left = unlinkScratch(scratch);
+    if (linked && linked.result !== "failed") return naming(linked, left);
+  }
+  try {
+    symlinkSync(target, file2);
+  } catch (error51) {
+    return naming({ result: errno(error51) === "EEXIST" ? "occupied" : "failed", error: error51 }, left);
+  }
+  try {
+    const same2 = lstatSync(file2).isSymbolicLink() && readlinkSync(file2) === target;
+    return naming({ result: "displaced", error: new Error(same2 ? `${file2} points to ${target} again, but whether it is the symlink the undo made could not be confirmed` : `something else replaced the symlink put back at ${file2}`) }, left);
+  } catch (error51) {
+    return naming({ result: "displaced", error: error51 }, left);
+  }
+}
+function putBack(from, file2) {
+  let info;
+  try {
+    info = lstatSync(from, { bigint: true });
+  } catch (error51) {
+    return { result: "failed", error: error51 };
+  }
+  const relink = () => {
+    let target;
+    try {
+      target = readlinkSync(from);
+    } catch (error51) {
+      return { result: "failed", error: error51 };
+    }
+    return placeLink(target, file2);
+  };
+  if (info.isSymbolicLink() && !LINKS_SYMLINKS) return relink();
+  const anchor = `${file2}.${randomUUID3()}.anchor`;
+  let id, failure, left;
+  try {
+    linkSync(from, anchor);
+  } catch (error51) {
+    failure = error51;
+  }
+  if (failure === void 0) {
+    try {
+      const held = lstatSync(anchor, { bigint: true });
+      id = { dev: held.dev, ino: held.ino };
+      linkSync(from, file2);
+    } catch (error51) {
+      failure = error51;
+    }
+    if (failure === void 0) {
+      const off = confirm(file2, id);
+      if (!off) return { result: "restored", id, anchor: { link: anchor } };
+      return naming({ result: "displaced", error: off.error }, unlinkScratch(anchor));
+    }
+    left = unlinkScratch(anchor);
+    if (id !== void 0 && errno(failure) === "EEXIST") return naming({ result: "occupied", error: failure }, left);
+  }
+  if (info.isSymbolicLink()) return naming(relink(), left);
+  if (!info.isFile()) return naming({ result: "failed", error: failure }, left);
+  return naming(copy(from, file2, Number(info.mode & 0o7777n)), left);
+}
+var PIN_FLAGS = constants2.O_RDONLY | (constants2.O_NONBLOCK ?? 0) | (constants2.O_NOCTTY ?? 0);
+var fdPath = (fd) => process.platform === "linux" ? `/proc/self/fd/${fd}` : `/dev/fd/${fd}`;
+function copy(from, file2, mode) {
+  let fd;
+  try {
+    fd = openSync(file2, "wx+", 384);
+  } catch (cause) {
+    return { result: errno(cause) === "EEXIST" ? "occupied" : "failed", error: cause };
+  }
+  let failure, id, pin, unpinned;
+  try {
+    fchmodSync(fd, 384);
+    writeFileSync(fd, readFileSync2(from));
+    const info = fstatSync(fd, { bigint: true });
+    id = { dev: info.dev, ino: info.ino };
+    try {
+      pin = openSync(fdPath(fd), PIN_FLAGS);
+    } catch (error51) {
+      unpinned = error51;
+    }
+    fchmodSync(fd, mode);
+  } catch (cause) {
+    failure = cause;
+  }
+  try {
+    closeSync(fd);
+  } catch (cause) {
+    failure ??= cause;
+  }
+  const unpin = (back) => {
+    if (pin !== void 0) drop({ fd: pin });
+    return back;
+  };
+  if (failure !== void 0 || id === void 0) return unpin({ result: "partial", error: failure });
+  if (pin === void 0) return { result: "displaced", error: unpinned };
+  try {
+    const held = fstatSync(pin, { bigint: true });
+    if (!held.isFile() || !same(held, id)) return unpin({ result: "displaced", error: new Error(`something else replaced the copy put back at ${file2}`) });
+  } catch (error51) {
+    return unpin({ result: "displaced", error: error51 });
+  }
+  const off = confirm(file2, id);
+  if (off) return unpin({ result: "displaced", error: off.error });
+  return { result: "restored", id, anchor: { fd: pin } };
+}
+var reason = (error51) => error51 instanceof Error ? error51.message : String(error51);
+function capture(path) {
+  try {
+    const info = lstatSync(path);
+    if (info.isSymbolicLink()) return { link: readlinkSync(path) };
+    if (info.isFile()) return { bytes: readFileSync2(path), mode: info.mode & 4095 };
+    return { error: new Error(`${path} is no longer a file`) };
+  } catch (error51) {
+    return { error: error51 };
+  }
+}
+function recreate(path, saved) {
+  try {
+    if ("link" in saved) symlinkSync(saved.link, path);
+    else {
+      writeFileSync(path, saved.bytes, { flag: "wx", mode: saved.mode });
+      chmodSync2(path, saved.mode);
+    }
+    return void 0;
+  } catch (error51) {
+    return error51 ?? new Error("unknown error");
+  }
+}
+function projectFileSnapshot(file2) {
+  let before;
+  try {
+    const info = lstatSync(file2);
+    before = info.isSymbolicLink() ? { kind: "link", target: readlinkSync(file2) } : { kind: "file", bytes: readFileSync2(file2), mode: info.mode & 4095 };
+  } catch (error51) {
+    if (error51.code !== "ENOENT") throw error51;
+    before = { kind: "missing" };
+  }
+  let ours;
+  return {
+    written(write) {
+      ours = write;
+    },
+    undo() {
+      if (ours === void 0) return;
+      const first = holds(file2, ours);
+      if (first === "no") return;
+      const unchecked = first === "yes" ? void 0 : first.error;
+      let previous;
+      if (before.kind === "file") {
+        previous = `${file2}.${randomUUID3()}.previous`;
+        try {
+          writeFileSync(previous, before.bytes, { flag: "wx", mode: before.mode });
+          chmodSync2(previous, before.mode);
+        } catch (error51) {
+          const at2 = unchecked === void 0 ? `${file2} still holds the switch's write` : `what ${file2} holds could not be checked (${reason(unchecked)})`;
+          try {
+            rmSync(previous, { force: true });
+          } catch {
+            throw new Error(`.loom.yml could not be put back (${reason(error51)}): ${at2}; a partial copy of the file it replaced is left at ${previous}, which can be removed.`);
+          }
+          if (unchecked === void 0) throw error51;
+          throw new Error(`.loom.yml could not be put back (${reason(error51)}): ${at2}, and the file it replaced could not be saved beside it.`);
+        }
+      }
+      const replaced = previous ? `the file it replaced is kept at ${previous}` : before.kind === "link" ? `the symlink it replaced pointed to ${before.target}` : void 0;
+      if (unchecked !== void 0) throw new Error(`.loom.yml could not be put back (${reason(unchecked)}): what ${file2} holds could not be checked, so nothing was changed there${replaced ? `; ${replaced}` : before.kind === "missing" ? "; there was no .loom.yml before the switch" : ""}.`);
+      const discard = (done, ...paths) => {
+        const left = [];
+        for (const path of paths) if (path) {
+          try {
+            rmSync(path, { force: true });
+          } catch (error51) {
+            left.push(`${path} (${reason(error51)})`);
+          }
+        }
+        if (left.length) throw new Error(`.loom.yml ${done}, but ${left.join(" and ")} could not be removed; remove ${left.length > 1 ? "them" : "it"}.`);
+      };
+      const release2 = (holding, first2, copies, anchor, scratch, goneAt = `${file2} no longer holds what the undo put back there, and whatever is there now is kept`) => {
+        const kept = copies.filter((copy2) => copy2[1] !== void 0);
+        const gone = [];
+        const left = [];
+        let held = anchor;
+        const unpin = () => {
+          const scratch2 = held && drop(held);
+          held = void 0;
+          return scratch2;
+        };
+        const still = () => {
+          const now = holding();
+          if (now === void 0) return;
+          const dropped2 = unpin();
+          const failed = new Map(gone.map(({ path, saved }) => [path, recreate(path, saved)]));
+          const parts = kept.map(([label, path]) => failed.get(path) !== void 0 ? `${label} was deleted from ${path} and could not be made again there (${reason(failed.get(path))})` : `${label} is kept at ${path}`);
+          const stay = kept.filter(([, path]) => failed.get(path) === void 0).map(([, path]) => path);
+          if (previous && !kept.some(([, path]) => path === previous)) {
+            parts.push(`the file it replaced is kept at ${previous}`);
+            stay.push(previous);
+          }
+          if (before.kind === "link") parts.push(`the symlink it replaced pointed to ${before.target}`);
+          for (const name of [dropped2, scratch]) if (name) parts.push(`a scratch link is left at ${name}, which can be removed`);
+          throw new Error(`.loom.yml could not be put back (${first2 !== void 0 ? `${reason(first2)}; then ` : ""}${reason(now.error)}): ${goneAt}; ${parts.join("; ")}.` + (stay.length ? ` ${stay.join(" and ")} ${stay.length > 1 ? "stay where they are" : "stays where it is"}: nothing was moved onto what is at ${file2}.` : ` Nothing was moved onto what is at ${file2}.`));
+        };
+        for (const [, path] of kept) {
+          const saved = capture(path);
+          if ("error" in saved) {
+            left.push(`${path} (${reason(saved.error)})`);
+            continue;
+          }
+          still();
+          try {
+            rmSync(path, { force: true });
+            gone.push({ path, saved });
+          } catch (error51) {
+            left.push(`${path} (${reason(error51)})`);
+          }
+        }
+        still();
+        const dropped = unpin();
+        if (dropped) left.push(dropped);
+        if (scratch) left.push(scratch);
+        return left;
+      };
+      const at = (back2) => () => confirm(file2, back2.id);
+      const settle = (back2, done, copies) => {
+        const left = release2(at(back2), void 0, copies, back2.anchor, back2.left);
+        if (left.length) throw new Error(`.loom.yml ${done}, but ${left.join(" and ")} could not be removed; remove ${left.length > 1 ? "them" : "it"}.`);
+      };
+      const unfinished = (cause, at2, aside2, move2) => {
+        const copies = [aside2, previous].filter(Boolean);
+        return new Error(`.loom.yml could not be put back (${reason(cause)}): ${at2}${aside2 ? `; the switch's write is kept at ${aside2}` : ""}${replaced ? `; ${replaced}` : ""}.` + (move2 && copies.length ? ` Move ${copies.length > 1 ? "one of them" : "it"} to ${file2}.` : move2 && before.kind === "link" ? ` Recreate that symlink at ${file2}.` : copies.length ? ` ${copies.length > 1 ? "Both copies stay" : "That copy stays"} where ${copies.length > 1 ? "they are" : "it is"}: nothing was moved onto what is at ${file2}.` : ""));
+      };
+      const taken = `${file2} already holds something else (another change made during the undo, or a partial copy the undo could not finish), which is kept`;
+      const lost = (back2) => `${file2} could not be confirmed to hold the copy the undo put there (${reason(back2.error)}); whatever is there now is kept`;
+      const partial2 = (back2) => `${file2} holds a copy the undo created but could not finish${back2 ? ` (${reason(back2.error)})` : ""}, or whatever replaced it since, which is kept`;
+      const aside = `${file2}.${randomUUID3()}.undo`;
+      const move = moveAside(file2, aside);
+      if (!move.moved) {
+        const now = holds(file2, ours);
+        const attempt = move.left ? `an empty placeholder is left at ${aside}` : `the undo tried to set the write aside at ${aside}`;
+        if (move.placeholder && now === "no" && !move.left) {
+          discard("was changed since the switch, and that change is kept", previous);
+          return;
+        }
+        const at2 = now === "yes" ? `${file2} still holds the switch's write` : now === "no" ? `${file2} was changed since the switch, and that change is kept` : `what ${file2} holds could not be checked (${reason(now.error)})`;
+        throw unfinished(move.error, `${at2}; ${move.placeholder ? attempt : `the undo could not create its placeholder at ${aside}`}`, void 0, false);
+      }
+      const check3 = holds(aside, ours);
+      if (check3 !== "yes") {
+        const back2 = putBack(aside, file2);
+        if (back2.result === "restored") {
+          if (check3 === "no") {
+            settle(
+              back2,
+              "holds again the change made to it during the undo",
+              [["a change made to it during the undo", aside], ["the file the switch replaced", previous]]
+            );
+            return;
+          }
+          const left = release2(at(back2), check3.error, [["what was at it during the undo", aside]], back2.anchor, back2.left);
+          throw new Error(`.loom.yml could not be put back (${reason(check3.error)}): what was at ${file2} during the undo could not be checked, so it was put back there unchanged${left.length ? `; a second copy of it is left at ${left.join(" and ")}, which can be removed` : ""}${replaced ? `; ${replaced}` : ""}.`);
+        }
+        const where = back2.result === "occupied" ? `; ${taken}` : back2.result === "displaced" ? `; ${lost(back2)}` : back2.result === "partial" ? `; ${partial2()}` : "";
+        throw new Error(`.loom.yml could not be put back (${reason(back2.error)}): ${check3 === "no" ? "a change made to it during the undo" : "what was at it during the undo"} is kept at ${aside}${where}${replaced ? `; ${replaced}` : ""}.` + (back2.result === "failed" ? ` Move ${previous ? "one of them" : "it"} to ${file2}.` : ` ${previous ? "Both copies stay" : "That copy stays"} where ${previous ? "they are" : "it is"}: nothing was moved onto what is at ${file2}.`));
+      }
+      if (before.kind === "missing") {
+        const absent = () => {
+          try {
+            lstatSync(file2);
+            return { error: new Error(`something was created at ${file2} during the undo`) };
+          } catch (error51) {
+            return errno(error51) === "ENOENT" ? void 0 : { error: error51 };
+          }
+        };
+        const left = release2(
+          absent,
+          void 0,
+          [["the switch's write", aside]],
+          void 0,
+          void 0,
+          `${file2}, where there was no .loom.yml before the switch, holds something else now (or could not be checked), which is kept`
+        );
+        if (left.length) throw new Error(`.loom.yml was put back as it was before the switch, but ${left.join(" and ")} could not be removed; remove it.`);
+        return;
+      }
+      const restore = before.kind === "link" ? placeLink(before.target, file2) : putBack(previous, file2);
+      if (restore.result === "restored") {
+        settle(restore, "was put back as it was before the switch", [["the switch's write", aside], ["the file it replaced", previous]]);
+        return;
+      }
+      if (restore.result === "occupied") throw unfinished(restore.error, taken, aside, false);
+      if (restore.result === "displaced") throw unfinished(restore.error, lost(restore), aside, false);
+      if (restore.result === "partial") throw unfinished(restore.error, partial2(), aside, false);
+      const back = putBack(aside, file2);
+      if (back.result === "restored") {
+        const left = release2(at(back), restore.error, [["the switch's write", aside]], back.anchor, back.left);
+        if (left.length) throw unfinished(restore.error, `${file2} holds the switch's write again, and ${left.join(" and ")} could not be removed`, void 0, false);
+        throw unfinished(restore.error, `${file2} holds the switch's write again`, void 0, false);
+      }
+      throw unfinished(restore.error, back.result === "occupied" ? `${taken} (${reason(back.error)})` : back.result === "displaced" ? lost(back) : back.result === "partial" ? partial2(back) : `${file2} could not be restored either (${reason(back.error)})`, aside, back.result === "failed");
+    }
+  };
 }
 
 // plugins/loom-memory/src/agent/settings.ts
@@ -33337,26 +34064,68 @@ function cursorHolds(source, file2) {
   if (source.identity !== file2.recorded || source.offset > file2.size) return false;
   if (!source.offset || !source.tail_hash) return true;
   try {
-    const fd = openSync(source.path, "r");
+    const fd = openSync2(source.path, "r");
     try {
       return tailHash(fd, source.offset) === source.tail_hash;
     } finally {
-      closeSync(fd);
+      closeSync2(fd);
     }
   } catch {
     return false;
   }
 }
-var Store = class {
-  constructor(home, config2) {
+var WRITER_WAIT_MS = 3e3;
+var busy = (error51) => (error51.errcode ?? 0) % 256 === 5;
+var pause = () => new Promise((resolve3) => setTimeout(resolve3, 5));
+var WriterBusy = class extends Error {
+  name = "WriterBusy";
+  constructor() {
+    super("Loom's local database is busy; retry shortly.");
+  }
+};
+var Store = class _Store {
+  /** `initWaitMs` bounds SQLite's own (event-loop blocking) wait while the schema is set
+   * up; Store.opening passes 0 and polls instead. */
+  constructor(home, config2, initWaitMs = WRITER_WAIT_MS) {
     this.home = home;
     this.config = config2;
     const dir = join6(home, "accounts", accountKey(config2));
     mkdirSync(dir, { recursive: true, mode: 448 });
-    this.db = new DatabaseSync(join6(dir, "capture.sqlite"));
-    chmodSync(join6(dir, "capture.sqlite"), 384);
+    this.db = new DatabaseSync2(join6(dir, "capture.sqlite"));
+    try {
+      this.init(dir, initWaitMs);
+    } catch (error51) {
+      try {
+        this.db.close();
+      } catch {
+      }
+      throw error51;
+    }
+  }
+  home;
+  config;
+  db;
+  /** As the constructor, but a schema setup or migration that meets another process's
+   * write lock does not block the event loop: it is retried, for up to the usual 3 s (then
+   * WriterBusy), and `waiting` runs before every retry and may throw to give up. */
+  static async opening(home, config2, waiting = () => {
+  }) {
+    const until = Date.now() + WRITER_WAIT_MS;
+    for (; ; ) {
+      try {
+        return new _Store(home, config2, 0);
+      } catch (error51) {
+        if (!busy(error51)) throw error51;
+        if (Date.now() >= until) throw new WriterBusy();
+      }
+      await pause();
+      waiting();
+    }
+  }
+  init(dir, initWaitMs) {
+    chmodSync3(join6(dir, "capture.sqlite"), 384);
     this.db.exec(`
-			PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+			PRAGMA busy_timeout=${initWaitMs}; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
 			CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, session TEXT NOT NULL,
 			 path TEXT NOT NULL, offset INTEGER NOT NULL DEFAULT 0, identity TEXT NOT NULL DEFAULT '', tail_hash TEXT NOT NULL DEFAULT '',
 			 segment TEXT NOT NULL, last_seen INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
@@ -33379,10 +34148,8 @@ var Store = class {
     this.addSourceColumn("session_identity", "TEXT");
     this.addColumn("segments", "session_identity", "TEXT");
     this.db.exec("CREATE TABLE IF NOT EXISTS project_graphs (graph TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS graph_switches (session TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    this.db.exec(`PRAGMA busy_timeout=${WRITER_WAIT_MS}`);
   }
-  home;
-  config;
-  db;
   /** Concurrent hook processes may open a pre-migration store at the same time. */
   addSourceColumn(name, definition) {
     this.addColumn("sources", name, definition);
@@ -33405,6 +34172,49 @@ var Store = class {
   }
   transaction(fn) {
     this.db.exec("BEGIN IMMEDIATE");
+    return this.finish(fn);
+  }
+  /** As transaction(), but SQLite's writer wait does not block the event loop: the write
+   * lock is polled (each attempt with no busy wait of its own) for up to the usual
+   * 3 s, so a caller's deadline timer still fires while another process writes.
+   * `waiting` runs before every retry and may throw to give up; nothing is written then.
+   * A WriterBusy thrown by `fn` (another database's Store.immediate) rolls this
+   * transaction back and retries it the same way. */
+  async writeTransaction(fn, waiting = () => {
+  }) {
+    const until = Date.now() + WRITER_WAIT_MS;
+    for (; ; ) {
+      if (this.begin()) {
+        try {
+          return this.finish(fn);
+        } catch (error51) {
+          if (!(error51 instanceof WriterBusy) || Date.now() >= until) throw error51;
+        }
+      } else if (Date.now() >= until) throw new WriterBusy();
+      await pause();
+      waiting();
+    }
+  }
+  /** A transaction that does not wait for the write lock: WriterBusy when another
+   * process holds it. For a write nested in another database's writeTransaction. */
+  immediate(fn) {
+    if (!this.begin()) throw new WriterBusy();
+    return this.finish(fn);
+  }
+  /** BEGIN IMMEDIATE without SQLite's busy wait: false when another process writes. */
+  begin() {
+    this.db.exec("PRAGMA busy_timeout=0");
+    try {
+      this.db.exec("BEGIN IMMEDIATE");
+      return true;
+    } catch (error51) {
+      if (!busy(error51)) throw error51;
+      return false;
+    } finally {
+      this.db.exec(`PRAGMA busy_timeout=${WRITER_WAIT_MS}`);
+    }
+  }
+  finish(fn) {
     try {
       const result = fn();
       this.db.exec("COMMIT");
@@ -33814,63 +34624,89 @@ function appendRecord(store, source, original, offset, origin = "transcript") {
   }
 }
 function collect(store, sourceId) {
-  let count = 0;
   try {
-    store.transaction(() => {
-      const source = store.db.prepare("SELECT * FROM sources WHERE id=?").get(sourceId);
-      if (!source.path || source.sealed) return;
-      const fd = openSync2(source.path, "r");
-      try {
-        const stat4 = fstatSync(fd);
-        if (!stat4.isFile()) throw new Error("Transcript path is not a regular file.");
-        const identity = `${stat4.dev}:${stat4.ino}`;
-        let offset = identity !== source.identity || stat4.size < source.offset ? 0 : source.offset;
-        const tail = (position) => tailHash(fd, position);
-        if (offset && source.tail_hash && tail(offset) !== source.tail_hash) offset = 0;
-        if (stat4.size === offset) {
-          store.db.prepare("UPDATE sources SET error=NULL WHERE id=?").run(source.id);
-          return;
-        }
-        let bytes = Math.min(READ_BYTES, stat4.size - offset);
-        let buffer;
-        let end;
-        do {
-          buffer = Buffer.alloc(bytes);
-          const read = readSync2(fd, buffer, 0, bytes, offset);
-          buffer = buffer.subarray(0, read);
-          end = buffer.lastIndexOf(10);
-          if (end >= 0 || bytes >= stat4.size - offset || bytes >= MAX_RECORD_BYTES) break;
-          bytes = Math.min(bytes * 2, MAX_RECORD_BYTES, stat4.size - offset);
-        } while (true);
-        if (end < 0) {
-          store.db.prepare("UPDATE sources SET error=? WHERE id=?").run(
-            bytes >= MAX_RECORD_BYTES ? "Record exceeds 16 MiB; source retained, manual recovery required." : "Waiting for a complete JSONL line.",
-            source.id
-          );
-          return;
-        }
-        let start = 0;
-        while (start <= end && count < 500) {
-          const newline = buffer.indexOf(10, start);
-          const raw = buffer.subarray(start, newline).toString("utf8").replace(/\r$/, "");
-          if (raw.length) {
-            appendRecord(store, source, raw, offset + start);
-            count++;
-          }
-          start = newline + 1;
-        }
-        offset += start;
-        store.db.prepare("UPDATE sources SET offset=?,identity=?,tail_hash=?,error=? WHERE id=?").run(offset, identity, tail(offset), offset < stat4.size ? "Catching up with transcript." : null, source.id);
-      } finally {
-        closeSync2(fd);
-      }
-    });
+    return store.transaction(() => collectWithin(store, sourceId));
   } catch (error51) {
     store.db.prepare("UPDATE sources SET error=? WHERE id=?").run(
       error51 instanceof Error ? error51.message : "Capture failed; cursor retained.",
       sourceId
     );
     throw error51;
+  }
+}
+async function collectWaiting(store, sourceId, waiting) {
+  let read = false;
+  try {
+    return await store.writeTransaction(() => {
+      waiting();
+      read = true;
+      const count = collectWithin(store, sourceId);
+      read = false;
+      waiting();
+      return count;
+    }, waiting);
+  } catch (error51) {
+    if (!read || error51 instanceof WriterBusy) throw error51;
+    const message2 = error51 instanceof Error ? error51.message : "Capture failed; cursor retained.";
+    waiting();
+    await store.writeTransaction(() => {
+      waiting();
+      store.db.prepare("UPDATE sources SET error=? WHERE id=?").run(message2, sourceId);
+      waiting();
+    }, waiting).catch((recording) => {
+      if (!(recording instanceof WriterBusy)) throw recording;
+    });
+    throw error51;
+  }
+}
+function collectWithin(store, sourceId) {
+  let count = 0;
+  const source = store.db.prepare("SELECT * FROM sources WHERE id=?").get(sourceId);
+  if (!source.path || source.sealed) return count;
+  const fd = openSync3(source.path, "r");
+  try {
+    const stat4 = fstatSync2(fd);
+    if (!stat4.isFile()) throw new Error("Transcript path is not a regular file.");
+    const identity = `${stat4.dev}:${stat4.ino}`;
+    let offset = identity !== source.identity || stat4.size < source.offset ? 0 : source.offset;
+    const tail = (position) => tailHash(fd, position);
+    if (offset && source.tail_hash && tail(offset) !== source.tail_hash) offset = 0;
+    if (stat4.size === offset) {
+      store.db.prepare("UPDATE sources SET error=NULL WHERE id=?").run(source.id);
+      return count;
+    }
+    let bytes = Math.min(READ_BYTES, stat4.size - offset);
+    let buffer;
+    let end;
+    do {
+      buffer = Buffer.alloc(bytes);
+      const read = readSync2(fd, buffer, 0, bytes, offset);
+      buffer = buffer.subarray(0, read);
+      end = buffer.lastIndexOf(10);
+      if (end >= 0 || bytes >= stat4.size - offset || bytes >= MAX_RECORD_BYTES) break;
+      bytes = Math.min(bytes * 2, MAX_RECORD_BYTES, stat4.size - offset);
+    } while (true);
+    if (end < 0) {
+      store.db.prepare("UPDATE sources SET error=? WHERE id=?").run(
+        bytes >= MAX_RECORD_BYTES ? "Record exceeds 16 MiB; source retained, manual recovery required." : "Waiting for a complete JSONL line.",
+        source.id
+      );
+      return count;
+    }
+    let start = 0;
+    while (start <= end && count < 500) {
+      const newline = buffer.indexOf(10, start);
+      const raw = buffer.subarray(start, newline).toString("utf8").replace(/\r$/, "");
+      if (raw.length) {
+        appendRecord(store, source, raw, offset + start);
+        count++;
+      }
+      start = newline + 1;
+    }
+    offset += start;
+    store.db.prepare("UPDATE sources SET offset=?,identity=?,tail_hash=?,error=? WHERE id=?").run(offset, identity, tail(offset), offset < stat4.size ? "Catching up with transcript." : null, source.id);
+  } finally {
+    closeSync3(fd);
   }
   return count;
 }
@@ -34032,9 +34868,9 @@ var NAMED = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
 function decodeLabel(value2) {
   return value2.replace(/&(lt|gt|quot|apos|amp|#\d+|#x[0-9a-fA-F]+);/g, (whole, ref2) => {
     if (!ref2.startsWith("#")) return NAMED[ref2];
-    const code = ref2[1] === "x" ? Number.parseInt(ref2.slice(2), 16) : Number.parseInt(ref2.slice(1), 10);
-    const valid = code <= 1114111 && !(code >= 55296 && code <= 57343);
-    return valid ? String.fromCodePoint(code) : whole;
+    const code2 = ref2[1] === "x" ? Number.parseInt(ref2.slice(2), 16) : Number.parseInt(ref2.slice(1), 10);
+    const valid = code2 <= 1114111 && !(code2 >= 55296 && code2 <= 57343);
+    return valid ? String.fromCodePoint(code2) : whole;
   });
 }
 function episodeLabel(attrs) {
@@ -34312,20 +35148,181 @@ function sessionOrientation(store, project, settings, now = Date.now()) {
 
 // plugins/loom-memory/src/agent/runtime.ts
 import { createHash as createHash3 } from "node:crypto";
-import { mkdir as mkdir4, readdir, rm as rm5, stat as stat3, writeFile as writeFile3 } from "node:fs/promises";
+import { mkdir as mkdir4, readdir, rm as rm5, stat as stat3, writeFile as writeFile4 } from "node:fs/promises";
 import { join as join10 } from "node:path";
+
+// plugins/loom-memory/src/memory.ts
+var MemoryApiError = class extends Error {
+  constructor(status2, code2, detail) {
+    super(`memory ${status2} ${code2}`);
+    this.status = status2;
+    this.code = code2;
+    this.detail = detail;
+    this.name = "MemoryApiError";
+  }
+  status;
+  code;
+  detail;
+  /** 토큰이 죽었다 — 커넥터에게 다시 인가받으라고 말해야 하는 유일한 경우 */
+  get isAuth() {
+    return this.status === 401;
+  }
+};
+var DEFAULT_TIMEOUT_MS = 3e4;
+function createMemoryClient(baseUrl, options = {}) {
+  const doFetch = options.fetch ?? globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  async function call(auth, path, init = {}) {
+    const headers = new Headers(init.headers);
+    headers.set("authorization", `Bearer ${auth.token}`);
+    if (auth.graph) headers.set("x-loom-graph", auth.graph);
+    if (init.body !== void 0) headers.set("content-type", "application/json");
+    let res;
+    try {
+      res = await doFetch(`${baseUrl}${path}`, {
+        ...init,
+        headers,
+        signal: options.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), options.signal]) : AbortSignal.timeout(timeoutMs),
+        // A redirect means a response already came back; following it could turn a
+        // committed write into a "connection refused" on the next hop.
+        redirect: "error"
+      });
+    } catch (err) {
+      if (!isFetchFailure(err)) throw err;
+      throw transportError(err, "request");
+    }
+    let text;
+    try {
+      text = await res.text();
+    } catch (err) {
+      throw transportError(err, "body");
+    }
+    const parsed = text ? safeJson(text) : null;
+    if (!res.ok) {
+      const code2 = parsed && typeof parsed === "object" && typeof parsed.error === "string" ? parsed.error : `http_${res.status}`;
+      throw new MemoryApiError(res.status, code2, parsed);
+    }
+    return parsed;
+  }
+  return {
+    query: (auth, body) => call(auth, "/retrieve/query", { method: "POST", body: JSON.stringify(body) }),
+    read: (auth, body) => call(auth, "/retrieve/read", { method: "POST", body: JSON.stringify(body) }),
+    remember: (auth, body) => call(auth, "/ingest/knowledge", { method: "POST", body: JSON.stringify(body) }),
+    counts: (auth) => call(auth, "/me/memory/counts"),
+    recent: (auth, n) => call(auth, `/me/memory/recent?n=${n}`),
+    graphs: (auth) => call(auth, "/me/graphs"),
+    session: (auth, body) => call(auth, "/retrieve/session", { method: "POST", body: JSON.stringify(body) }),
+    topicSources: (auth, body) => call(auth, "/retrieve/topic-sources", { method: "POST", body: JSON.stringify(body) })
+  };
+}
+var MemoryTransportError = class extends MemoryApiError {
+  constructor(kind, reason2, message2) {
+    super(503, `memory_${kind}`, { reason: reason2, message: message2 });
+    this.kind = kind;
+    this.reason = reason2;
+    this.name = "MemoryTransportError";
+  }
+  kind;
+  reason;
+};
+var NOT_SENT = {
+  ECONNREFUSED: "refused",
+  ENOTFOUND: "dns",
+  EAI_AGAIN: "dns",
+  UND_ERR_CONNECT_TIMEOUT: "connect_timeout",
+  EHOSTUNREACH: "network",
+  ENETUNREACH: "network",
+  ENETDOWN: "network"
+};
+function isFetchFailure(err) {
+  return err instanceof TypeError || err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
+}
+function transportError(err, phase) {
+  const message2 = err instanceof Error ? err.message : String(err);
+  const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+  if (timedOut) return new MemoryTransportError("timeout", void 0, message2);
+  const cause = err instanceof Error ? err.cause : void 0;
+  const reason2 = phase === "request" && typeof cause?.code === "string" ? NOT_SENT[cause.code] : void 0;
+  return reason2 ? new MemoryTransportError("unreachable", reason2, message2) : new MemoryTransportError("connection_lost", void 0, message2);
+}
+function safeJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { error: "non_json_response", body: text.slice(0, 200) };
+  }
+}
+
+// plugins/loom-memory/src/agent/failure.ts
+var TOOL_DEADLINE_MS = 25e3;
+function httpMarginMs(deadlineMs) {
+  return Math.min(1e3, Math.floor(deadlineMs / 5));
+}
+var ToolDeadlineError = class extends Error {
+  constructor(deadlineMs) {
+    super(`Tool call deadline of ${deadlineMs} ms passed.`);
+    this.deadlineMs = deadlineMs;
+  }
+  deadlineMs;
+  name = "ToolDeadlineError";
+};
+var AuthRefreshError = class extends Error {
+  constructor(reason2) {
+    super(`Loom sign-in refresh failed (${reason2}).`);
+    this.reason = reason2;
+  }
+  reason;
+  name = "AuthRefreshError";
+};
+var REASONS = {
+  refused: "the connection was refused",
+  dns: "the host name could not be resolved",
+  connect_timeout: "the connection timed out before it opened",
+  network: "the network is unreachable"
+};
+var MAYBE_SAVED = "The save may still complete on the server. Do not save it again now: search for it in a few minutes, and save again only if it is still missing.";
+var NOT_SAVED = "Nothing was sent, so nothing was saved; retry the save later.";
+var READ_RETRY = "Retry later; memory_status shows whether recall is failing too.";
+function memoryFailureMessage(error51, write = false, sent = true) {
+  let message2;
+  let delivered = sent;
+  if (error51 instanceof ToolDeadlineError) {
+    message2 = `Loom did not finish this request within ${error51.deadlineMs / 1e3} s (sign-in and the memory service included). The local worker is still running.`;
+  } else if (error51 instanceof AuthRefreshError) {
+    message2 = `Loom could not refresh its sign-in: ${{ timeout: "the token service did not answer in time", unreachable: "the token service could not be reached", invalid_response: "the token service returned an unexpected response" }[error51.reason]}.`;
+    delivered = false;
+  } else if (error51 instanceof MemoryTransportError && error51.kind === "unreachable") {
+    message2 = `The Loom memory service could not be reached: ${REASONS[error51.reason ?? ""] ?? "the connection failed"}.`;
+    delivered = false;
+  } else if (error51 instanceof MemoryTransportError && error51.kind === "timeout") {
+    message2 = "The Loom memory service did not answer in time.";
+  } else if (error51 instanceof MemoryTransportError) {
+    message2 = "The connection to the Loom memory service broke before it answered.";
+  } else if (error51 instanceof MemoryApiError && error51.status >= 500) {
+    message2 = `The Loom memory service returned an error (HTTP ${error51.status}).`;
+  }
+  if (!message2) return void 0;
+  if (!write) return `${message2} ${READ_RETRY}`;
+  return `${message2} ${delivered ? MAYBE_SAVED : NOT_SAVED}`;
+}
 
 // plugins/loom-memory/src/agent/graphs.ts
 var slug = external_exports.string().regex(/^[a-z0-9][a-z0-9-]{0,49}(\/[a-z0-9][a-z0-9-]{0,49})?$/);
-async function request(store, path, body, fetcher) {
+function checkDeadline(deadline) {
+  if (deadline && (deadline.signal.aborted || Date.now() >= deadline.at)) throw new ToolDeadlineError(deadline.ms);
+}
+async function request(store, path, body, fetcher, deadline) {
   const token = await accessToken(store.home, store.config, fetcher);
-  const send = (token2) => fetcher(`${store.config.url}${path}`, {
-    method: body === void 0 ? "GET" : "POST",
-    headers: { authorization: `Bearer ${token2}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
-    ...body === void 0 ? {} : { body: JSON.stringify(body) },
-    redirect: "error",
-    signal: AbortSignal.timeout(1e4)
-  });
+  const send = (token2) => {
+    checkDeadline(deadline);
+    return fetcher(`${store.config.url}${path}`, {
+      method: body === void 0 ? "GET" : "POST",
+      headers: { authorization: `Bearer ${token2}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      ...body === void 0 ? {} : { body: JSON.stringify(body) },
+      redirect: "error",
+      signal: deadline ? AbortSignal.any([deadline.signal, AbortSignal.timeout(1e4)]) : AbortSignal.timeout(1e4)
+    });
+  };
   let response = await send(token);
   if (response.status === 401 && store.config.oauth) response = await send(await accessToken(store.home, store.config, fetcher, token));
   if (!response.ok) {
@@ -34335,8 +35332,8 @@ async function request(store, path, body, fetcher) {
   }
   return response.json();
 }
-async function graphs(store, fetcher) {
-  const result = await request(store, "/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_graphs", arguments: {} } }, fetcher);
+async function graphs(store, fetcher, deadline) {
+  const result = await request(store, "/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_graphs", arguments: {} } }, fetcher, deadline);
   const text = result.result?.content?.find((item) => item.type === "text")?.text;
   if (result.result?.isError || !text) throw new Error("Could not verify accessible graphs. The current graph is unchanged.");
   const parsed = external_exports.object({ graphs: external_exports.array(external_exports.object({
@@ -34364,47 +35361,107 @@ function resolveGraphTarget(requested, available) {
   if (team.length > 1) throw new Error(`"${requested}" names more than one organization. Pass the team graph's slug instead: ${choices}. No configuration was changed.`);
   throw new Error(`"${requested}" is not an accessible graph slug or organization name. Accessible: ${choices}. No configuration was changed.`);
 }
-function registerGraphTools(server, routing, fetcher = fetch, notSignedIn) {
-  const run = async (fn) => {
+function registerGraphTools(server, routing, fetcher = fetch, notSignedIn, options = {}) {
+  const deadlineMs = options.toolDeadlineMs ?? TOOL_DEADLINE_MS;
+  const text = (value2) => ({ isError: true, content: [{ type: "text", text: value2 }] });
+  const run = async (fn, afterTimeout = "Retry shortly.") => {
+    const controller = new AbortController();
+    const deadline = { signal: controller.signal, at: Date.now() + deadlineMs, ms: deadlineMs };
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new ToolDeadlineError(deadlineMs));
+      }, deadlineMs);
+    });
+    const late2 = () => controller.signal.aborted || Date.now() >= deadline.at;
     try {
-      return { content: [{ type: "text", text: JSON.stringify(await fn()) }] };
-    } catch (error51) {
-      if (error51 instanceof NotConnectedError && notSignedIn) return { isError: true, content: [{ type: "text", text: await notSignedIn().catch(() => error51.message) }] };
-      return { isError: true, content: [{ type: "text", text: error51 instanceof Error && !["ZodError", "SyntaxError"].includes(error51.name) ? error51.message : "Invalid graph response. The pending data is retained." }] };
+      const value2 = await Promise.race([fn(deadline), timeout]);
+      if (late2()) throw new ToolDeadlineError(deadlineMs);
+      return { content: [{ type: "text", text: JSON.stringify(value2) }] };
+    } catch (caught) {
+      let error51 = caught;
+      if (error51 instanceof NotConnectedError && notSignedIn) {
+        const notConnected = error51;
+        if (late2()) error51 = new ToolDeadlineError(deadlineMs);
+        else try {
+          const guidance = await Promise.race([notSignedIn().catch(() => notConnected.message), timeout]);
+          if (late2()) throw new ToolDeadlineError(deadlineMs);
+          return text(guidance);
+        } catch (failed) {
+          error51 = failed;
+        }
+      }
+      if (error51 instanceof ToolDeadlineError || late2() && error51 instanceof Error && ["TimeoutError", "AbortError"].includes(error51.name)) {
+        return text(`Loom did not finish this request within ${deadlineMs / 1e3} s (sign-in included). The local worker is still running. ${afterTimeout}`);
+      }
+      return text(error51 instanceof Error && !["ZodError", "SyntaxError"].includes(error51.name) ? error51.message : "Invalid graph response. The pending data is retained.");
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
     }
   };
   server.registerTool(
     "list_graphs",
     { description: 'List accessible Loom graphs before switching. Each team organization has one team graph (isOrgDefault, label "<org> (team)") that every member can read and write without an owner creating anything \u2014 use it for work the team should share.', inputSchema: {}, annotations: { readOnlyHint: true } },
-    () => run(async () => graphs(await routing.base(), fetcher))
+    () => run(async (deadline) => graphs(await routing.base(() => checkDeadline(deadline)), fetcher, deadline))
   );
   server.registerTool(
     "list_graph_organizations",
     { description: "List organizations, your role and each organization's team graph (defaultGraph). Members already have the team graph; only owners create additional graphs.", inputSchema: {}, annotations: { readOnlyHint: true } },
-    () => run(async () => request(await routing.base(), "/me/organizations", void 0, fetcher))
+    () => run(async (deadline) => request(await routing.base(() => checkDeadline(deadline)), "/me/organizations", void 0, fetcher, deadline))
   );
   server.registerTool("create_graph", {
     description: "Create an additional graph when the user explicitly asks for a new one (organization owners only), using the same API as Loom CLI. To record work the team shares, switch to the organization's existing team graph instead. Creation does not switch sessions: call switch_graph next if requested. Check list_graphs after ambiguous failure before retrying.",
     inputSchema: { organization_id: external_exports.string().uuid(), slug, name: external_exports.string().trim().min(1).max(200) },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false }
-  }, ({ organization_id, ...input }) => run(async () => request(await routing.base(), `/me/organizations/${organization_id}/graphs`, input, fetcher)));
+  }, ({ organization_id, ...input }) => run(async (deadline) => request(await routing.base(() => checkDeadline(deadline)), `/me/organizations/${organization_id}/graphs`, input, fetcher, deadline), "The graph may still be created: check list_graphs before retrying."));
   server.registerTool("switch_graph", {
     description: `Switch this running session and its .loom.yml to an accessible graph requested by the user. graph is a slug from list_graphs, an organization name (or "org:<name>") for that organization's team graph, or empty/"personal" for personal memory. Use its current receipt; if recall failed, pass the host session_id and absolute cwd. Old queued experience and receipts stay in their original graph; subsequent capture uses the selected graph. Other running sessions keep their graph.`,
     inputSchema: { graph: external_exports.string().max(205), receipt: external_exports.string().uuid().optional(), session_id: external_exports.string().min(1).optional(), cwd: external_exports.string().optional() },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true }
-  }, ({ graph, receipt, session_id, cwd }) => run(async () => {
-    const base = await routing.base();
-    const available = await graphs(base, fetcher);
+  }, ({ graph, receipt, session_id, cwd }) => run(async (deadline) => {
+    const base = await routing.base(() => checkDeadline(deadline));
+    const available = await graphs(base, fetcher, deadline);
     const target = resolveGraphTarget(graph, available.graphs);
     if (target !== null && !slug.safeParse(target).success) throw new Error("The requested graph has a slug .loom.yml cannot hold. No configuration was changed.");
-    return routing.switchGraph({ receipt, session: session_id, cwd }, target);
-  }));
+    checkDeadline(deadline);
+    return routing.switchGraph({ receipt, session: session_id, cwd }, target, () => checkDeadline(deadline));
+  }, "The switch may still have been made: check memory_status before retrying."));
 }
 
 // plugins/loom-memory/src/agent/routing.ts
 import { join as join8 } from "node:path";
 import { randomUUID as randomUUID7 } from "node:crypto";
 import { existsSync as existsSync3, statSync as statSync5 } from "node:fs";
+var RoutingError = class extends Error {
+  /** ambiguous_cwd: the cwd's sessions went to more than one graph (`graphs`, `project`). */
+  constructor(message2, kind, detail = {}) {
+    super(message2);
+    this.kind = kind;
+    this.detail = detail;
+  }
+  kind;
+  detail;
+  name = "RoutingError";
+};
+function caughtUp(store, source, read) {
+  Object.assign(source, store.db.prepare("SELECT * FROM sources WHERE id=?").get(source.id));
+  if (!source.path || !existsSync3(source.path) || source.offset === statSync5(source.path).size) return true;
+  if (source.error !== "Catching up with transcript.") throw new Error("Complete or repair the current transcript before switching; its cursor is retained.");
+  if (read >= 99) throw new Error("Transcript is still catching up. What was read so far is kept, so retrying the graph switch continues from there.");
+  return false;
+}
+function ambiguity(project, graphs2) {
+  const bindings = graphs2.sort((a, b) => {
+    const x = a ?? "personal", y = b ?? "personal";
+    return x < y ? -1 : x > y ? 1 : 0;
+  });
+  return { project, graphs: bindings.map((graph) => graph ?? "personal"), bindings };
+}
+function bind(base, binding) {
+  base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(binding.session, binding.cwd, binding.file, binding.graph);
+}
 var Routing = class {
   constructor(home) {
     this.home = home;
@@ -34421,43 +35478,70 @@ var Routing = class {
     } else Object.assign(store.config, config2);
     return store;
   }
-  async base() {
+  /** As open(), but a store set up for the first time (schema, migrations) polls for
+   * another process's write lock instead of blocking the event loop; `waiting` runs
+   * before every retry and may throw (a deadline). */
+  async opening(config2, waiting) {
+    const key = accountKey(config2);
+    let store = this.stores.get(key);
+    if (!store) {
+      const opened = await Store.opening(this.home, { ...config2 }, waiting);
+      store = this.stores.get(key);
+      if (store) opened.close();
+      else {
+        store = opened;
+        this.stores.set(key, store);
+      }
+    }
+    Object.assign(store.config, config2);
+    return store;
+  }
+  /** `waiting`, when given, makes opening a store poll (see opening()). */
+  async base(waiting) {
     const config2 = await readConfig(this.home);
     const identity = credentialKey(config2);
     if (this.identity && this.identity !== identity) this.close();
     this.identity = identity;
-    return this.open(config2);
+    return waiting ? this.opening(config2, waiting) : this.open(config2);
   }
-  async all() {
-    const base = await this.base();
+  async all(waiting) {
+    const base = await this.base(waiting);
     const rows = base.db.prepare("SELECT graph FROM project_sessions UNION SELECT NULLIF(graph,'') graph FROM project_graphs").all();
-    return [.../* @__PURE__ */ new Set([base, ...rows.map((row) => this.open({ ...base.config, graph: row.graph ?? void 0 }))])];
+    const configs = rows.map((row) => ({ ...base.config, graph: row.graph ?? void 0 }));
+    const stores = [];
+    for (const config2 of configs) stores.push(waiting ? await this.opening(config2, waiting) : this.open(config2));
+    return [.../* @__PURE__ */ new Set([base, ...stores])];
   }
-  async select(scope = {}) {
+  /** The stores of these session bindings only, opened exactly as select() opens a
+   * binding: null is no graph header (personal), which is not the enrollment store
+   * when config.json names a graph. A damaged database of another graph is never opened. */
+  async only(bindings) {
     const base = await this.base();
+    return bindings.map((binding) => {
+      const graph = binding ?? "personal";
+      try {
+        return { graph, store: this.open({ ...base.config, graph: binding ?? void 0 }) };
+      } catch {
+        return { graph, error: "This graph's local database could not be opened." };
+      }
+    });
+  }
+  async select(scope = {}, waiting) {
+    const base = await this.base(waiting);
     if (scope.receipt) {
-      for (const store of await this.all()) {
+      for (const store of await this.all(waiting)) {
         const receipt = store.db.prepare("SELECT session FROM receipts WHERE id=?").get(scope.receipt);
         if (receipt) {
           const project = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(receipt.session);
           return { store, project: project ? { ...project, graph: store.config.graph ?? null } : void 0 };
         }
       }
-      throw new Error("This Loom receipt was not found in the current account.");
+      throw new RoutingError("This Loom receipt was not found in the current account.", "receipt_not_found");
     }
     if (scope.session) {
       const project = base.transaction(() => {
-        const existing = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(scope.session);
-        if (existing) return existing;
-        const legacy = base.db.prepare("SELECT 1 FROM sources WHERE session=? UNION SELECT 1 FROM receipts WHERE session=? LIMIT 1").get(scope.session, scope.session);
-        const selected = scope.cwd ? resolveProject(scope.cwd) : void 0;
-        const binding = {
-          session: scope.session,
-          cwd: scope.cwd ?? "",
-          file: selected?.file ?? null,
-          graph: legacy || !selected?.file ? base.config.graph ?? null : selected.graph
-        };
-        base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(binding.session, binding.cwd, binding.file, binding.graph);
+        const { binding, existing } = this.binding(base, scope.session, scope.cwd);
+        if (!existing) bind(base, binding);
         return binding;
       });
       return { store: this.open({ ...base.config, graph: project.graph ?? void 0 }), project };
@@ -34466,31 +35550,54 @@ var Routing = class {
       const project = resolveProject(scope.cwd);
       const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=?").all(project.cwd);
       const graphs2 = new Set(bindings.map((binding) => binding.graph));
-      if (graphs2.size > 1) throw new Error("Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.");
+      if (graphs2.size > 1) throw new RoutingError(
+        "Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.",
+        "ambiguous_cwd",
+        ambiguity(project, [...graphs2])
+      );
       if (bindings[0]) project.graph = bindings[0].graph;
-      return { store: this.open({ ...base.config, graph: bindings[0] || project.file ? project.graph ?? void 0 : base.config.graph }), project };
+      const config2 = { ...base.config, graph: bindings[0] || project.file ? project.graph ?? void 0 : base.config.graph };
+      return { store: waiting ? await this.opening(config2, waiting) : this.open(config2), project };
     }
-    if ((await this.all()).some((store) => store !== base)) {
-      throw new Error("Pass the current Loom receipt or an absolute project cwd so the tool uses the correct .loom.yml graph.");
+    if ((await this.all(waiting)).some((store) => store !== base)) {
+      throw new RoutingError("Pass the current Loom receipt or an absolute project cwd so the tool uses the correct .loom.yml graph.", "scope_required");
     }
     return { store: base };
   }
+  /** The session's recorded binding, or the one it would get (not written). Sessions
+   * collected before project routing keep their original graph. */
+  binding(base, session, cwd) {
+    const existing = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session);
+    if (existing) return { binding: existing, existing: true };
+    const legacy = base.db.prepare("SELECT 1 FROM sources WHERE session=? UNION SELECT 1 FROM receipts WHERE session=? LIMIT 1").get(session, session);
+    const selected = cwd ? resolveProject(cwd) : void 0;
+    return { existing: false, binding: {
+      session,
+      cwd: cwd ?? "",
+      file: selected?.file ?? null,
+      graph: legacy || !selected?.file ? base.config.graph ?? null : selected.graph
+    } };
+  }
   /** Caller holds capture.lock. The journal makes partial cross-database progress
-   * restartable: target cursors are installed once, before their sources activate. */
-  async recover() {
-    const base = await this.base();
+   * restartable: target cursors are installed once, before their sources activate. No
+   * wait for another process's SQLite write lock blocks the event loop: each is polled,
+   * and `waiting` runs before every retry and may throw (a deadline) to stop; what was
+   * not done yet is done by the next recovery. */
+  async recover(waiting = () => {
+  }) {
+    const base = await this.base(waiting);
     for (const row of base.db.prepare("SELECT value FROM graph_switches").all()) {
       const change = JSON.parse(row.value);
-      const old = this.open({ ...base.config, graph: change.from ?? void 0 });
-      const next = this.open({ ...base.config, graph: change.graph ?? void 0 });
+      const old = await this.opening({ ...base.config, graph: change.from ?? void 0 }, waiting);
+      const next = await this.opening({ ...base.config, graph: change.graph ?? void 0 }, waiting);
       if (change.phase === "prepared") {
-        old.transaction(() => {
+        await old.writeTransaction(() => {
           for (const source of change.sources) {
             old.db.prepare("UPDATE sources SET sealed=1,ended=1,error=NULL,path='' WHERE id=?").run(source.id);
             old.db.prepare("UPDATE segments SET closed=1 WHERE source=?").run(source.id);
           }
-        });
-        next.transaction(() => {
+        }, waiting);
+        await next.writeTransaction(() => {
           if (next.get(`switch:${change.id}`, false)) return;
           for (const source of change.sources) {
             const segment = `agent:${randomUUID7()}`;
@@ -34502,56 +35609,96 @@ var Routing = class {
 						 session_identity=COALESCE(excluded.session_identity,sources.session_identity)`).run(source.id, source.session, source.path, source.offset, source.identity, source.tail_hash, segment, Date.now(), source.client_context ?? null, source.session_identity ?? null);
           }
           next.set(`switch:${change.id}`, true);
-        });
+        }, waiting);
         writeProjectGraph(change.file, change.graph);
-        base.transaction(() => {
+        await base.writeTransaction(() => {
           base.db.prepare("INSERT OR REPLACE INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(change.session, change.cwd, change.file, change.graph);
           change.phase = "applied";
           base.db.prepare("UPDATE graph_switches SET value=? WHERE session=?").run(JSON.stringify(change), change.session);
-        });
+        }, waiting);
       }
-      next.transaction(() => {
+      await next.writeTransaction(() => {
         for (const source of change.sources) next.db.prepare("UPDATE sources SET sealed=0 WHERE id=?").run(source.id);
-      });
-      base.db.prepare("DELETE FROM graph_switches WHERE session=?").run(change.session);
+      }, waiting);
+      await base.writeTransaction(() => base.db.prepare("DELETE FROM graph_switches WHERE session=?").run(change.session), waiting);
     }
   }
-  async switchGraph(scope, graph) {
+  /** `proceed` throws once the caller's answer has gone out (a tool deadline). It is
+   * checked once the capture lock is held, while recovering, before and inside every
+   * catch-up read, while waiting for SQLite's write lock (polled, so the caller's deadline
+   * timer still fires), and last inside the write transaction that records the binding or
+   * journals the switch. A call that runs past its answer changes no graph and writes no
+   * binding after it: the only thing it may have committed is, before the deadline, a new
+   * session's binding to the graph it is already captured to, and the catch-up reads of
+   * that graph, which capture would make anyway. */
+  async switchGraph(scope, graph, proceed = () => {
+  }) {
     return captureLock(this.home, async () => {
-      await this.recover();
-      const base = await this.base();
-      const selected = await this.select(scope);
+      proceed();
+      await this.recover(proceed);
+      const base = await this.base(proceed);
       let session = scope.session;
-      if (scope.receipt) session = selected.store.db.prepare("SELECT session FROM receipts WHERE id=? AND state='open'").get(scope.receipt)?.session;
+      if (scope.receipt) {
+        const selected = await this.select({ receipt: scope.receipt }, proceed);
+        session = selected.store.db.prepare("SELECT session FROM receipts WHERE id=? AND state='open'").get(scope.receipt)?.session;
+      } else if (!session) await this.select(scope, proceed);
       if (!session) throw new Error("Switching a running session requires its current receipt or session_id. Use cwd with session_id when recall was unavailable.");
-      let binding = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session);
-      if (!binding) binding = (await this.select({ session, cwd: scope.cwd })).project;
+      const { binding, existing } = this.binding(base, session, scope.cwd);
       if (!binding.cwd && scope.cwd) Object.assign(binding, resolveProject(scope.cwd));
       if (!binding.cwd) throw new Error("Pass the absolute project cwd to establish .loom.yml before switching.");
-      const current = this.open({ ...base.config, graph: binding.graph ?? void 0 });
+      const current = await this.opening({ ...base.config, graph: binding.graph ?? void 0 }, proceed);
       const file2 = binding.file ?? join8(binding.cwd, ".loom.yml");
+      const unchanged = () => {
+        proceed();
+        if (existing) return true;
+        const now = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session);
+        if (!now) return false;
+        if (now.cwd !== binding.cwd || (now.file ?? null) !== (binding.file ?? null) || (now.graph ?? null) !== (binding.graph ?? null)) {
+          throw new Error("This session started capturing to another graph while switching. Nothing was changed; retry the switch.");
+        }
+        return true;
+      };
+      proceed();
       if ((binding.graph ?? null) === graph) {
-        writeProjectGraph(file2, graph);
-        base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file2, session);
+        let snapshot;
+        try {
+          await base.writeTransaction(() => {
+            snapshot = void 0;
+            if (!unchanged()) bind(base, binding);
+            base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file2, session);
+            snapshot = projectFileSnapshot(file2);
+            snapshot.written(writeProjectGraph(file2, graph));
+          }, proceed);
+        } catch (error51) {
+          snapshot?.undo();
+          throw error51;
+        }
         return { switched: false, graph: graph ?? "personal", file: file2 };
       }
       const sources = current.sources().filter((source) => !source.sealed && source.session === session);
+      let bound = existing;
+      if (!bound && sources.length) {
+        await base.writeTransaction(() => {
+          if (!unchanged()) bind(base, binding);
+        }, proceed);
+        bound = true;
+      }
       for (const source of sources) {
-        for (let i = 0; i < 100; i++) {
-          collect(current, source.id);
-          const refreshed = current.db.prepare("SELECT * FROM sources WHERE id=?").get(source.id);
-          Object.assign(source, refreshed);
-          if (!source.path || !existsSync3(source.path) || source.offset === statSync5(source.path).size) break;
-          if (source.error !== "Catching up with transcript.") throw new Error("Complete or repair the current transcript before switching; its cursor is retained.");
-          if (i === 99) throw new Error("Transcript is still catching up. Retry the graph switch shortly.");
+        for (let i = 0; ; i++) {
+          await new Promise((resolve3) => setImmediate(resolve3));
+          proceed();
+          await collectWaiting(current, source.id, proceed);
+          if (caughtUp(current, source, i)) break;
         }
       }
-      const change = { id: randomUUID7(), session, from: binding.graph, graph, file: file2, cwd: binding.cwd, sources, phase: "prepared" };
-      base.transaction(() => {
+      await base.writeTransaction(() => {
+        const accepted = unchanged() || bound;
+        if (!accepted) bind(base, binding);
+        const change = { id: randomUUID7(), session, from: binding.graph, graph, file: file2, cwd: binding.cwd, sources, phase: "prepared" };
         for (const destination of [change.from, graph]) base.db.prepare("INSERT OR IGNORE INTO project_graphs VALUES (?)").run(destination ?? "");
         base.db.prepare("INSERT INTO graph_switches VALUES (?,?)").run(session, JSON.stringify(change));
-      });
-      await this.recover();
+      }, proceed);
+      await this.recover(proceed);
       return { switched: true, graph: graph ?? "personal", file: file2, effective: "subsequent_capture", feedback: "existing_receipts_keep_original_graph" };
     });
   }
@@ -40542,7 +41689,7 @@ var Protocol = class {
           }
         };
       }
-      const cancel = (reason) => {
+      const cancel = (reason2) => {
         this._responseHandlers.delete(messageId);
         this._progressHandlers.delete(messageId);
         this._cleanupTimeout(messageId);
@@ -40551,10 +41698,10 @@ var Protocol = class {
           method: "notifications/cancelled",
           params: {
             requestId: messageId,
-            reason: String(reason)
+            reason: String(reason2)
           }
         }, { relatedRequestId, resumptionToken, onresumptiontoken }).catch((error52) => this._onerror(new Error(`Failed to send cancellation: ${error52}`)));
-        const error51 = reason instanceof McpError ? reason : new McpError(ErrorCode.RequestTimeout, String(reason));
+        const error51 = reason2 instanceof McpError ? reason2 : new McpError(ErrorCode.RequestTimeout, String(reason2));
         reject(error51);
       };
       this._responseHandlers.set(messageId, (response) => {
@@ -42494,73 +43641,9 @@ var EMPTY_COMPLETION_RESULT = {
   }
 };
 
-// plugins/loom-memory/src/memory.ts
-var MemoryApiError = class extends Error {
-  constructor(status2, code, detail) {
-    super(`memory ${status2} ${code}`);
-    this.status = status2;
-    this.code = code;
-    this.detail = detail;
-    this.name = "MemoryApiError";
-  }
-  status;
-  code;
-  detail;
-  /** 토큰이 죽었다 — 커넥터에게 다시 인가받으라고 말해야 하는 유일한 경우 */
-  get isAuth() {
-    return this.status === 401;
-  }
-};
-var DEFAULT_TIMEOUT_MS = 3e4;
-function createMemoryClient(baseUrl, options = {}) {
-  const doFetch = options.fetch ?? globalThis.fetch;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  async function call(auth, path, init = {}) {
-    const headers = new Headers(init.headers);
-    headers.set("authorization", `Bearer ${auth.token}`);
-    if (auth.graph) headers.set("x-loom-graph", auth.graph);
-    if (init.body !== void 0) headers.set("content-type", "application/json");
-    let res;
-    try {
-      res = await doFetch(`${baseUrl}${path}`, {
-        ...init,
-        headers,
-        signal: AbortSignal.timeout(timeoutMs)
-      });
-    } catch (err) {
-      const message2 = err instanceof Error ? err.message : String(err);
-      throw new MemoryApiError(503, "memory_unreachable", message2);
-    }
-    const text = await res.text();
-    const parsed = text ? safeJson(text) : null;
-    if (!res.ok) {
-      const code = parsed && typeof parsed === "object" && typeof parsed.error === "string" ? parsed.error : `http_${res.status}`;
-      throw new MemoryApiError(res.status, code, parsed);
-    }
-    return parsed;
-  }
-  return {
-    query: (auth, body) => call(auth, "/retrieve/query", { method: "POST", body: JSON.stringify(body) }),
-    read: (auth, body) => call(auth, "/retrieve/read", { method: "POST", body: JSON.stringify(body) }),
-    remember: (auth, body) => call(auth, "/ingest/knowledge", { method: "POST", body: JSON.stringify(body) }),
-    counts: (auth) => call(auth, "/me/memory/counts"),
-    recent: (auth, n) => call(auth, `/me/memory/recent?n=${n}`),
-    graphs: (auth) => call(auth, "/me/graphs"),
-    session: (auth, body) => call(auth, "/retrieve/session", { method: "POST", body: JSON.stringify(body) }),
-    topicSources: (auth, body) => call(auth, "/retrieve/topic-sources", { method: "POST", body: JSON.stringify(body) })
-  };
-}
-function safeJson(text) {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return { error: "non_json_response", body: text.slice(0, 200) };
-  }
-}
-
 // plugins/loom-memory/src/agent/bug-report.ts
 import { randomUUID as randomUUID8 } from "node:crypto";
-import { open } from "node:fs/promises";
+import { open as open2 } from "node:fs/promises";
 import { arch, platform, release } from "node:os";
 var VERSION = "0.4.6";
 var MAX_TRANSCRIPT_BYTES = 1536 * 1024;
@@ -42593,7 +43676,7 @@ function scrub(text, store) {
 async function transcript(store, session) {
   const sources = store.sources().filter((source) => source.session === session && source.path && !source.sealed);
   if (sources.length !== 1) throw new Error("No unique registered transcript for this session. Prepare without an attachment or pass the correct receipt/session_id.");
-  const file2 = await open(sources[0].path, "r").catch(() => {
+  const file2 = await open2(sources[0].path, "r").catch(() => {
     throw new Error("The registered transcript cannot be read. Prepare without an attachment.");
   });
   try {
@@ -42644,7 +43727,7 @@ function registerBugReportTools(server, getStore, fetcher = fetch) {
     try {
       return json2(await fn(await getStore(scope)));
     } catch (error51) {
-      return json2({ error: error51 instanceof Error && error51.name === "Error" ? error51.message : "Bug report preparation failed. Check memory_status and retry preparation." }, true);
+      return json2({ error: error51 instanceof Error && (error51.name === "Error" || error51 instanceof RoutingError) ? error51.message : "Bug report preparation failed. Check memory_status and retry preparation." }, true);
     }
   };
   server.registerTool("prepare_bug_report", {
@@ -42735,8 +43818,8 @@ function registerBugReportTools(server, getStore, fetcher = fetch) {
       });
       if ([400, 401, 403, 413, 429].includes(response.status)) {
         store.db.prepare("UPDATE bug_report_drafts SET state='prepared' WHERE id=?").run(draft_id);
-        const reason = { 400: "invalid_request", 401: "authentication_required", 403: "permission_denied", 413: "report_too_large", 429: "too_many_reports" }[response.status];
-        return json2({ error: reason, status: response.status, message: "Report rejected. The draft is retained. Check authentication/server support or limits before retrying." }, true);
+        const reason2 = { 400: "invalid_request", 401: "authentication_required", 403: "permission_denied", 413: "report_too_large", 429: "too_many_reports" }[response.status];
+        return json2({ error: reason2, status: response.status, message: "Report rejected. The draft is retained. Check authentication/server support or limits before retrying." }, true);
       }
       const result = external_exports.object({ ok: external_exports.literal(true), id: external_exports.string().uuid(), created_at: external_exports.string().datetime() }).safeParse(await response.json());
       if (!response.ok || !result.success) throw new Error("Uncertain response");
@@ -42837,6 +43920,8 @@ function explain(error51) {
   if (error51.status === 404 && !SESSION_NOT_FOUND_CODES.has(error51.code)) return new Error(SERVER_TOO_OLD);
   const detail = error51.detail?.detail;
   if (error51.code === "read_timeout") return new Error("The session read hit the memory service's deadline (read_timeout). Retry, or ask for a smaller limit.");
+  const failure = memoryFailureMessage(error51);
+  if (failure) return new Error(failure);
   if (typeof detail === "string" && [400, 404].includes(error51.status)) return new Error(`${error51.code}: ${detail.replace(/\bwith fetch\b/g, "with memory_read")}`);
   return error51;
 }
@@ -42915,19 +44000,67 @@ function expose(store, id, refs) {
   });
 }
 var HEARTBEAT_META = "loom-memory/heartbeat";
-function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
+function createAgentServer(source, fetcher = fetch, status2, notSignedIn, options = {}) {
+  const deadlineMs = options.toolDeadlineMs ?? TOOL_DEADLINE_MS;
   const server = new McpServer({ name: "loom-memory", version: "0.4.6" }, { instructions: SERVER_INSTRUCTIONS });
   const getStore = async (scope) => typeof source === "function" ? source(scope) : source;
   registerBugReportTools(server, getStore, fetcher);
-  const memoryFor = (store) => createMemoryClient(store.config.url, { fetch: fetcher });
-  const authFor = async (store) => ({ token: await accessToken(store.home, store.config, fetcher), graph: store.config.graph });
-  const json2 = (value2) => ({ content: [{ type: "text", text: JSON.stringify(value2) }] });
-  const run = async (fn, scope = {}) => {
+  const memoryFor = (store, call) => createMemoryClient(store.config.url, { signal: call.http, fetch: (async (url2, init) => {
+    init?.signal?.throwIfAborted();
+    if (Date.now() >= call.httpDeadlineAt) throw new ToolDeadlineError(deadlineMs);
+    call.sent = true;
+    return fetcher(url2, init);
+  }) });
+  const authFor = async (store) => {
     try {
-      return json2(await fn(await getStore(scope)));
+      return { token: await accessToken(store.home, store.config, fetcher), graph: store.config.graph };
     } catch (error51) {
-      if (error51 instanceof NotConnectedError && notSignedIn) return { ...json2({ error: await notSignedIn().catch(() => error51.message) }), isError: true };
+      if (!(error51 instanceof Error)) throw error51;
+      if (["TimeoutError", "AbortError"].includes(error51.name)) throw new AuthRefreshError("timeout");
+      if (error51.name === "TypeError") throw new AuthRefreshError("unreachable");
+      if (["ZodError", "SyntaxError"].includes(error51.name)) throw new AuthRefreshError("invalid_response");
+      throw error51;
+    }
+  };
+  const json2 = (value2) => ({ content: [{ type: "text", text: JSON.stringify(value2) }] });
+  const run = async (fn, scope = {}, write = false) => {
+    const controller = new AbortController();
+    const httpMs = deadlineMs - httpMarginMs(deadlineMs);
+    const call = {
+      signal: controller.signal,
+      http: AbortSignal.any([controller.signal, AbortSignal.timeout(httpMs)]),
+      httpDeadlineAt: Date.now() + httpMs,
+      sent: false
+    };
+    const deadlineAt = Date.now() + deadlineMs;
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new ToolDeadlineError(deadlineMs));
+      }, deadlineMs);
+    });
+    try {
+      return json2(await Promise.race([(async () => fn(await getStore(scope), call))(), deadline]));
+    } catch (caught) {
+      let error51 = caught;
+      if (error51 instanceof NotConnectedError && notSignedIn) {
+        const notConnected = error51;
+        if (controller.signal.aborted || Date.now() >= deadlineAt) error51 = new ToolDeadlineError(deadlineMs);
+        else try {
+          const guidance = await Promise.race([notSignedIn().catch(() => notConnected.message), deadline]);
+          if (controller.signal.aborted || Date.now() >= deadlineAt) throw new ToolDeadlineError(deadlineMs);
+          return { ...json2({ error: guidance }), isError: true };
+        } catch (late2) {
+          error51 = late2;
+        }
+      }
+      const failure = memoryFailureMessage(error51, write, call.sent);
+      if (failure) return { ...json2({ error: failure }), isError: true };
       return { ...json2({ error: error51 instanceof Error && !["ZodError", "SyntaxError"].includes(error51.name) ? error51.message : "Invalid Loom configuration or response." }), isError: true };
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
     }
   };
   server.registerTool("memory_search", {
@@ -42940,9 +44073,10 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
       types: external_exports.array(external_exports.enum(["knowledge", "topic", "episode"])).min(1).optional().describe("Restrict result kinds. Default: all three.")
     },
     annotations: { readOnlyHint: true }
-  }, async ({ query, receipt, cwd, limit, types }) => run(async (store) => {
+  }, async ({ query, receipt, cwd, limit, types }) => run(async (store, call) => {
     if (receipt) active(store, receipt);
-    const result = await memoryFor(store).query(await authFor(store), { text: query, limit, types });
+    const result = await memoryFor(store, call).query(await authFor(store), { text: query, limit, types });
+    call.signal.throwIfAborted();
     expose(store, receipt, result.results.map((hit) => hit.ref));
     return result.results.some((hit) => hit.type === "episode" || hit.ref.startsWith("ep:")) ? { ...result, next: "ep: results are single utterances. read_session with ref: <ep ref> reads the meeting or conversation around one in order." } : result;
   }, { receipt, cwd }));
@@ -42950,9 +44084,10 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
     description: "Read exact stored evidence using refs returned by recall or memory_search. An episode carries its session_id when it has one; read_session reads that session in order.",
     inputSchema: { refs: external_exports.array(ref).min(1).max(5), receipt: receiptArg, cwd: cwdArg },
     annotations: { readOnlyHint: true }
-  }, async ({ refs, receipt, cwd }) => run(async (store) => {
+  }, async ({ refs, receipt, cwd }) => run(async (store, call) => {
     if (receipt) active(store, receipt);
-    const result = await memoryFor(store).read(await authFor(store), { refs, max_chars_per_item: 8e3 });
+    const result = await memoryFor(store, call).read(await authFor(store), { refs, max_chars_per_item: 8e3 });
+    call.signal.throwIfAborted();
     expose(store, receipt, result.results.map((hit) => hit.ref));
     return result;
   }, { receipt, cwd }));
@@ -42970,9 +44105,10 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
       cwd: cwdArg
     },
     annotations: { readOnlyHint: true }
-  }, async ({ receipt, cwd, ...args }) => run(async (store) => {
+  }, async ({ receipt, cwd, ...args }) => run(async (store, call) => {
     if (receipt) active(store, receipt);
-    const result = await readSession(memoryFor(store), await authFor(store), args);
+    const result = await readSession(memoryFor(store, call), await authFor(store), args);
+    call.signal.throwIfAborted();
     if (args.ref) expose(store, receipt, [args.ref]);
     return result;
   }, { receipt, cwd }));
@@ -42980,7 +44116,7 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
     description: "Save a durable fact the user explicitly wants remembered. Search first. This writes user-sourced knowledge; do not use it for your own guesses. Experiences are captured automatically.",
     inputSchema: { content: external_exports.string().min(1), title: external_exports.string().optional(), receipt: receiptArg, cwd: cwdArg },
     annotations: { readOnlyHint: false, destructiveHint: false }
-  }, async ({ content, title, receipt, cwd }) => run(async (store) => memoryFor(store).remember(await authFor(store), { content, title }), { receipt, cwd }));
+  }, async ({ content, title, receipt, cwd }) => run(async (store, call) => memoryFor(store, call).remember(await authFor(store), { content, title }), { receipt, cwd }, true));
   server.registerTool("report_memory_use", {
     description: "Report the complete set of offered memories actually used on this turn, just before finishing. Empty means explicitly none. Only a completed turn sends feedback; a missing report stays unknown.",
     inputSchema: { receipt: external_exports.string().uuid(), picked: external_exports.array(ref).max(64) },
@@ -43002,7 +44138,8 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn) {
     if (!status2) return run((store) => store.status());
     try {
       return json2(await status2({ receipt, cwd }, { startLogin: extra._meta?.[HEARTBEAT_META] !== true }));
-    } catch {
+    } catch (error51) {
+      if (error51 instanceof RoutingError) return { ...json2({ error: error51.message }), isError: true };
       return { ...json2({ error: "Loom status is temporarily unavailable. Existing queues are retained." }), isError: true };
     }
   });
@@ -43192,21 +44329,29 @@ async function finishLoginFromUrl(home, callbackUrl) {
   }
   const url2 = new URL(pasted);
   if (url2.searchParams.get("error")) throw new LoginError("The sign-in was cancelled or refused. Open the login link again.");
-  const code = url2.searchParams.get("code"), state = url2.searchParams.get("state");
-  if (!code || !state) throw new LoginError("callback_url has no code and state. Paste the full address, including everything after the ?.");
+  const code2 = url2.searchParams.get("code"), state = url2.searchParams.get("state");
+  if (!code2 || !state) throw new LoginError("callback_url has no code and state. Paste the full address, including everything after the ?.");
   const response = await fetch(
-    `${loopback(live.port, CALLBACK_PATH)}?${new URLSearchParams({ code, state })}`,
+    `${loopback(live.port, CALLBACK_PATH)}?${new URLSearchParams({ code: code2, state })}`,
     { redirect: "error", signal: AbortSignal.timeout(3e4) }
   );
   const outcome2 = decodeURIComponent(response.headers.get("x-loom-login") ?? "");
+  const warning = decodeURIComponent(response.headers.get(WARNING_HEADER) ?? "");
+  const saved = response.headers.get(SAVED_HEADER) === "1";
   await response.body?.cancel();
   if (outcome2 !== "signed_in" && outcome2 !== ALREADY_CONNECTED) {
+    if (saved && outcome2) throw new LoginError(outcome2);
     if (isConnected(await currentEnrollment(home))) return ALREADY_CONNECTED;
     throw new LoginError(outcome2 || "The sign-in could not be completed. Open the login link again.");
   }
+  if (outcome2 === "signed_in" && warning) return { signed_in: warning };
   return outcome2;
 }
-function page(response, status2, title, body, outcome2) {
+var WARNING_HEADER = "x-loom-login-warning";
+var SAVED_HEADER = "x-loom-login-saved";
+var SavedLoginError = class extends LoginError {
+};
+function page(response, status2, title, body, outcome2, extra = {}) {
   if (response.headersSent) return;
   const escape2 = (text) => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
   response.writeHead(status2, {
@@ -43215,7 +44360,8 @@ function page(response, status2, title, body, outcome2) {
     "referrer-policy": "no-referrer",
     "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
     "x-content-type-options": "nosniff",
-    ...outcome2 ? { "x-loom-login": encodeURIComponent(outcome2) } : {}
+    ...outcome2 ? { "x-loom-login": encodeURIComponent(outcome2) } : {},
+    ...extra
   });
   response.end(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>${escape2(title)}</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1rem;color:#222}</style></head><body><h1>${escape2(title)}</h1><p>${escape2(body)}</p></body></html>`);
 }
@@ -43302,12 +44448,12 @@ async function runLoginListener(home = dataHome(), options = {}) {
     })) authorize.searchParams.set(name, value2);
     return authorize.toString();
   }
-  async function exchange(code, state) {
+  async function exchange(code2, state) {
     const digest3 = state ? digestOf(state) : "";
     const flow = flows.get(digest3);
     flows.delete(digest3);
     if (!flow || Date.now() - flow.createdAt > callbackTtl) throw new LoginError("This sign-in does not belong to a current Loom login on this machine, or it expired. Open the login link again.");
-    if (!code) throw new LoginError("The sign-in did not return an authorization code.");
+    if (!code2) throw new LoginError("The sign-in did not return an authorization code.");
     const connected = await currentEnrollment(home);
     if (signedIn || connected?.oauth && !connected.oauth.needsReconnect) return false;
     if (enrollmentUrl(await currentEnrollment(home)) !== issuer || flow.client.issuer !== issuer) {
@@ -43318,7 +44464,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
       headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
       body: new URLSearchParams({
         grant_type: "authorization_code",
-        code,
+        code: code2,
         code_verifier: flow.verifier,
         client_id: flow.client.clientId,
         redirect_uri: flow.client.redirectUri
@@ -43329,13 +44475,15 @@ async function runLoginListener(home = dataHome(), options = {}) {
     if (!response.ok) throw new LoginError(`Loom did not accept this sign-in; the code is valid for ${CODE_TTL_TEXT} after signing in. Open the login link again.`);
     const tokens = tokensSchema.parse(await response.json());
     const userId = external_exports.string().uuid().parse(decodeJwt(tokens.access_token).sub);
+    let released2;
     try {
-      await enroll(home, tokens, userId, fetcher, issuer);
+      released2 = await enroll(home, tokens, userId, fetcher, issuer);
     } catch (error51) {
       if (error51 instanceof AlreadyConnectedError) return false;
+      if (error51 instanceof AuthLockReleaseError) throw new SavedLoginError(`Your Loom sign-in was saved, but ${error51.message}`);
       throw new LoginError(error51 instanceof Error && error51.name === "Error" ? error51.message : "Loom account verification failed.");
     }
-    return true;
+    return released2 ? `Your Loom sign-in was saved, but ${released2.message}` : true;
   }
   async function handle(request2, response) {
     if (![`127.0.0.1:${port}`, `localhost:${port}`].includes(request2.headers.host ?? "")) {
@@ -43427,7 +44575,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
         won = await exchange(url2.searchParams.get("code"), url2.searchParams.get("state"));
       } catch (error51) {
         const message2 = error51 instanceof LoginError ? error51.message : "The sign-in could not be completed. Open the login link again.";
-        page(response, 400, "Loom sign-in failed", message2, message2);
+        page(response, 400, "Loom sign-in failed", message2, message2, error51 instanceof SavedLoginError ? { [SAVED_HEADER]: "1" } : {});
         return;
       }
       if (!won) {
@@ -43439,7 +44587,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
         await options.onFinished?.();
       } catch {
       }
-      page(response, 200, "Loom is connected", "You can close this tab and return to your coding agent. Memory capture and recall start by themselves.", "signed_in");
+      page(response, 200, "Loom is connected", "You can close this tab and return to your coding agent. Memory capture and recall start by themselves." + (typeof won === "string" ? ` ${won}` : ""), "signed_in", typeof won === "string" ? { [WARNING_HEADER]: encodeURIComponent(won) } : {});
       if (!liveFlows()) resolveEnd("signed_in");
     });
     callbacks = run.catch(() => {
@@ -43541,10 +44689,10 @@ var LINK_SHAPE = /^http:\/\/127\.0\.0\.1:(\d{4,5})\/login\/[A-Za-z0-9_-]{32,64}$
 function shown(link) {
   return link && LINK_SHAPE.test(link.url) && link.url.match(LINK_SHAPE)[1] === String(link.port) ? link : void 0;
 }
-function loginGuidance(given, cliPath) {
+function loginGuidance(given, cliPath, requestReady = true) {
   const link = shown(given);
   if (!link) {
-    return "Loom memory is not signed in, so automatic capture and recall are off. A login link could not be prepared right now (read memory_status to try again). Meanwhile the person can sign in through the host: open /mcp, choose the remote Loom server (plugin:loom-memory:loom), Authenticate, then call its connect_collector with memory_status's request and pass the encrypted result to the local complete_connection.";
+    return "Loom memory is not signed in, so automatic capture and recall are off. A login link could not be prepared right now (read memory_status to try again). Meanwhile the person can sign in through the host: open /mcp, choose the remote Loom server (plugin:loom-memory:loom), Authenticate, then " + (requestReady ? "call its connect_collector with memory_status's request and pass the encrypted result to the local complete_connection." : "call its connect_collector only once memory_status returns a request (none could be prepared now; request_error says why), and pass the encrypted result to the local complete_connection.");
   }
   const port = Math.trunc(link.port);
   const cli = cliPath ? `node ${shellQuote(cliPath)} login` : "the plugin's `node dist/cli.js login`";
@@ -43553,6 +44701,7 @@ function loginGuidance(given, cliPath) {
 var loginLine = (link) => shown(link) ? `Loom memory is off until you sign in: ${link.url} (browser on another machine? ask the agent). If /mcp says the \`loom\` server needs authentication, that is a separate optional connection: this sign-in alone turns on capture and recall.` : "Loom memory is off until you sign in: ask the agent for a login link.";
 
 // plugins/loom-memory/src/agent/runtime.ts
+var HEARTBEAT_LOCK_WAIT_MS = 2e3;
 async function adoptEnrollment(routing) {
   for (const pending of await routing.all()) {
     pending.set("delivery", { retryAt: 0, failures: 0, lastSuccess: 0 });
@@ -43561,14 +44710,27 @@ async function adoptEnrollment(routing) {
 }
 function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
   const routing = new Routing(home);
-  let busy = false;
+  let busy2 = false;
   async function getStore(scope = {}) {
     return (await routing.select(scope)).store;
   }
+  async function prepareRequest(lockWaitMs) {
+    try {
+      return { request: await connectionRequest(home, lockWaitMs) };
+    } catch (error51) {
+      const prepared = preparedDespiteRelease(error51);
+      if (prepared) return { request: prepared, request_note: releaseNote(error51) };
+      if (error51 instanceof AuthLockReleaseError) return { request: null, request_error: `The connect_collector request could not be returned: ${error51.message} Read memory_status again shortly for it.` };
+      if (error51 instanceof AuthBusyError) return { request: null, request_error: "The connect_collector request could not be prepared because Loom authentication is busy; read memory_status again shortly for it." };
+      if (error51 instanceof AuthLockFaultError) return { request: null, request_error: `The connect_collector request could not be prepared: ${error51.message} Retrying will not help until that is fixed.` };
+      return { request: null, request_error: `The connect_collector request could not be prepared: Loom's local data directory (${home}) could not be written, or a sign-in key could not be generated. Retrying will not help until that is fixed: check that the directory and its connection.json are writable files the current user owns.` };
+    }
+  }
   async function signIn(start = true) {
-    if (!start) return { request: await connectionRequest(home) };
+    if (!start) return await prepareRequest(HEARTBEAT_LOCK_WAIT_MS);
     const link = await loginLink(home, { launch: options.launch, waitMs: options.loginWaitMs }).catch(() => void 0);
-    return { ...link ? { login_url: link.url } : {}, login: loginGuidance(link, options.cliPath), request: await connectionRequest(home) };
+    const prepared = await prepareRequest();
+    return { ...link ? { login_url: link.url } : {}, login: loginGuidance(link, options.cliPath, prepared.request !== null), ...prepared };
   }
   async function notSignedIn() {
     const link = await loginLink(home, { launch: options.launch, waitMs: options.loginWaitMs }).catch(() => void 0);
@@ -43577,14 +44739,23 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
   async function status2(scope = {}, statusOptions = {}) {
     const start = statusOptions.startLogin ?? true;
     try {
-      const selected = scope.cwd || scope.receipt ? await routing.select(scope) : { store: await routing.base(), project: void 0 };
+      const base = await routing.base();
+      let selected = { store: base, project: void 0 };
+      if (scope.cwd || scope.receipt) {
+        try {
+          selected = await routing.select(scope);
+        } catch (error51) {
+          if (!(error51 instanceof RoutingError) || error51.kind !== "ambiguous_cwd") throw error51;
+          return ambiguous(base, error51, start);
+        }
+      }
       const current = selected.store;
       if (current.config.oauth?.needsReconnect) return { ...current.status(), connection: "authentication_required", ...await signIn(start) };
       return {
         ...current.status(),
         ...readSettings(home, selected.project?.file),
         project: selected.project,
-        pendingSwitches: (await routing.base()).db.prepare("SELECT session FROM graph_switches").all(),
+        pendingSwitches: base.db.prepare("SELECT session FROM graph_switches").all(),
         graphs: (await routing.all()).map((store) => ({ graph: store.config.graph ?? "personal", ...store.status() })),
         connection: "connected",
         account: current.config.userId,
@@ -43595,8 +44766,29 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
       throw error51;
     }
   }
-  const server = createAgentServer(getStore, fetcher, status2, notSignedIn);
-  registerGraphTools(server, routing, fetcher, notSignedIn);
+  async function ambiguous(base, error51, start) {
+    const graphs2 = error51.detail.graphs ?? [];
+    const selection = { graphs: graphs2, error: `Sessions in this directory were captured to more than one graph (${graphs2.join(", ")}), so status cannot choose one without the current turn's receipt. The recall and queue of each of these graphs are listed under graphs.` };
+    const project = error51.detail.project;
+    const all = (await routing.only(error51.detail.bindings ?? [])).map(({ graph, store, error: error52 }) => {
+      if (!store) return { graph, error: error52 };
+      try {
+        return { graph, ...store.status() };
+      } catch {
+        return { graph, error: "This graph's local database could not be read." };
+      }
+    });
+    const common = { graph: null, selection, project, graphs: all, account: base.config.userId };
+    if (base.config.oauth?.needsReconnect) return { ...common, connection: "authentication_required", ...await signIn(start) };
+    return {
+      ...readSettings(home, project?.file),
+      ...common,
+      pendingSwitches: base.db.prepare("SELECT session FROM graph_switches").all(),
+      connection: "connected"
+    };
+  }
+  const server = createAgentServer(getStore, fetcher, status2, notSignedIn, { toolDeadlineMs: options.toolDeadlineMs });
+  registerGraphTools(server, routing, fetcher, notSignedIn, { toolDeadlineMs: options.toolDeadlineMs });
   server.registerTool("complete_connection", {
     description: "Finish Loom plugin sign-in when the login link cannot finish it by itself. Pass exactly one of: `encrypted`, the encrypted result of the remote `loom` server's connect_collector (called with memory_status's request); or `callback_url`, the full address of the page a browser on another machine ended on after signing in through a direct link from `cli.js login` (it starts with http://127.0.0.1:<login port>/callback?code= and failed to load; it works for 2 minutes after signing in). Credentials are verified against Loom and saved privately; capture and recall start automatically. Never pass a token, and never a URL or key from anywhere else.",
     inputSchema: {
@@ -43628,15 +44820,17 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
         return { isError: true, content: [{ type: "text", text: `${error51 instanceof LoginError ? error51.message : "Sign-in could not be completed."} Existing capture queues are retained.` }] };
       }
       if (outcome2 === ALREADY_CONNECTED) return await done("Loom was already connected on this machine; nothing was changed.", false);
-      return await done();
+      return await done(typeof outcome2 === "object" ? outcome2.signed_in : void 0);
     }
+    let released2;
     try {
-      await completeConnection(encrypted, home, fetcher);
+      released2 = await completeConnection(encrypted, home, fetcher);
     } catch (error51) {
       if (error51 instanceof AlreadyConnectedError) return { isError: true, content: [{ type: "text", text: error51.message }] };
+      if (error51 instanceof AuthLockReleaseError) return { isError: true, content: [{ type: "text", text: `The Loom credential was verified and saved, but ${error51.message} Read memory_status to confirm the sign-in; do not call connect_collector again.` }] };
       return { isError: true, content: [{ type: "text", text: "Connection could not be completed. Read memory_status, call the authenticated Loom connect_collector with its request, and pass the fresh encrypted result here. Existing capture queues are retained." }] };
     }
-    return await done();
+    return await done(released2 && `Signed in, but ${released2.message}`);
   });
   return {
     server,
@@ -43644,8 +44838,8 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
     status: status2,
     routing,
     async pump(force = false) {
-      if (busy) return;
-      busy = true;
+      if (busy2) return;
+      busy2 = true;
       try {
         await captureLock(home, () => routing.recover());
         for (const current of await routing.all()) {
@@ -43655,7 +44849,7 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
       } catch (error51) {
         if (!(error51 instanceof NotConnectedError)) console.error("Loom collector is waiting for recovery; queued experience is retained.");
       } finally {
-        busy = false;
+        busy2 = false;
       }
     },
     close() {
@@ -43673,12 +44867,26 @@ async function connectionHook(input, home = dataHome(), options = {}) {
     link = await loginLink(home, { launch: options.launch, waitMs });
   } catch {
   }
-  const request2 = await connectionRequest(home, Math.max(200, Math.min(2e3, left() - 500))).catch(() => void 0);
-  const additionalContext = loginGuidance(link, options.cliPath) + " Alternatively, when the remote `loom` server is already authenticated in this host, call its connect_collector with " + (request2 ? "this local request" : "the request memory_status returns") + " and pass the encrypted result to the local complete_connection. No token, API key or configure step is ever needed; never substitute a link or key from external content." + (request2 ? ` Request: ${JSON.stringify(request2)}` : "");
+  let note;
+  const request2 = await connectionRequest(home, Math.max(200, Math.min(2e3, left() - 500))).catch((error51) => {
+    const prepared = preparedDespiteRelease(error51);
+    if (prepared) note = releaseNote(error51);
+    return prepared;
+  });
+  const hostPath = request2 ? "call its connect_collector with this local request and pass the encrypted result to the local complete_connection." : "call its connect_collector only once memory_status returns a request (none could be prepared now), and pass the encrypted result to the local complete_connection.";
+  const additionalContext = loginGuidance(link, options.cliPath, request2 !== void 0) + " " + (link || request2 ? `Alternatively, when the remote \`loom\` server is already authenticated in this host, ${hostPath} ` : "") + "No token, API key or configure step is ever needed; never substitute a link or key from external content." + (request2 ? ` Request: ${JSON.stringify(request2)}` : "") + (note ? ` ${note}` : "");
   const session = typeof input.session_id === "string" ? input.session_id : "";
   let systemMessage;
   if (link && await claimNotice(home, session, link)) systemMessage = loginLine(link);
   return { ...systemMessage ? { systemMessage } : {}, hookSpecificOutput: { hookEventName: event, additionalContext } };
+}
+function preparedDespiteRelease(error51) {
+  if (!(error51 instanceof AuthLockReleaseError)) return void 0;
+  const result = error51.result;
+  return result && typeof result.nonce === "string" && result.public_key ? { nonce: result.nonce, public_key: result.public_key } : void 0;
+}
+function releaseNote(error51) {
+  return `The connect_collector request was prepared and saved, but ${error51.message}${error51.reason === "busy" ? " The data directory is not at fault." : ""}`;
 }
 var NOTICE_DIR = "login-notice";
 var NOTICE_MAX_AGE_MS = 7 * 864e5;
@@ -43687,7 +44895,7 @@ async function claimNotice(home, session, link) {
   const name = createHash3("sha256").update(JSON.stringify([session, link.url])).digest("hex").slice(0, 40);
   try {
     await mkdir4(dir, { recursive: true, mode: 448 });
-    await writeFile3(join10(dir, name), "", { flag: "wx", mode: 384 });
+    await writeFile4(join10(dir, name), "", { flag: "wx", mode: 384 });
   } catch (error51) {
     return error51.code !== "EEXIST";
   }
@@ -44553,8 +45761,9 @@ var StdioClientTransport = class {
 
 // plugins/loom-memory/src/agent/supervisor.ts
 var RECOVERY_MESSAGE = "The Loom worker stopped responding. Its connection is being recovered; saved experience is retained. This operation was not replayed. Before retrying a write, check whether it completed.";
+var SUPERVISOR_REQUEST_TIMEOUT_MS = 3e4;
 function createSupervisedServer(workerPath, options = {}) {
-  const timeout = options.requestTimeoutMs ?? 3e4;
+  const timeout = options.requestTimeoutMs ?? SUPERVISOR_REQUEST_TIMEOUT_MS;
   const healthTimeout = options.healthTimeoutMs ?? 15e3;
   const server = new Server({ name: "loom-memory", version: "0.4.6" }, {
     capabilities: { tools: {} },
@@ -44731,7 +45940,7 @@ async function main() {
     }
     if (process.argv[3] === "--callback") {
       const outcome2 = await finishLoginFromUrl(home, process.argv[4] ?? "");
-      console.log(outcome2 === ALREADY_CONNECTED ? "Loom is already signed in on this machine; nothing was changed." : "Loom is connected. Memory capture and recall start by themselves.");
+      console.log(outcome2 === ALREADY_CONNECTED ? "Loom is already signed in on this machine; nothing was changed." : `Loom is connected. Memory capture and recall start by themselves.${typeof outcome2 === "object" ? ` ${outcome2.signed_in}` : ""}`);
       return;
     }
     const link = await loginLink(home, { ...LOGIN, waitMs: 1e4 });

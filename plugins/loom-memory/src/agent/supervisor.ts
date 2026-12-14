@@ -7,6 +7,9 @@ import { HEARTBEAT_META } from "./server.js";
 
 const RECOVERY_MESSAGE = "The Loom worker stopped responding. Its connection is being recovered; saved experience is retained. This operation was not replayed. Before retrying a write, check whether it completed.";
 
+/** Per-call deadline; the worker's own (failure.ts TOOL_DEADLINE_MS) must end first. */
+export const SUPERVISOR_REQUEST_TIMEOUT_MS = 30_000;
+
 interface Worker {
 	client: Client;
 	transport: StdioClientTransport;
@@ -25,7 +28,7 @@ interface Options {
  * can recover its lock. Never replay a request whose outcome is ambiguous.
  */
 export function createSupervisedServer(workerPath: string, options: Options = {}) {
-	const timeout = options.requestTimeoutMs ?? 30_000;
+	const timeout = options.requestTimeoutMs ?? SUPERVISOR_REQUEST_TIMEOUT_MS;
 	const healthTimeout = options.healthTimeoutMs ?? 15_000;
 	const server = new Server({ name: "loom-memory", version: "0.4.6" }, {
 		capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS,

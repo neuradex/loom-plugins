@@ -58,7 +58,7 @@ async function main(): Promise<void> {
 		if (process.argv[3] === "--callback") {
 			const outcome = await finishLoginFromUrl(home, process.argv[4] ?? "");
 			console.log(outcome === ALREADY_CONNECTED ? "Loom is already signed in on this machine; nothing was changed."
-				: "Loom is connected. Memory capture and recall start by themselves."); return;
+				: `Loom is connected. Memory capture and recall start by themselves.${typeof outcome === "object" ? ` ${outcome.signed_in}` : ""}`); return;
 		}
 		const link = await loginLink(home, { ...LOGIN, waitMs: 10_000 });
 		if (!link) throw new Error("A Loom login link could not be prepared. Check the network connection and retry.");

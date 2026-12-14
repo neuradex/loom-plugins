@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,11 +11,21 @@ import { SignJWT } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { credentialRedactor, readConfig, retireLoginKeys, saveConfig } from "../src/agent/config.js";
-import { enroll } from "../src/agent/auth.js";
+import { AuthLockReleaseError, enroll } from "../src/agent/auth.js";
 import { Redactor } from "../src/agent/redact.js";
 import { ALREADY_CONNECTED, CLIENT_FILE, directLoginLink, finishLoginFromUrl, LOGIN_FILE, loginGuidance, loginLink, runLoginListener, shellQuote } from "../src/agent/login.js";
 import { connectionHook, createRuntime, mergeHookOutput } from "../src/agent/runtime.js";
 import { HEARTBEAT_META } from "../src/agent/server.js";
+
+/** A trial directory of the auth-lock release check whose name ends with `keep` cannot be removed. */
+const probe = vi.hoisted(() => ({ keep: "" }));
+vi.mock("node:fs/promises", async original => {
+	const fs = await original<typeof import("node:fs/promises")>();
+	return { ...fs, rm: async (...args: Parameters<typeof fs.rm>) => {
+		if (probe.keep && String(args[0]).endsWith(probe.keep)) throw Object.assign(new Error("EBUSY: resource busy, rmdir"), { code: "EBUSY" });
+		return fs.rm(...args);
+	} };
+});
 
 const USER_ID = "22222222-2222-4222-8222-222222222222";
 const sign = (sub = USER_ID) => new SignJWT({ scope: "memory:read memory:write" }).setProtectedHeader({ alg: "HS256" })
@@ -590,6 +601,28 @@ describe("the plugin's own browser login", () => {
 		expect(JSON.stringify(after)).not.toContain((await readConfig(home)).token);
 	});
 
+	it("keeps memory_status's login link when the auth lock is busy and the request cannot be prepared", async () => {
+		const { home, launch } = await setup();
+		const link = await loginLink(home, { launch });
+		const runtime = createRuntime(home, fetch, { launch }); cleanup.push(() => runtime.close());
+		const [a, b] = InMemoryTransport.createLinkedPair(); const client = new Client({ name: "host", version: "1" });
+		await runtime.server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+		// A refresh takes the auth lock just after the link was looked up.
+		const realFetch = globalThis.fetch;
+		const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+			const response = await realFetch(input, init);
+			if (new URL(String(input)).pathname === "/status") await mkdir(join(home, "auth.lock")).catch(() => {});
+			return response;
+		});
+		cleanup.push(() => spy.mockRestore(), () => rm(join(home, "auth.lock"), { recursive: true, force: true }));
+		const result = await client.callTool({ name: "memory_status", arguments: {} });
+		expect(result.isError).toBeUndefined();
+		const status = JSON.parse((result.content as any)[0].text);
+		expect(status).toMatchObject({ connection: "authentication_required", capture: false, login_url: link!.url, request: null });
+		expect(status.login).toContain(link!.url);
+		expect(status.request_error).toContain("busy");
+	}, 20_000);
+
 	it("falls back to the host's MCP login when no listener can start", async () => {
 		const home = await mkdtemp(join(tmpdir(), "loom-login-")); cleanup.push(() => rm(home, { recursive: true, force: true }));
 		const hook = await connectionHook({ hook_event_name: "SessionStart" }, home);
@@ -695,6 +728,30 @@ describe("the plugin's own browser login", () => {
 		expect((await readConfig(home)).oauth?.refreshToken).toBe("saved");
 	});
 
+	it("reports a saved enrollment as saved when its lock could not be released but is marked released", async () => {
+		const { home, fake } = await setup();
+		// Another process holds auth.guard for the whole release wait.
+		const other = new DatabaseSync(join(home, "auth.guard")); other.exec("BEGIN IMMEDIATE");
+		cleanup.push(() => { other.exec("ROLLBACK"); other.close(); });
+		await enroll(home, { access_token: await sign(), refresh_token: "saved", expires_in: 3600, scope: "memory:read memory:write" }, USER_ID, fetch, fake.url);
+		expect((await readConfig(home)).oauth?.refreshToken).toBe("saved");
+	}, 10_000);
+
+	it.skipIf(process.getuid?.() === 0)("does not report success when the lock could neither be released nor marked released", async () => {
+		const { home, fake } = await setup();
+		const other = new DatabaseSync(join(home, "auth.guard")); other.exec("BEGIN IMMEDIATE");
+		cleanup.push(() => { other.exec("ROLLBACK"); other.close(); });
+		// The lock directory turns read-only as soon as it is taken: no marker can be written.
+		const lock = join(home, "auth.lock");
+		const watch = setInterval(() => { if (existsSync(lock)) { chmodSync(lock, 0o500); clearInterval(watch); } }, 1);
+		cleanup.push(() => { clearInterval(watch); if (existsSync(lock)) chmodSync(lock, 0o700); });
+		const refused = enroll(home, { access_token: await sign(), refresh_token: "saved", expires_in: 3600, scope: "memory:read memory:write" }, USER_ID, fetch, fake.url);
+		await expect(refused).rejects.toBeInstanceOf(AuthLockReleaseError);
+		await expect(refused).rejects.toMatchObject({ marked: false });
+		// The credential itself stays saved.
+		expect((await readConfig(home)).oauth?.refreshToken).toBe("saved");
+	}, 10_000);
+
 	it("scrubs sign-in addresses written with JSON unicode escapes", () => {
 		const redactor = new Redactor([]);
 		for (const variant of [
@@ -763,6 +820,38 @@ describe("the plugin's own browser login", () => {
 		expect(await listeners[0]).toBe("signed_in");
 	});
 
+	/** complete_connection with a pasted callback, while another process holds auth.guard,
+	 * so the sign-in's lock cannot be released and is marked released instead. */
+	async function pasteWithBusyGuard() {
+		const { home, launch } = await setup();
+		const runtime = createRuntime(home, fetch, { launch }); cleanup.push(() => runtime.close());
+		const [a, b] = InMemoryTransport.createLinkedPair(); const client = new Client({ name: "host", version: "1" });
+		await runtime.server.connect(a); await client.connect(b); cleanup.push(() => client.close());
+		await loginLink(home, { launch });
+		const callback = await callbackFor((await directLoginLink(home)).url);
+		const other = new DatabaseSync(join(home, "auth.guard")); other.exec("BEGIN IMMEDIATE");
+		cleanup.push(() => { try { other.exec("ROLLBACK"); } catch { /* ended */ } other.close(); });
+		const result = await client.callTool({ name: "complete_connection", arguments: { callback_url: callback } });
+		other.exec("ROLLBACK");
+		return { home, result, text: (result.content as Array<{ text: string }>)[0]!.text };
+	}
+	it.skipIf(process.getuid?.() === 0 || process.platform === "win32")("passes on, from a pasted callback, the warning that the lock takeover was not verified", async () => {
+		const { home, result, text } = await pasteWithBusyGuard();
+		expect(result.isError).toBeFalsy();
+		const body = JSON.parse(text);
+		expect(body).toMatchObject({ connected: true, note: expect.stringContaining("that was not verified") });
+		expect((await readConfig(home)).userId).toBe(USER_ID);
+	}, 15_000);
+	it.skipIf(process.getuid?.() === 0 || process.platform === "win32")("names a trial directory left behind, from a pasted callback, rather than call the sign-in a no-op", async () => {
+		probe.keep = ".probe.moved"; cleanup.push(() => { probe.keep = ""; });
+		const { home, result, text } = await pasteWithBusyGuard();
+		const left = (await readdir(home)).filter(name => name.endsWith(".probe.moved"));
+		expect(left).toHaveLength(1);
+		expect(result.isError).toBe(true);
+		expect(text).toContain(join(home, left[0]!));
+		expect(text).toContain("could not be removed; remove it.");
+		expect(text).not.toMatch(/nothing was changed|already connected/i);
+	}, 15_000);
 	it("reports complete_connection as connected once the credential is saved, even when local capture cannot start", async () => {
 		const { home, launch } = await setup();
 		const runtime = createRuntime(home, fetch, { launch }); cleanup.push(() => runtime.close());
@@ -909,7 +998,8 @@ describe("the plugin's own browser login", () => {
 		const output = await connectionHook({ hook_event_name: "SessionStart", session_id: "s" }, home, { launch, loginWaitMs: 8_000, deadline: Date.now() + 4_000 });
 		expect(Date.now() - began).toBeLessThan(4_500);
 		const context = (output.hookSpecificOutput as any).additionalContext as string;
-		expect(context).toContain("the request memory_status returns");
+		expect(context).toContain("only once memory_status returns a request");
+		expect(context).not.toContain("with memory_status's request");
 		expect(context).not.toContain("Request:");
 		await rm(join(home, "auth.lock"), { recursive: true });
 		// The listener it started gets the lock now; let it publish before cleanup.

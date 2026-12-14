@@ -82,15 +82,51 @@ function cursorHolds(source: Source, file: FileStat): boolean {
 
 /** SQLite transactions bind the source cursor to its durable outbox. A crash can
  * replay a record, but cannot advance a cursor past an event that was not queued. */
+/** How long a write waits for another process's SQLite write lock. */
+const WRITER_WAIT_MS = 3000;
+
+const busy = (error: unknown) => ((error as { errcode?: number }).errcode ?? 0) % 256 === 5;
+const pause = () => new Promise(resolve => setTimeout(resolve, 5));
+
+/** Another process held this database's write lock when a transaction that does not wait
+ * (Store.immediate) began. writeTransaction retries the whole of its own transaction on it. */
+export class WriterBusy extends Error {
+	override name = "WriterBusy";
+	constructor() { super("Loom's local database is busy; retry shortly."); }
+}
+
 export class Store {
 	readonly db: DatabaseSync;
-	constructor(readonly home: string, readonly config: Config) {
+	/** `initWaitMs` bounds SQLite's own (event-loop blocking) wait while the schema is set
+	 * up; Store.opening passes 0 and polls instead. */
+	constructor(readonly home: string, readonly config: Config, initWaitMs = WRITER_WAIT_MS) {
 		const dir = join(home, "accounts", accountKey(config));
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 		this.db = new DatabaseSync(join(dir, "capture.sqlite"));
+		try { this.init(dir, initWaitMs); }
+		catch (error) { try { this.db.close(); } catch { /* already closed */ } throw error; }
+	}
+	/** As the constructor, but a schema setup or migration that meets another process's
+	 * write lock does not block the event loop: it is retried, for up to the usual 3 s (then
+	 * WriterBusy), and `waiting` runs before every retry and may throw to give up. */
+	static async opening(home: string, config: Config, waiting: () => void = () => {}): Promise<Store> {
+		const until = Date.now() + WRITER_WAIT_MS;
+		for (;;) {
+			try { return new Store(home, config, 0); }
+			catch (error) {
+				if (!busy(error)) throw error;
+				// Still contended after the usual wait: the same retryable error as every
+				// other writer wait on this path, not SQLite's raw busy error.
+				if (Date.now() >= until) throw new WriterBusy();
+			}
+			await pause();
+			waiting();
+		}
+	}
+	private init(dir: string, initWaitMs: number): void {
 		chmodSync(join(dir, "capture.sqlite"), 0o600);
 		this.db.exec(`
-			PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+			PRAGMA busy_timeout=${initWaitMs}; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
 			CREATE TABLE IF NOT EXISTS sources (id TEXT PRIMARY KEY, session TEXT NOT NULL,
 			 path TEXT NOT NULL, offset INTEGER NOT NULL DEFAULT 0, identity TEXT NOT NULL DEFAULT '', tail_hash TEXT NOT NULL DEFAULT '',
 			 segment TEXT NOT NULL, last_seen INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0,
@@ -113,7 +149,7 @@ export class Store {
 		this.addSourceColumn("session_identity", "TEXT");
 		this.addColumn("segments", "session_identity", "TEXT");
 		this.db.exec("CREATE TABLE IF NOT EXISTS project_graphs (graph TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS graph_switches (session TEXT PRIMARY KEY, value TEXT NOT NULL)");
-
+		this.db.exec(`PRAGMA busy_timeout=${WRITER_WAIT_MS}`);
 	}
 	/** Concurrent hook processes may open a pre-migration store at the same time. */
 	private addSourceColumn(name: string, definition: string): void { this.addColumn("sources", name, definition); }
@@ -128,6 +164,39 @@ export class Store {
 	redactor(): Redactor { return credentialRedactor(this.home, this.config); }
 	transaction<T>(fn: () => T): T {
 		this.db.exec("BEGIN IMMEDIATE");
+		return this.finish(fn);
+	}
+	/** As transaction(), but SQLite's writer wait does not block the event loop: the write
+	 * lock is polled (each attempt with no busy wait of its own) for up to the usual
+	 * 3 s, so a caller's deadline timer still fires while another process writes.
+	 * `waiting` runs before every retry and may throw to give up; nothing is written then.
+	 * A WriterBusy thrown by `fn` (another database's Store.immediate) rolls this
+	 * transaction back and retries it the same way. */
+	async writeTransaction<T>(fn: () => T, waiting: () => void = () => {}): Promise<T> {
+		const until = Date.now() + WRITER_WAIT_MS;
+		for (;;) {
+			if (this.begin()) {
+				try { return this.finish(fn); }
+				catch (error) { if (!(error instanceof WriterBusy) || Date.now() >= until) throw error; }
+			} else if (Date.now() >= until) throw new WriterBusy();
+			await pause();
+			waiting();
+		}
+	}
+	/** A transaction that does not wait for the write lock: WriterBusy when another
+	 * process holds it. For a write nested in another database's writeTransaction. */
+	immediate<T>(fn: () => T): T {
+		if (!this.begin()) throw new WriterBusy();
+		return this.finish(fn);
+	}
+	/** BEGIN IMMEDIATE without SQLite's busy wait: false when another process writes. */
+	private begin(): boolean {
+		this.db.exec("PRAGMA busy_timeout=0");
+		try { this.db.exec("BEGIN IMMEDIATE"); return true; }
+		catch (error) { if (!busy(error)) throw error; return false; }
+		finally { this.db.exec(`PRAGMA busy_timeout=${WRITER_WAIT_MS}`); }
+	}
+	private finish<T>(fn: () => T): T {
 		try { const result = fn(); this.db.exec("COMMIT"); return result; }
 		catch (error) { this.db.exec("ROLLBACK"); throw error; }
 	}

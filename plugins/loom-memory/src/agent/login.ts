@@ -5,7 +5,7 @@ import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { decodeJwt } from "jose";
 import { z } from "zod";
-import { AlreadyConnectedError, authLock, currentEnrollment, enroll, enrollmentUrl, tokensSchema } from "./auth.js";
+import { AlreadyConnectedError, AuthLockReleaseError, authLock, currentEnrollment, enroll, enrollmentUrl, tokensSchema } from "./auth.js";
 import { atomicJson, dataHome, LOGIN_SECRET_LIMIT, retireLoginKeys } from "./config.js";
 
 /**
@@ -207,7 +207,7 @@ async function register(issuer: string, redirectUri: string, fetcher: typeof fet
  * callback page it could not load. Accepted only as this listener's own callback
  * address; only its code and state are passed on, to the listener, which alone holds
  * the matching verifier. The URL itself is never fetched. */
-export async function finishLoginFromUrl(home: string, callbackUrl: string): Promise<"signed_in" | typeof ALREADY_CONNECTED> {
+export async function finishLoginFromUrl(home: string, callbackUrl: string): Promise<LoginOutcome> {
 	// Already connected (this callback was used, or another sign-in finished): nothing to
 	// do, whether or not a listener is still up.
 	if (isConnected(await currentEnrollment(home))) return ALREADY_CONNECTED;
@@ -230,22 +230,39 @@ export async function finishLoginFromUrl(home: string, callbackUrl: string): Pro
 	const response = await fetch(`${loopback(live.port, CALLBACK_PATH)}?${new URLSearchParams({ code, state })}`,
 		{ redirect: "error", signal: AbortSignal.timeout(30_000) });
 	const outcome = decodeURIComponent(response.headers.get("x-loom-login") ?? "");
+	const warning = decodeURIComponent(response.headers.get(WARNING_HEADER) ?? "");
+	const saved = response.headers.get(SAVED_HEADER) === "1";
 	await response.body?.cancel();
 	if (outcome !== "signed_in" && outcome !== ALREADY_CONNECTED) {
+		// This sign-in was saved, but releasing the lock failed: that is what happened, not
+		// an earlier connection, and the message names what was left behind.
+		if (saved && outcome) throw new LoginError(outcome);
 		// A late resend of a callback another sign-in beat: report the connection, not
 		// the refused flow.
 		if (isConnected(await currentEnrollment(home))) return ALREADY_CONNECTED;
 		throw new LoginError(outcome || "The sign-in could not be completed. Open the login link again.");
 	}
+	// Signed in, with what the page said about the lock: never dropped on the way back.
+	if (outcome === "signed_in" && warning) return { signed_in: warning };
 	return outcome;
 }
 
-function page(response: ServerResponse, status: number, title: string, body: string, outcome?: string): void {
+/** Headers the callback page carries for finishLoginFromUrl beside x-loom-login: what the
+ * page says about a sign-in saved with a warning, and that a refused outcome is a sign-in
+ * that was saved (the lock could not be released). */
+const WARNING_HEADER = "x-loom-login-warning", SAVED_HEADER = "x-loom-login-saved";
+/** How a pasted callback ended: signed in, already connected, or signed in with a warning
+ * the person must see (`signed_in` holds it). */
+export type LoginOutcome = "signed_in" | typeof ALREADY_CONNECTED | { signed_in: string };
+/** A sign-in that was saved, though releasing the lock afterwards failed. */
+class SavedLoginError extends LoginError {}
+
+function page(response: ServerResponse, status: number, title: string, body: string, outcome?: string, extra: Record<string, string> = {}): void {
 	if (response.headersSent) return;
 	const escape = (text: string) => text.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 	response.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer",
 		"content-security-policy": "default-src 'none'; style-src 'unsafe-inline'", "x-content-type-options": "nosniff",
-		...(outcome ? { "x-loom-login": encodeURIComponent(outcome) } : {}) });
+		...(outcome ? { "x-loom-login": encodeURIComponent(outcome) } : {}), ...extra });
 	response.end(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>${escape(title)}</title>` +
 		`<style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1rem;color:#222}</style></head>` +
 		`<body><h1>${escape(title)}</h1><p>${escape(body)}</p></body></html>`);
@@ -343,8 +360,9 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		return authorize.toString();
 	}
 
-	/** Returns false when Loom was already connected and nothing was exchanged. */
-	async function exchange(code: string | null, state: string | null): Promise<boolean> {
+	/** Returns false when Loom was already connected and nothing was exchanged; when the
+	 * sign-in was saved but its lock only marked released, what that release error says. */
+	async function exchange(code: string | null, state: string | null): Promise<boolean | string> {
 		// Single use: a flow is gone as soon as a callback names it.
 		const digest = state ? digestOf(state) : "";
 		const flow = flows.get(digest); flows.delete(digest);
@@ -368,12 +386,14 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		if (!response.ok) throw new LoginError(`Loom did not accept this sign-in; the code is valid for ${CODE_TTL_TEXT} after signing in. Open the login link again.`);
 		const tokens = tokensSchema.parse(await response.json());
 		const userId = z.string().uuid().parse(decodeJwt(tokens.access_token).sub);
-		try { await enroll(home, tokens, userId, fetcher, issuer); }
+		let released: AuthLockReleaseError | undefined;
+		try { released = await enroll(home, tokens, userId, fetcher, issuer); }
 		catch (error) {
 			if (error instanceof AlreadyConnectedError) return false;
+			if (error instanceof AuthLockReleaseError) throw new SavedLoginError(`Your Loom sign-in was saved, but ${error.message}`);
 			throw new LoginError(error instanceof Error && error.name === "Error" ? error.message : "Loom account verification failed.");
 		}
-		return true;
+		return released ? `Your Loom sign-in was saved, but ${released.message}` : true;
 	}
 
 	async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -444,11 +464,11 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 		// runs, so a browser is always answered and only the first sign-in is saved.
 		exchanging++;
 		const run = callbacks.then(async () => {
-			let won: boolean;
+			let won: boolean | string;
 			try { won = await exchange(url.searchParams.get("code"), url.searchParams.get("state")); }
 			catch (error) {
 				const message = error instanceof LoginError ? error.message : "The sign-in could not be completed. Open the login link again.";
-				page(response, 400, "Loom sign-in failed", message, message); return;
+				page(response, 400, "Loom sign-in failed", message, message, error instanceof SavedLoginError ? { [SAVED_HEADER]: "1" } : {}); return;
 			}
 			if (!won) {
 				page(response, 200, "Loom is already connected", "An earlier sign-in on this machine already connected Loom; nothing was changed. You can close this tab.", ALREADY_CONNECTED);
@@ -456,7 +476,8 @@ export async function runLoginListener(home = dataHome(), options: { fetcher?: t
 			}
 			signedIn = true;
 			try { await options.onFinished?.(); } catch { /* the credential is saved; delivery resumes on its own schedule */ }
-			page(response, 200, "Loom is connected", "You can close this tab and return to your coding agent. Memory capture and recall start by themselves.", "signed_in");
+			page(response, 200, "Loom is connected", "You can close this tab and return to your coding agent. Memory capture and recall start by themselves."
+				+ (typeof won === "string" ? ` ${won}` : ""), "signed_in", typeof won === "string" ? { [WARNING_HEADER]: encodeURIComponent(won) } : {});
 			// Other tabs still open on a flow are answered (already connected) first.
 			if (!liveFlows()) resolveEnd("signed_in");
 		});
@@ -579,11 +600,13 @@ function shown(link: LoginLink | undefined): LoginLink | undefined {
 	return link && LINK_SHAPE.test(link.url) && link.url.match(LINK_SHAPE)![1] === String(link.port) ? link : undefined;
 }
 
-export function loginGuidance(given: LoginLink | undefined, cliPath?: string): string {
+export function loginGuidance(given: LoginLink | undefined, cliPath?: string, requestReady = true): string {
 	const link = shown(given);
 	if (!link) {
 		return "Loom memory is not signed in, so automatic capture and recall are off. A login link could not be prepared right now (read memory_status to try again). " +
-			"Meanwhile the person can sign in through the host: open /mcp, choose the remote Loom server (plugin:loom-memory:loom), Authenticate, then call its connect_collector with memory_status's request and pass the encrypted result to the local complete_connection.";
+			"Meanwhile the person can sign in through the host: open /mcp, choose the remote Loom server (plugin:loom-memory:loom), Authenticate, then " +
+			(requestReady ? "call its connect_collector with memory_status's request and pass the encrypted result to the local complete_connection."
+				: "call its connect_collector only once memory_status returns a request (none could be prepared now; request_error says why), and pass the encrypted result to the local complete_connection.");
 	}
 	const port = Math.trunc(link.port);
 	const cli = cliPath ? `node ${shellQuote(cliPath)} login` : "the plugin's `node dist/cli.js login`";

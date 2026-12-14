@@ -2,10 +2,42 @@ import { accountKey, credentialKey, readConfig, type Config } from "./config.js"
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { collect } from "./collector.js";
+import { collectWaiting } from "./collector.js";
 import { captureLock } from "./capture-lock.js";
 import { Store, type Source } from "./store.js";
-import { resolveProject, writeProjectGraph, type Project } from "./project.js";
+import { projectFileSnapshot, resolveProject, writeProjectGraph, type Project } from "./project.js";
+
+/** A tool could not tell which graph it is for. The message tells the agent what to pass;
+ * it holds no credentials or content, so callers may show it as it is. */
+export class RoutingError extends Error {
+	override name = "RoutingError";
+	/** ambiguous_cwd: the cwd's sessions went to more than one graph (`graphs`, `project`). */
+	constructor(message: string, readonly kind: "receipt_not_found" | "ambiguous_cwd" | "scope_required",
+		readonly detail: { project?: Project; graphs?: string[]; bindings?: Array<string | null> } = {}) { super(message); }
+}
+
+/** Re-reads a source after one catch-up read: true once its cursor is at the end of its
+ * transcript (or the transcript is gone). Throws when it stopped for another reason, or
+ * after the 100th read still behind: each read has committed by then, so a retry starts
+ * where this one stopped. */
+function caughtUp(store: Store, source: Source, read: number): boolean {
+	Object.assign(source, store.db.prepare("SELECT * FROM sources WHERE id=?").get(source.id) as unknown as Source);
+	if (!source.path || !existsSync(source.path) || source.offset === statSync(source.path).size) return true;
+	if (source.error !== "Catching up with transcript.") throw new Error("Complete or repair the current transcript before switching; its cursor is retained.");
+	if (read >= 99) throw new Error("Transcript is still catching up. What was read so far is kept, so retrying the graph switch continues from there.");
+	return false;
+}
+
+/** One code-unit ordering (locale-independent) for both arrays, so selection.graphs and
+ * the status rows built from `bindings` always line up. */
+function ambiguity(project: Project, graphs: Array<string | null>): { project: Project; graphs: string[]; bindings: Array<string | null> } {
+	const bindings = graphs.sort((a, b) => { const x = a ?? "personal", y = b ?? "personal"; return x < y ? -1 : x > y ? 1 : 0; });
+	return { project, graphs: bindings.map(graph => graph ?? "personal"), bindings };
+}
+
+function bind(base: Store, binding: Binding): void {
+	base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(binding.session, binding.cwd, binding.file, binding.graph);
+}
 
 export interface Scope { receipt?: string | undefined; cwd?: string | undefined; session?: string | undefined }
 interface Binding extends Project { session: string }
@@ -25,41 +57,64 @@ export class Routing {
 		else Object.assign(store.config, config);
 		return store;
 	}
-	async base(): Promise<Store> {
+	/** As open(), but a store set up for the first time (schema, migrations) polls for
+	 * another process's write lock instead of blocking the event loop; `waiting` runs
+	 * before every retry and may throw (a deadline). */
+	private async opening(config: Config, waiting: () => void): Promise<Store> {
+		const key = accountKey(config);
+		let store = this.stores.get(key);
+		if (!store) {
+			const opened = await Store.opening(this.home, { ...config }, waiting);
+			store = this.stores.get(key);
+			if (store) opened.close();
+			else { store = opened; this.stores.set(key, store); }
+		}
+		Object.assign(store.config, config);
+		return store;
+	}
+	/** `waiting`, when given, makes opening a store poll (see opening()). */
+	async base(waiting?: () => void): Promise<Store> {
 		const config = await readConfig(this.home);
 		const identity = credentialKey(config);
 		if (this.identity && this.identity !== identity) this.close();
 		this.identity = identity;
-		return this.open(config);
+		return waiting ? this.opening(config, waiting) : this.open(config);
 	}
-	async all(): Promise<Store[]> {
-		const base = await this.base();
+	async all(waiting?: () => void): Promise<Store[]> {
+		const base = await this.base(waiting);
 		const rows = base.db.prepare("SELECT graph FROM project_sessions UNION SELECT NULLIF(graph,'') graph FROM project_graphs").all();
-		return [...new Set([base, ...rows.map(row => this.open({ ...base.config, graph: (row.graph as string | null) ?? undefined }))])];
+		const configs = rows.map(row => ({ ...base.config, graph: (row.graph as string | null) ?? undefined }));
+		const stores: Store[] = [];
+		for (const config of configs) stores.push(waiting ? await this.opening(config, waiting) : this.open(config));
+		return [...new Set([base, ...stores])];
 	}
-	async select(scope: Scope = {}): Promise<{ store: Store; project?: Project | undefined }> {
+	/** The stores of these session bindings only, opened exactly as select() opens a
+	 * binding: null is no graph header (personal), which is not the enrollment store
+	 * when config.json names a graph. A damaged database of another graph is never opened. */
+	async only(bindings: ReadonlyArray<string | null>): Promise<Array<{ graph: string; store?: Store; error?: string }>> {
 		const base = await this.base();
+		return bindings.map(binding => {
+			const graph = binding ?? "personal";
+			try { return { graph, store: this.open({ ...base.config, graph: binding ?? undefined }) }; }
+			catch { return { graph, error: "This graph's local database could not be opened." }; }
+		});
+	}
+	async select(scope: Scope = {}, waiting?: () => void): Promise<{ store: Store; project?: Project | undefined }> {
+		const base = await this.base(waiting);
 		if (scope.receipt) {
-			for (const store of await this.all()) {
+			for (const store of await this.all(waiting)) {
 				const receipt = store.db.prepare("SELECT session FROM receipts WHERE id=?").get(scope.receipt);
 				if (receipt) {
 					const project = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(receipt.session as string) as unknown as Binding | undefined;
 					return { store, project: project ? { ...project, graph: store.config.graph ?? null } : undefined };
 				}
 			}
-			throw new Error("This Loom receipt was not found in the current account.");
+			throw new RoutingError("This Loom receipt was not found in the current account.", "receipt_not_found");
 		}
 		if (scope.session) {
 			const project = base.transaction(() => {
-				const existing = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(scope.session!) as unknown as Binding | undefined;
-				if (existing) return existing;
-				// Sessions collected before project routing keep their original graph.
-				const legacy = base.db.prepare("SELECT 1 FROM sources WHERE session=? UNION SELECT 1 FROM receipts WHERE session=? LIMIT 1").get(scope.session!, scope.session!);
-				const selected = scope.cwd ? resolveProject(scope.cwd) : undefined;
-				const binding: Binding = { session: scope.session!, cwd: scope.cwd ?? "", file: selected?.file ?? null,
-					graph: legacy || !selected?.file ? base.config.graph ?? null : selected.graph };
-				base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)")
-					.run(binding.session, binding.cwd, binding.file, binding.graph);
+				const { binding, existing } = this.binding(base, scope.session!, scope.cwd);
+				if (!existing) bind(base, binding);
 				return binding;
 			});
 			return { store: this.open({ ...base.config, graph: project.graph ?? undefined }), project };
@@ -69,33 +124,48 @@ export class Routing {
 			// A cwd alone must not silently select a new graph for an existing session.
 			const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=?").all(project.cwd) as unknown as Binding[];
 			const graphs = new Set(bindings.map(binding => binding.graph));
-			if (graphs.size > 1) throw new Error("Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.");
+			if (graphs.size > 1) throw new RoutingError("Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.", "ambiguous_cwd",
+				ambiguity(project, [...graphs]));
 			if (bindings[0]) project.graph = bindings[0].graph;
-			return { store: this.open({ ...base.config, graph: bindings[0] || project.file ? project.graph ?? undefined : base.config.graph }), project };
+			const config = { ...base.config, graph: bindings[0] || project.file ? project.graph ?? undefined : base.config.graph };
+			return { store: waiting ? await this.opening(config, waiting) : this.open(config), project };
 		}
-		if ((await this.all()).some(store => store !== base)) {
-			throw new Error("Pass the current Loom receipt or an absolute project cwd so the tool uses the correct .loom.yml graph.");
+		if ((await this.all(waiting)).some(store => store !== base)) {
+			throw new RoutingError("Pass the current Loom receipt or an absolute project cwd so the tool uses the correct .loom.yml graph.", "scope_required");
 		}
 		return { store: base };
 	}
+	/** The session's recorded binding, or the one it would get (not written). Sessions
+	 * collected before project routing keep their original graph. */
+	private binding(base: Store, session: string, cwd: string | undefined): { binding: Binding; existing: boolean } {
+		const existing = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session) as unknown as Binding | undefined;
+		if (existing) return { binding: existing, existing: true };
+		const legacy = base.db.prepare("SELECT 1 FROM sources WHERE session=? UNION SELECT 1 FROM receipts WHERE session=? LIMIT 1").get(session, session);
+		const selected = cwd ? resolveProject(cwd) : undefined;
+		return { existing: false, binding: { session, cwd: cwd ?? "", file: selected?.file ?? null,
+			graph: legacy || !selected?.file ? base.config.graph ?? null : selected.graph } };
+	}
 	/** Caller holds capture.lock. The journal makes partial cross-database progress
-	 * restartable: target cursors are installed once, before their sources activate. */
-	async recover(): Promise<void> {
-		const base = await this.base();
+	 * restartable: target cursors are installed once, before their sources activate. No
+	 * wait for another process's SQLite write lock blocks the event loop: each is polled,
+	 * and `waiting` runs before every retry and may throw (a deadline) to stop; what was
+	 * not done yet is done by the next recovery. */
+	async recover(waiting: () => void = () => {}): Promise<void> {
+		const base = await this.base(waiting);
 		for (const row of base.db.prepare("SELECT value FROM graph_switches").all()) {
 			const change = JSON.parse(row.value as string) as Switch;
-			const old = this.open({ ...base.config, graph: change.from ?? undefined });
-			const next = this.open({ ...base.config, graph: change.graph ?? undefined });
+			const old = await this.opening({ ...base.config, graph: change.from ?? undefined }, waiting);
+			const next = await this.opening({ ...base.config, graph: change.graph ?? undefined }, waiting);
 			if (change.phase === "prepared") {
 				// Clearing the old path also fences pre-upgrade uploaders which do not
 				// know the sealed column; the journal retains the original path.
-				old.transaction(() => {
+				await old.writeTransaction(() => {
 					for (const source of change.sources) {
 						old.db.prepare("UPDATE sources SET sealed=1,ended=1,error=NULL,path='' WHERE id=?").run(source.id);
 						old.db.prepare("UPDATE segments SET closed=1 WHERE source=?").run(source.id);
 					}
-				});
-				next.transaction(() => {
+				}, waiting);
+				await next.writeTransaction(() => {
 					if (next.get(`switch:${change.id}`, false)) return;
 					for (const source of change.sources) {
 						const segment = `agent:${randomUUID()}`;
@@ -108,52 +178,113 @@ export class Routing {
 						 .run(source.id, source.session, source.path, source.offset, source.identity, source.tail_hash, segment, Date.now(), source.client_context ?? null, source.session_identity ?? null);
 					}
 					next.set(`switch:${change.id}`, true);
-				});
+				}, waiting);
 				writeProjectGraph(change.file, change.graph);
-				base.transaction(() => {
+				await base.writeTransaction(() => {
 					base.db.prepare("INSERT OR REPLACE INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(change.session, change.cwd, change.file, change.graph);
 					change.phase = "applied";
 					base.db.prepare("UPDATE graph_switches SET value=? WHERE session=?").run(JSON.stringify(change), change.session);
-				});
+				}, waiting);
 			}
-			next.transaction(() => { for (const source of change.sources) next.db.prepare("UPDATE sources SET sealed=0 WHERE id=?").run(source.id); });
-			base.db.prepare("DELETE FROM graph_switches WHERE session=?").run(change.session);
+			await next.writeTransaction(() => { for (const source of change.sources) next.db.prepare("UPDATE sources SET sealed=0 WHERE id=?").run(source.id); }, waiting);
+			await base.writeTransaction(() => base.db.prepare("DELETE FROM graph_switches WHERE session=?").run(change.session), waiting);
 		}
 	}
-	async switchGraph(scope: Scope, graph: string | null): Promise<unknown> {
+	/** `proceed` throws once the caller's answer has gone out (a tool deadline). It is
+	 * checked once the capture lock is held, while recovering, before and inside every
+	 * catch-up read, while waiting for SQLite's write lock (polled, so the caller's deadline
+	 * timer still fires), and last inside the write transaction that records the binding or
+	 * journals the switch. A call that runs past its answer changes no graph and writes no
+	 * binding after it: the only thing it may have committed is, before the deadline, a new
+	 * session's binding to the graph it is already captured to, and the catch-up reads of
+	 * that graph, which capture would make anyway. */
+	async switchGraph(scope: Scope, graph: string | null, proceed: () => void = () => {}): Promise<unknown> {
 		return captureLock(this.home, async () => {
-			await this.recover();
-			const base = await this.base();
-			const selected = await this.select(scope);
+			proceed();
+			await this.recover(proceed);
+			const base = await this.base(proceed);
 			let session = scope.session;
-			if (scope.receipt) session = selected.store.db.prepare("SELECT session FROM receipts WHERE id=? AND state='open'").get(scope.receipt)?.session as string | undefined;
+			if (scope.receipt) {
+				const selected = await this.select({ receipt: scope.receipt }, proceed);
+				session = selected.store.db.prepare("SELECT session FROM receipts WHERE id=? AND state='open'").get(scope.receipt)?.session as string | undefined;
+			} else if (!session) await this.select(scope, proceed); // a cwd or scope that cannot be routed says so
 			if (!session) throw new Error("Switching a running session requires its current receipt or session_id. Use cwd with session_id when recall was unavailable.");
-			let binding = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session) as unknown as Binding | undefined;
-			if (!binding) binding = (await this.select({ session, cwd: scope.cwd })).project as Binding;
+			// Read only: a new session's binding is written with the outcome, below.
+			const { binding, existing } = this.binding(base, session, scope.cwd);
 			if (!binding.cwd && scope.cwd) Object.assign(binding, resolveProject(scope.cwd));
 			if (!binding.cwd) throw new Error("Pass the absolute project cwd to establish .loom.yml before switching.");
-			const current = this.open({ ...base.config, graph: binding.graph ?? undefined });
+			const current = await this.opening({ ...base.config, graph: binding.graph ?? undefined }, proceed);
 			const file = binding.file ?? join(binding.cwd, ".loom.yml");
-			if ((binding.graph ?? null) === graph) { writeProjectGraph(file, graph); base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file, session); return { switched: false, graph: graph ?? "personal", file }; }
+			/** Inside the write transaction: select() binds a new session without the capture
+			 * lock, so a binding read as missing may have been committed since. One identical
+			 * to what this switch assumed changes nothing; any other means this switch's graph,
+			 * cwd and sources are stale, and it stops before writing anything. */
+			const unchanged = () => {
+				proceed();
+				if (existing) return true;
+				const now = base.db.prepare("SELECT * FROM project_sessions WHERE session=?").get(session) as unknown as Binding | undefined;
+				if (!now) return false;
+				if (now.cwd !== binding.cwd || (now.file ?? null) !== (binding.file ?? null) || (now.graph ?? null) !== (binding.graph ?? null)) {
+					throw new Error("This session started capturing to another graph while switching. Nothing was changed; retry the switch.");
+				}
+				return true;
+			};
+			proceed();
+			if ((binding.graph ?? null) === graph) {
+				// The binding is written first and .loom.yml last, so a failure before the
+				// commit rolls back both; a commit that fails puts the file back as it was
+				// when it was written (taken after the wait for the write lock, so an edit
+				// made during that wait is kept).
+				let snapshot: ReturnType<typeof projectFileSnapshot> | undefined;
+				try {
+					await base.writeTransaction(() => {
+						snapshot = undefined;
+						if (!unchanged()) bind(base, binding);
+						base.db.prepare("UPDATE project_sessions SET file=? WHERE session=?").run(file, session);
+						snapshot = projectFileSnapshot(file);
+						snapshot.written(writeProjectGraph(file, graph));
+					}, proceed);
+				} catch (error) {
+					snapshot?.undo();
+					throw error;
+				}
+				return { switched: false, graph: graph ?? "personal", file };
+			}
 			// Completed subagent sources stay with their original graph and drain there.
 			const sources = current.sources().filter(source => !source.sealed && source.session === session);
+			// A bounded catch-up ensures we never skip old experience to switch quickly. Its
+			// reads commit as they go, against an accepted binding: a session with no binding
+			// yet (a legacy source, or one already in its project graph's store) is bound
+			// first, to the graph it is already captured to, in a write transaction that runs
+			// the conflicting-binding check and the deadline check. That is the binding the
+			// session's own capture records; it changes no graph. So nothing is committed for
+			// a binding that turns out to be another's, a retry after the read cap continues
+			// where this call stopped, and each read is its own transaction that checks the
+			// clock before it reads and before it commits, with the event loop let go between
+			// reads so the deadline timer can fire.
+			let bound = existing;
+			if (!bound && sources.length) {
+				await base.writeTransaction(() => { if (!unchanged()) bind(base, binding); }, proceed);
+				bound = true;
+			}
 			for (const source of sources) {
-				// A bounded catch-up ensures we never skip old experience to switch quickly.
-				for (let i = 0; i < 100; i++) {
-					collect(current, source.id);
-					const refreshed = current.db.prepare("SELECT * FROM sources WHERE id=?").get(source.id) as unknown as Source;
-					Object.assign(source, refreshed);
-					if (!source.path || !existsSync(source.path) || source.offset === statSync(source.path).size) break;
-					if (source.error !== "Catching up with transcript.") throw new Error("Complete or repair the current transcript before switching; its cursor is retained.");
-					if (i === 99) throw new Error("Transcript is still catching up. Retry the graph switch shortly.");
+				for (let i = 0; ; i++) {
+					await new Promise(resolve => setImmediate(resolve));
+					proceed();
+					await collectWaiting(current, source.id, proceed);
+					if (caughtUp(current, source, i)) break;
 				}
 			}
-			const change: Switch = { id: randomUUID(), session, from: binding.graph, graph, file, cwd: binding.cwd, sources, phase: "prepared" };
-			base.transaction(() => {
+			// Recovery rewrites the session's binding from the journal; a new session is bound
+			// (to the graph it leaves) with the journal, so select() cannot bind it elsewhere.
+			await base.writeTransaction(() => {
+				const accepted = unchanged() || bound;
+				if (!accepted) bind(base, binding);
+				const change: Switch = { id: randomUUID(), session: session!, from: binding.graph, graph, file, cwd: binding.cwd, sources, phase: "prepared" };
 				for (const destination of [change.from, graph]) base.db.prepare("INSERT OR IGNORE INTO project_graphs VALUES (?)").run(destination ?? "");
 				base.db.prepare("INSERT INTO graph_switches VALUES (?,?)").run(session, JSON.stringify(change));
-			});
-			await this.recover();
+			}, proceed);
+			await this.recover(proceed);
 			return { switched: true, graph: graph ?? "personal", file, effective: "subsequent_capture", feedback: "existing_receipts_keep_original_graph" };
 		});
 	}
