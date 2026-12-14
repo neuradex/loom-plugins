@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { JsonRecord } from "./collector.js";
@@ -24,9 +24,10 @@ export const BOARD_TAG_CLOSE = "</loom.system.board>";
 export const BUDGET_CHARS = 1200;
 export const QUESTION_MAX = 2_000;
 export const ANSWER_MAX = 32_000;
-/** Closed questions kept per session; open ones are always kept. */
+/** Closed questions kept per session (the most recently closed); open ones are always kept. */
 export const CLOSED_KEPT = 100;
-/** Board files untouched for this long are removed when any board is written. */
+/** Board files neither written nor shown with open questions for this long are
+ * removed when any board is written. */
 export const BOARD_TTL_MS = 30 * 24 * 3_600_000;
 const LINE_MAX = 140;
 
@@ -34,6 +35,8 @@ export type InquiryState = "open" | "resolved" | "abandoned";
 export interface Inquiry {
 	id: string; question: string; why: string | null; state: InquiryState; answer: string | null;
 	opened_at: number; closed_at: number | null;
+	/** Close order within the board; timestamps can tie within a millisecond. */
+	closed_seq?: number;
 }
 export interface Board { version: 1; next: number; touched: boolean; inquiries: Inquiry[] }
 export type CloseResult = { ok: true; item: Inquiry } | { ok: false; reason: "not_found" | "already_closed" | "empty_answer" };
@@ -59,7 +62,10 @@ function writeBoard(home: string, session: string, board: Board): void {
 	const dir = boardDir(home);
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	const open = board.inquiries.filter((item) => item.state === "open");
-	const closed = board.inquiries.filter((item) => item.state !== "open").slice(-CLOSED_KEPT);
+	// The most recently closed, not the most recently opened: a question kept open a
+	// long time and closed now is the answer that was just written.
+	const closed = board.inquiries.filter((item) => item.state !== "open")
+		.sort((a, b) => (a.closed_seq ?? 0) - (b.closed_seq ?? 0) || (a.closed_at ?? 0) - (b.closed_at ?? 0)).slice(-CLOSED_KEPT);
 	const kept = new Set([...open, ...closed]);
 	const next: Board = { ...board, inquiries: board.inquiries.filter((item) => kept.has(item)) };
 	const path = boardPath(home, session);
@@ -105,7 +111,8 @@ export function closeInquiry(home: string, session: string, id: string, input: {
 	if (item.state !== "open") return { ok: false, reason: "already_closed" };
 	const answer = String(input.answer ?? "").trim().slice(0, ANSWER_MAX);
 	if (!answer) return { ok: false, reason: "empty_answer" };
-	const closed: Inquiry = { ...item, state: input.status === "abandoned" ? "abandoned" : "resolved", answer, closed_at: Date.now() };
+	const closedSeq = Math.max(0, ...board.inquiries.map((candidate) => candidate.closed_seq ?? 0)) + 1;
+	const closed: Inquiry = { ...item, state: input.status === "abandoned" ? "abandoned" : "resolved", answer, closed_at: Date.now(), closed_seq: closedSeq };
 	writeBoard(home, session, { ...board, inquiries: board.inquiries.map((candidate) => candidate === item ? closed : candidate) });
 	return { ok: true, item: closed };
 }
@@ -143,7 +150,7 @@ export function renderBoardBlock(board: Board): string | null {
 // ── Hook ───────────────────────────────────────────────────────────────────────
 /** Tools that read or change one file, or search files: the work an open question is for. */
 const FILE_TOOLS = new Set(["Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Grep", "Glob",
-	"read", "edit", "write", "str_replace", "create", "grep", "glob"]);
+	"read", "edit", "write", "str_replace", "create", "grep", "glob", "apply_patch"]);
 
 /** Runs inside capture.lock and touches the board file only; it never blocks a
  * turn. Returns the prompt's board block, if any. */
@@ -156,7 +163,16 @@ export function boardHook(home: string, input: JsonRecord): string | undefined {
 		if (!board.touched) writeBoard(home, session, { ...board, touched: true });
 		return undefined;
 	}
-	if (event === "UserPromptSubmit") return renderBoardBlock(readBoard(home, session)) ?? undefined;
+	if (event === "UserPromptSubmit") {
+		const board = readBoard(home, session);
+		// A board still in use is not idle: showing open questions keeps the file from
+		// aging out under BOARD_TTL_MS while the session goes on without writing it.
+		if (openInquiries(board).length) {
+			const now = new Date();
+			try { utimesSync(boardPath(home, session), now, now); } catch { /* removed meanwhile */ }
+		}
+		return renderBoardBlock(board) ?? undefined;
+	}
 	return undefined;
 }
 

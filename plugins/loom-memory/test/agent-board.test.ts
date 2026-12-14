@@ -8,6 +8,7 @@ import { Store } from "../src/agent/store.js";
 import { validateConfig } from "../src/agent/config.js";
 import { handleHook } from "../src/agent/hooks.js";
 import { createAgentServer } from "../src/agent/server.js";
+import { captureLock } from "../src/agent/capture-lock.js";
 import { BOARD_TAG_OPEN, BOARD_TTL_MS, BUDGET_CHARS, CLOSED_KEPT, closeInquiry, OPEN_TRIGGER, openInquiry, readBoard, renderBoardBlock } from "../src/agent/board.js";
 
 const cleanup: Array<() => unknown> = [];
@@ -38,7 +39,9 @@ async function mcp(store: Store, fetcher: typeof fetch) {
 	await server.connect(a); await client.connect(b); cleanup.push(() => client.close());
 	return async (name: string, args: Record<string, unknown>) => {
 		const result = await client.callTool({ name, arguments: args });
-		return { isError: result.isError === true, value: JSON.parse((result.content as any)[0].text) };
+		const text = String((result.content as any)[0].text);
+		let value: any; try { value = JSON.parse(text); } catch { value = { error: text }; }
+		return { isError: result.isError === true, value };
 	};
 }
 
@@ -62,14 +65,20 @@ describe("working board: local ledger", () => {
 		]);
 	});
 
-	it("never sends the board anywhere", async () => {
+	it("sends nothing and queues nothing of its own", async () => {
 		const { store, fetcher, prompt, requests, hook } = fixture();
 		const call = await mcp(store, fetcher);
 		const { receipt } = await prompt();
-		await call("inquiry_open", { question: "Local only?", receipt });
-		await call("inquiry_close", { id: "q1", answer: "Yes.", receipt });
+		await call("inquiry_open", { question: "Is the board local only?", receipt });
+		await prompt("and now?");
+		await call("inquiry_close", { id: "q1", answer: "Yes, the answer stays here.", receipt });
 		await hook({ hook_event_name: "Stop" }); await hook({ hook_event_name: "SessionEnd" });
 		expect(requests.filter((path) => path !== "/retrieve")).toEqual([]);
+		// Hook observations are queued for capture as always; none carries the board.
+		const queued = store.db.prepare("SELECT body FROM outbox").all().map((row) => String(row.body)).join("\n");
+		expect(queued).not.toContain("Is the board local only?");
+		expect(queued).not.toContain("the answer stays here");
+		expect(queued).not.toContain(BOARD_TAG_OPEN);
 	});
 
 	it("keeps each session's board apart and refuses an unknown receipt", async () => {
@@ -83,24 +92,55 @@ describe("working board: local ledger", () => {
 		expect(unknown.isError).toBe(true); expect(unknown.value.error).toContain("receipt was not found");
 	});
 
-	it("without a receipt acts on the only live session and refuses when there are two", async () => {
+	it("refuses a call without a receipt rather than guess the session", async () => {
 		const { store, fetcher, hook, home } = fixture();
 		const call = await mcp(store, fetcher);
 		await hook({ hook_event_name: "SessionStart" });
-		expect((await call("inquiry_open", { question: "Receipt-free" })).value.id).toBe("q1");
-		expect(readBoard(home, "host-session").inquiries.map((item) => item.question)).toEqual(["Receipt-free"]);
-		await handleHook(store, { session_id: "second", transcript_path: join(home, "session.jsonl"), cwd: home, hook_event_name: "SessionStart" }, fetcher);
-		const refused = await call("inquiry_list", {});
-		expect(refused.isError).toBe(true); expect(refused.value.error).toContain("Pass the current turn's receipt");
+		for (const [name, args] of [["inquiry_open", { question: "Receipt-free" }], ["inquiry_close", { id: "q1", answer: "x" }], ["inquiry_list", {}]] as const) {
+			const result = await call(name, args);
+			expect(result.isError, name).toBe(true);
+		}
+		expect(readBoard(home, "host-session").inquiries).toEqual([]);
 	});
 
-	it("lands parallel opens on distinct ids without losing either", async () => {
+	it("waits for capture.lock before writing, so a hook process cannot lose the write", async () => {
 		const { store, fetcher, prompt, home } = fixture();
 		const call = await mcp(store, fetcher);
 		const { receipt } = await prompt();
-		const results = await Promise.all(Array.from({ length: 5 }, (_, i) => call("inquiry_open", { question: `parallel ${i}`, receipt })));
-		expect(new Set(results.map((result) => result.value.id)).size).toBe(5);
-		expect(readBoard(home, "host-session").inquiries).toHaveLength(5);
+		let release!: () => void;
+		let held!: () => void;
+		const holding = new Promise<void>((resolve) => { held = resolve; });
+		const lock = captureLock(home, () => { held(); return new Promise<void>((resolve) => { release = resolve; }); });
+		await holding;
+		const opening = call("inquiry_open", { question: "waits", receipt });
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		expect(readBoard(home, "host-session").inquiries).toEqual([]);
+		release(); await lock;
+		expect((await opening).value.id).toBe("q1");
+		expect(readBoard(home, "host-session").inquiries.map((item) => item.question)).toEqual(["waits"]);
+	});
+
+	it("keeps the question closed last even when it was opened first", () => {
+		const { home } = fixture();
+		const ids = Array.from({ length: CLOSED_KEPT + 1 }, (_, i) => openInquiry(home, "s", `question ${i}`).id);
+		for (const id of [...ids].reverse()) closeInquiry(home, "s", id, { answer: `answer ${id}` });
+		const kept = readBoard(home, "s").inquiries.map((item) => item.id);
+		expect(kept).toHaveLength(CLOSED_KEPT);
+		expect(kept).toContain("q1");
+		expect(kept).not.toContain(`q${CLOSED_KEPT + 1}`);
+	});
+
+	it("keeps a board whose open questions are still shown, though nothing writes it", async () => {
+		const { home, prompt } = fixture();
+		openInquiry(home, "host-session", "long-lived question");
+		openInquiry(home, "idle", "nobody looks");
+		const dir = join(home, "board");
+		const old = (Date.now() - BOARD_TTL_MS - 60_000) / 1000;
+		for (const name of readdirSync(dir)) utimesSync(join(dir, name), old, old);
+		expect((await prompt()).context).toContain("long-lived question");
+		openInquiry(home, "writer", "any write prunes");
+		expect(readBoard(home, "host-session").inquiries.map((item) => item.question)).toEqual(["long-lived question"]);
+		expect(readBoard(home, "idle").inquiries).toEqual([]);
 	});
 
 	it("keeps every open question and the last closed ones, and removes boards untouched for the TTL", () => {
@@ -155,6 +195,9 @@ describe("working board: hooks", () => {
 		await hook({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "ls" } });
 		expect((await prompt()).context).not.toContain(OPEN_TRIGGER);
 		await hook({ hook_event_name: "PreToolUse", tool_name: "Grep", tool_input: { pattern: "retry" } });
+		expect((await prompt()).context).toContain(OPEN_TRIGGER);
+		await hook({ session_id: "codex-session", hook_event_name: "PreToolUse", tool_name: "apply_patch", tool_input: {} });
+		expect(readBoard(home, "codex-session").touched).toBe(true);
 		expect((await prompt()).context).toContain(OPEN_TRIGGER);
 		openInquiry(home, "host-session", "open now");
 		expect((await prompt()).context).not.toContain(OPEN_TRIGGER);
