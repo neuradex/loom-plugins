@@ -22,7 +22,6 @@ export const MANY_CLI = 'More than one loom-memory is enabled in Claude Code, so
 export const OUTSIDE_CLI = "The enabled loom-memory is not inside Claude Code's plugin cache, so it is not run."
 export const DEV_CLI = 'LOOM_MEMORY_CLI does not name an existing cli.js by its full path.'
 export const MANY_INSTALLS = 'Claude Code lists more than one install of the enabled loom-memory, so none is run. Reinstall loom-memory in Claude Code, then try again.'
-export const BAD_API_URL = 'LOOM_MEMORY_API_URL is set to an address loom-memory does not accept (https, or http on localhost), so nothing was run.'
 export const OLD_CLI = 'This loom-memory cannot sign in from Orca. Update the loom-memory plugin to 0.4.6 or later.'
 export const NO_LINK = 'loom-memory could not prepare a login link. Check the network connection and press Log in again.'
 
@@ -91,29 +90,10 @@ export function realHome(path: string): string {
   }
 }
 
-/**
- * LOOM_MEMORY_API_URL as loom-memory itself takes it (its enrollmentUrl and validateConfig): an
- * explicitly set issuer is where a new sign-in goes, so it is passed on for the installed
- * loom-memory too, or the sign-in would land at the default issuer, in another account. `null`:
- * not set. `false`: set to an address loom-memory would refuse.
- */
-export function apiUrlOf(env: Record<string, string | undefined>): string | null | false {
-  const value = env.LOOM_MEMORY_API_URL
-  if (value === undefined || value === '') return null
-  let url: URL
-  try {
-    url = new URL(value)
-  } catch {
-    return false
-  }
-  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
-  if (url.username || url.password || url.search || url.hash || value.includes('?') || value.includes('#')) return false
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) return false
-  return value.replace(/\/+$/, '')
-}
-
 /** What the login command may see of the worker's environment: enough to run Node and find the
- * home folder, the data folder, and the issuer when one is set (apiUrlOf). */
+ * home folder and the data folder. LOOM_MEMORY_API_URL (the issuer) is passed exactly as the
+ * worker has it, empty included, and left out when absent: loom-memory alone decides which issuer
+ * wins (a saved one, this, or its default) and whether the value is valid. */
 const PASSED = ['PATH', 'HOME', 'USERPROFILE', 'SystemRoot', 'SYSTEMROOT', 'windir', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL']
 export function childEnv(env: Record<string, string | undefined>, home: string): Record<string, string> {
   const out: Record<string, string> = {}
@@ -121,8 +101,7 @@ export function childEnv(env: Record<string, string | undefined>, home: string):
     const value = env[name]
     if (value !== undefined) out[name] = value
   }
-  const api = apiUrlOf(env)
-  if (api) out.LOOM_MEMORY_API_URL = api
+  if (env.LOOM_MEMORY_API_URL !== undefined) out.LOOM_MEMORY_API_URL = env.LOOM_MEMORY_API_URL
   // Orca's worker may run inside Electron: ELECTRON_RUN_AS_NODE makes its binary plain Node.
   return { ...out, ELECTRON_RUN_AS_NODE: '1', LOOM_MEMORY_HOME: home }
 }
@@ -298,7 +277,6 @@ export function runLogin(
     settle(a)
   }
   const env = options.env ?? process.env
-  if (apiUrlOf(env) === false) return { answer: Promise.resolve({ kind: 'error', message: BAD_API_URL }), stop: () => undefined, exited: Promise.resolve() }
   try {
     child = spawn(process.execPath, [cli, 'login'], {
       env: childEnv(env, home),

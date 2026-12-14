@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { alive, fakeCli, fakeKey, fakeListener, printsLink } from './fixtures/home.ts'
-import { BAD_API_URL, findLoomMemoryCli, liveLink, MANY_INSTALLS, NO_LINK, OLD_CLI, realHome, runLogin } from './login.ts'
+import { findLoomMemoryCli, liveLink, MANY_INSTALLS, NO_LINK, OLD_CLI, realHome, runLogin } from './login.ts'
 
 const LINK = `http://127.0.0.1:47123/login/${fakeKey()}`
 const OTHER = `http://127.0.0.1:47124/login/${fakeKey('B')}`
@@ -124,36 +124,24 @@ test('runs login with a minimal environment for the data folder, reads the link,
   const [only] = runs()
   assert.deepEqual(only!.args, ['login'])
   assert.equal(only!.home, '/data/home')
-  for (const name of ['LOOM_SECRET_TEST', 'LOOM_MEMORY_API_URL', 'NODE_OPTIONS']) assert.ok(!only!.env.includes(name), `${name} was passed on`)
+  for (const name of ['LOOM_SECRET_TEST', 'NODE_OPTIONS']) assert.ok(!only!.env.includes(name), `${name} was passed on`)
   assert.ok(only!.env.includes('PATH') && only!.env.includes('HOME'))
   assert.ok(!alive(only!.pid))
 })
 
-test('an explicitly set LOOM_MEMORY_API_URL reaches loom-memory, so the sign-in goes to that issuer, for the installed one too', async () => {
+test('LOOM_MEMORY_API_URL is passed through verbatim: absent stays absent, any value reaches loom-memory unchanged', async () => {
+  // loom-memory applies its own precedence (a saved issuer wins) and validation; Orca judges nothing.
   for (const dev of [false, true]) {
-    for (const [given, passed] of [
-      ['https://loom.example.com', 'https://loom.example.com'],
-      ['https://loom.example.com/', 'https://loom.example.com'],
-      ['http://localhost:3000', 'http://localhost:3000'],
-      ['http://127.0.0.1:8787', 'http://127.0.0.1:8787']
-    ] as const) {
+    for (const given of [undefined, '', 'https://loom.example.com', 'https://loom.example.com/', 'http://localhost:3000', 'not a url', 'http://loom.example.com', 'https://user:pw@loom.example.com/?x=1#a']) {
       const { cli, runs } = fakeCli(printsLink(LINK))
-      assert.deepEqual(await runLogin(cli, '/h', { env: { LOOM_MEMORY_API_URL: given }, dev }).answer, { kind: 'link', url: LINK })
-      assert.equal(runs()[0]!.api, passed, `${given} (dev ${dev})`)
+      const env: Record<string, string | undefined> = { PATH: process.env.PATH }
+      if (given !== undefined) env.LOOM_MEMORY_API_URL = given
+      assert.deepEqual(await runLogin(cli, '/h', { env, dev }).answer, { kind: 'link', url: LINK }, String(given))
+      const [only] = runs()
+      assert.equal(only!.api, given ?? null, `${String(given)} (dev ${dev})`)
+      assert.equal(only!.env.includes('LOOM_MEMORY_API_URL'), given !== undefined, `${String(given)} presence`)
     }
   }
-})
-
-test('a LOOM_MEMORY_API_URL loom-memory would refuse runs nothing, rather than signing in at the default issuer', async () => {
-  for (const bad of ['http://loom.example.com', 'https://user:pw@loom.example.com', 'https://loom.example.com/?x=1', 'https://loom.example.com/#a', 'not a url', 'ftp://loom.example.com']) {
-    const { cli, runs } = fakeCli(printsLink(LINK))
-    assert.deepEqual(await runLogin(cli, '/h', { env: { LOOM_MEMORY_API_URL: bad } }).answer, { kind: 'error', message: BAD_API_URL }, bad)
-    assert.deepEqual(runs(), [], `${bad} ran login`)
-  }
-  // Unset: loom-memory's own default, nothing passed.
-  const { cli, runs } = fakeCli(printsLink(LINK))
-  await runLogin(cli, '/h', { env: {} }).answer
-  assert.equal(runs()[0]!.api, null)
 })
 
 test('a command that ignores SIGTERM is killed', async () => {

@@ -31,8 +31,8 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
   - Only when no listener is running does the press run loom-memory's `cli.js login` (one at a
     time) to start one, with a minimal environment (`PATH`, `HOME` and the like,
     `ELECTRON_RUN_AS_NODE=1`, `LOOM_MEMORY_HOME` with symlinks resolved, and
-    `LOOM_MEMORY_API_URL` when it is set, so a new sign-in goes to the same issuer loom-memory
-    itself would use; an address loom-memory would refuse runs nothing). The command is
+    and `LOOM_MEMORY_API_URL` exactly as Orca has it, empty included, or not at all when unset;
+    loom-memory alone decides which issuer applies and whether the value is valid). The command is
     stopped once its link line is read (SIGTERM, then SIGKILL after 2 seconds), and on
     deactivate. If starting it took longer than Orca allows after a press, the panel asks for
     another press, which finds the listener running.
