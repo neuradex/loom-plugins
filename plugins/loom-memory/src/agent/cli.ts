@@ -4,8 +4,8 @@ import { captureLock } from "./capture-lock.js";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { dataHome, NotConnectedError, readConfig, saveConfig } from "./config.js";
-import { captureHook, endsTurn, hookLockWaitMs, recallHook, setTurn, startFinalDrain } from "./hooks.js";
-import { boardHook } from "./board.js";
+import { captureHook, endsTurn, hookBoard, hookLockWaitMs, recallHook, setTurn, startFinalDrain } from "./hooks.js";
+import { isGrokHook } from "./grok.js";
 import { sessionOrientation } from "./orientation.js";
 import { readSettings } from "./settings.js";
 import { adoptEnrollment, connectionHook, createRuntime, mergeHookOutput } from "./runtime.js";
@@ -139,29 +139,34 @@ async function main(): Promise<void> {
 			const event = String(input.hook_event_name ?? "");
 			// Only cursor and receipt work holds the lock, and only for a wait that
 			// ends before the host's hook timeout would.
-			const { store, project, captureError, board, receipt } = await captureLock(dataHome(), async () => {
+			const { store, project, captureError, board, receipt, scope } = await captureLock(dataHome(), async () => {
 				await runtime.routing.recover();
 				const selected = await runtime.routing.select({ session: typeof input.session_id === "string" ? input.session_id : undefined,
 					cwd: typeof input.cwd === "string" ? input.cwd : undefined });
 				const session = String(input.session_id ?? "");
+				const grok = isGrokHook(input);
 				// A switch can leave the current turn's receipt, and the turn itself, in an
 				// earlier graph: a prompt or a turn's end closes both in every graph.
-				if (event === "UserPromptSubmit" || endsTurn(input)) {
+				// Grok は captureHook がターン台帳で決める (Stop はターンを終えず、遅れて届いたプロンプトは何も閉じない)。
+				if (!grok && (event === "UserPromptSubmit" || endsTurn(input))) {
 					for (const prior of await runtime.routing.all()) {
 						prior.db.prepare("UPDATE receipts SET state=CASE WHEN ? THEN 'aborted' WHEN picked IS NULL OR ? THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'")
 							.run(event === "Interrupt" ? 1 : 0, event === "UserPromptSubmit" ? 1 : 0, session);
 						setTurn(prior, session, undefined);
 					}
 				}
+				// Grok のターン台帳はホームのストアに 1 つだけ置き、receipt と今のターンはすべてのグラフで閉じる
+				// (グラフを切り替えても、ターンの順序と持ち主は 1 か所で決まる)。
+				const scope = grok ? { home: await runtime.routing.base(), stores: await runtime.routing.all() } : undefined;
 				// The id the prompt's recall will issue; the open turn is recorded as its.
 				const receipt = randomUUID();
-				const captureError = captureHook(selected.store, input, receipt);
+				const captureError = captureHook(selected.store, input, receipt, scope);
 				// The board is a local file under the data home; it shares the lock with capture.
-				const board = boardHook(selected.store.home, input, receipt);
-				return { ...selected, captureError, board, receipt };
+				const board = hookBoard(selected.store, input, receipt);
+				return { ...selected, captureError, board, receipt, scope };
 			}, { waitMs: hookLockWaitMs(event) });
 			// Recall is a network round trip; it runs after the lock is released.
-			let output = await recallHook(store, input, fetch, project?.file, captureError, board, receipt);
+			let output = await recallHook(store, input, fetch, project?.file, captureError, board, receipt, scope);
 			if (event === "SessionStart") {
 				// The model's orientation and the person's one-line status, once per session.
 				const orientation = sessionOrientation(store, project, readSettings(dataHome(), project?.file));

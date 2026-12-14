@@ -21,7 +21,7 @@ export function actorOf(record: JsonRecord): Episode["actor_type"] {
 	if (record.type === "hook_observation") {
 		if (record.hook_event_name === "UserPromptSubmit") return "user";
 		if (["Stop", "SubagentStop"].includes(String(record.hook_event_name)) && record.last_assistant_message) return "assistant";
-		if (record.hook_event_name === "PostToolUse") return "tool";
+		if (["PostToolUse", "PostToolUseFailure"].includes(String(record.hook_event_name))) return "tool";
 		if (record.hook_event_name === "PreToolUse") return "assistant";
 	}
 	const message = object(record.message);
@@ -30,18 +30,67 @@ export function actorOf(record: JsonRecord): Episode["actor_type"] {
 	const type = String(payload.type ?? "");
 	if (["function_call_output", "custom_tool_call_output"].includes(type)) return "tool";
 	if (["function_call", "custom_tool_call"].includes(type)) return "assistant";
-	const role = message.role ?? (record.type === "response_item" ? payload.role : undefined);
+	// Grok の agent-transcripts は {role, message: {content}} の形で、role が message の外にある。
+	const role = message.role ?? (record.type === "response_item" ? payload.role
+		: record.type === undefined && Object.keys(message).length ? record.role : undefined);
 	if (role === "user" || role === "assistant" || role === "tool") return role;
 	return "system";
+}
+
+/** 複数呼び出しの行の calls メタデータの上限。本文の分割幅は batchBytes - 8192 を基準にしており、
+ * 残りの 8 KiB にメタデータ全体が収まるようにする。 */
+const CALLS_BUDGET_BYTES = 2048;
+function callOf(id: unknown, toolName: unknown, input: unknown): JsonRecord {
+	if (typeof input === "string") {
+		const rawInput = input;
+		try { input = JSON.parse(rawInput); } catch { input = { description: rawInput.slice(0, 200) }; }
+	}
+	const hints = Object.fromEntries(Object.entries(object(input)).filter(([key, value]) =>
+		["description", "command", "path", "file_path", "url", "query", "pattern"].includes(key) && typeof value === "string")
+		.map(([key, value]) => [key, (value as string).slice(0, 200)]));
+	return { id, toolName, input: hints };
+}
+
+/** 1 行の形のメタデータ (shapeOf) の上限。分割された各パートに丸ごと付くので、id や toolName が
+ * 異常に長くても、パートが batchBytes を超えて送れなくならないようにする。 */
+const SHAPE_BUDGET_BYTES = 2048;
+const bytesOf = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
+function clipStrings(value: unknown, chars: number): unknown {
+	if (typeof value === "string") return value.length > chars ? value.slice(0, chars) : value;
+	if (Array.isArray(value)) return value.map((item) => clipStrings(item, chars));
+	if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clipStrings(item, chars)]));
+	return value;
+}
+/** 上限を超えたメタデータだけを縮める (普通の行はそのまま)。calls を減らし、次に文字列を短く切り、
+ * 最後は呼び出しの詳細を捨てる。元の値はすべて本文の生レコードに残っている。 */
+export function boundShape(metadata: JsonRecord): JsonRecord {
+	if (bytesOf(metadata) <= SHAPE_BUDGET_BYTES) return metadata;
+	let bounded: JsonRecord = { ...metadata, metadataClipped: true };
+	if (Array.isArray(bounded.calls)) {
+		const all = bounded.calls as unknown[];
+		const omitted = Number(bounded.callsOmitted ?? 0);
+		const calls = [...all];
+		while (calls.length && bytesOf({ ...bounded, calls }) > SHAPE_BUDGET_BYTES) calls.pop();
+		bounded = { ...bounded, calls, ...(calls.length < all.length || omitted ? { callsOmitted: omitted + all.length - calls.length } : {}) };
+	}
+	for (const chars of [512, 128, 32]) {
+		if (bytesOf(bounded) <= SHAPE_BUDGET_BYTES) return bounded;
+		bounded = clipStrings(bounded, chars) as JsonRecord;
+	}
+	if (bytesOf(bounded) <= SHAPE_BUDGET_BYTES) return bounded;
+	// それでも収まらないとき (キーが異常に多い) は、数値・真偽値の結果だけを残す。
+	return Object.fromEntries(Object.entries(bounded).filter(([, value]) => typeof value === "number" || typeof value === "boolean"));
 }
 
 /** Match the existing episode renderer's vocabulary. Unknown/audit records stay
  * stored, but must not be indexed as conversational memories. */
 export function shapeOf(record: JsonRecord): { type: string; metadata: JsonRecord } {
-	if (record.type === "hook_observation" && ["PreToolUse", "PostToolUse"].includes(String(record.hook_event_name))) {
+	if (record.type === "hook_observation" && ["PreToolUse", "PostToolUse", "PostToolUseFailure"].includes(String(record.hook_event_name))) {
 		return { type: record.hook_event_name === "PreToolUse" ? "tool_call" : "tool_result", metadata: {
 			id: record.tool_use_id, toolUseId: record.tool_use_id, toolName: record.tool_name,
 			...(record.hook_event_name === "PostToolUse" ? outcome(record.tool_response) : {}),
+			// Grok は失敗したツール呼び出しで PostToolUse の代わりに PostToolUseFailure を送る。
+			...(record.hook_event_name === "PostToolUseFailure" ? { isError: true } : {}),
 		} };
 	}
 	const message = object(record.message);
@@ -50,17 +99,20 @@ export function shapeOf(record: JsonRecord): { type: string; metadata: JsonRecor
 	const tool = blocks.length === 1 ? blocks[0] : undefined;
 	const toolType = tool?.type ?? payload.type;
 	if (toolType === "tool_use" || toolType === "function_call" || toolType === "custom_tool_call") {
-		const id = tool?.id ?? payload.call_id;
-		const name = tool?.name ?? payload.name;
-		let input = tool?.input ?? payload.arguments ?? payload.input;
-		if (typeof input === "string") {
-			const rawInput = input;
-			try { input = JSON.parse(rawInput); } catch { input = { description: rawInput.slice(0, 200) }; }
+		return { type: "tool_call", metadata: callOf(tool?.id ?? payload.call_id, tool?.name ?? payload.name, tool?.input ?? payload.arguments ?? payload.input) };
+	}
+	// Grok は 1 行に複数の tool_use をまとめて書く。全部が tool_use なら 1 つの tool_call として扱い、
+	// 先頭の呼び出しを従来どおりのキーに、全呼び出しを calls に残す。
+	if (blocks.length > 1 && blocks.every((block) => block.type === "tool_use")) {
+		const all = blocks.map((block) => callOf(block.id, block.name, block.input));
+		// メタデータは分割された各パートに丸ごと付くので、calls は CALLS_BUDGET_BYTES に収まる分だけ残し、
+		// 残りの数を callsOmitted に書く (全呼び出しは本文の生レコードに残っている)。
+		const calls: JsonRecord[] = [];
+		for (const call of all) {
+			if (Buffer.byteLength(JSON.stringify([...calls, call])) > CALLS_BUDGET_BYTES) break;
+			calls.push(call);
 		}
-		const hints = Object.fromEntries(Object.entries(object(input)).filter(([key, value]) =>
-			["description", "command", "path", "file_path", "url", "query", "pattern"].includes(key) && typeof value === "string")
-			.map(([key, value]) => [key, (value as string).slice(0, 200)]));
-		return { type: "tool_call", metadata: { id, toolName: name, input: hints } };
+		return { type: "tool_call", metadata: { ...all[0], calls, ...(calls.length < all.length ? { callsOmitted: all.length - calls.length } : {}) } };
 	}
 	if (toolType === "tool_result" || toolType === "function_call_output" || toolType === "custom_tool_call_output") {
 		return { type: "tool_result", metadata: { toolUseId: tool?.tool_use_id ?? payload.call_id,
@@ -73,21 +125,30 @@ export function shapeOf(record: JsonRecord): { type: string; metadata: JsonRecor
 	return { type: actorOf(record) === "system" ? "capture_record" : "message", metadata: {} };
 }
 
+/** eventKey で決める記録の id。同じイベントの再送を、どのグラフの送信待ちに入っていても見分けるために使う。 */
+export function recordIdOf(source: Source, origin: string, eventKey: string): string {
+	return digest(JSON.stringify([source.id, origin, eventKey]));
+}
+/** record_type に残す長さ。各パートに付くので、異常に長い type でもパートが batchBytes を超えないようにする。 */
+const RECORD_TYPE_CHARS = 128;
+
 /** The raw JSONL record is the evidence. Unknown record types are retained rather
  * than silently lost when a host adds fields/events. No LLM selects what to keep. */
-export function appendRecord(store: Store, source: Source, original: string, offset: number, origin = "transcript"): void {
+export function appendRecord(store: Store, source: Source, original: string, offset: number, origin = "transcript", eventKey?: string): void {
 	let record: JsonRecord;
 	try { record = object(JSON.parse(original)); }
 	catch { throw new Error(`Invalid JSONL at byte ${offset}; cursor retained for recovery.`); }
 	const sourceEvent = typeof record.uuid === "string" ? record.uuid : record.ordinal ?? offset;
 	// The id hashes the line as read, so it stays stable when the set of known
 	// credentials changes between two reads of the same line.
-	const id = digest(JSON.stringify([source.id, origin, sourceEvent, original]));
+	// eventKey があるときは、同じイベントを別のフック登録が送り直しても同じ id になるよう、本文を含めない。
+	const id = eventKey ? recordIdOf(source, origin, eventKey) : digest(JSON.stringify([source.id, origin, sourceEvent, original]));
 	// Scrub before splitting, so a credential cannot straddle two parts, and before
 	// shaping, so tool-call hints are taken from the scrubbed record.
 	const raw = store.redactor().json(original);
 	if (raw !== original) record = object(JSON.parse(raw));
 	const shape = shapeOf(record);
+	shape.metadata = boundShape(shape.metadata);
 	// Bound the serialized HTTP request, including worst-case JSON escaping. Split
 	// without dropping bytes, and retain reconstruction metadata for each raw record.
 	const width = Math.max(128, Math.floor((store.config.batchBytes - 8192) / 12));
@@ -108,7 +169,7 @@ export function appendRecord(store: Store, source: Source, original: string, off
 				...shape.metadata,
 				capture_origin: origin, source_session_id: source.session,
 				source_id: source.id, source_offset: offset, record_id: id,
-				record_type: String(record.type ?? "unknown"), part: index + 1, parts: parts.length,
+				record_type: String(record.type ?? "unknown").slice(0, RECORD_TYPE_CHARS), part: index + 1, parts: parts.length,
 				...(source.client_context ? { client_context: source.client_context } : {}),
 				...(identity ? { session_identity: identity } : {}),
 			},

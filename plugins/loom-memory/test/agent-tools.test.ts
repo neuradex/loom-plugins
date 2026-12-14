@@ -6,7 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Store } from "../src/agent/store.js";
 import { NotConnectedError, validateConfig } from "../src/agent/config.js";
-import { handleHook } from "../src/agent/hooks.js";
+import { handleHook, RECALL_TIMEOUT_MESSAGE } from "../src/agent/hooks.js";
 import { createAgentServer, deliverUsage } from "../src/agent/server.js";
 import { saveConfig } from "../src/agent/config.js";
 import { createServer, type Server } from "node:http";
@@ -89,12 +89,15 @@ describe("hook/MCP feedback loop", () => {
 		await handleHook(store, { ...input, hook_event_name: "Stop" }, fetcher); await deliverUsage(store, fetcher);
 		expect(requests.some((request) => request.path === "/ingest/picks")).toBe(false);
 	});
-	it("silently preserves capture and unknown feedback across repeated recall failures", async () => {
+	it("preserves capture and unknown feedback across repeated recall failures, telling only the model", async () => {
 		const { store, input, client, fetcher, requests } = await fixture();
 		writeFileSync(input.transcript_path, '{"type":"user","message":{"role":"user","content":"experience"}}\n');
 		for (let i = 0; i < 2; i++) {
 			const result = await handleHook(store, input, (async () => { throw new Error("SECRET_TRANSPORT_CANARY"); }) as typeof fetch);
-			expect(result).toEqual({});
+			// 人には何も出さず、モデルには分類だけを 1 行で伝える。例外メッセージは載せない。
+			expect(result.systemMessage).toBeUndefined();
+			expect(result.hookSpecificOutput).toMatchObject({ hookEventName: "UserPromptSubmit", additionalContext: expect.stringContaining("Loom recall failed on this turn (unavailable)") });
+			expect(JSON.stringify(result)).not.toContain("SECRET_TRANSPORT_CANARY");
 		}
 		expect(store.batch()).toHaveLength(1);
 		expect(store.status().recall).toMatchObject({ status: "unavailable", failures: 2, lastError: { kind: "unavailable" } });
@@ -111,10 +114,15 @@ describe("hook/MCP feedback loop", () => {
 		writeFileSync(settings, "notifications:\n  recall_errors: true\n");
 		const failed = await handleHook(store, input, (async () => new Response("SECRET_BODY", { status: 503 })) as typeof fetch);
 		expect(failed.systemMessage).toContain("Loom recall is unavailable");
+		expect((failed.hookSpecificOutput as any).additionalContext).toContain("(HTTP 503)");
+		expect(JSON.stringify(failed)).not.toContain("SECRET_BODY");
 		expect(store.status().recall).toMatchObject({ status: "unavailable", lastError: { kind: "http", httpStatus: 503 } });
 		expect(JSON.stringify(store.status())).not.toContain("SECRET_BODY");
 		writeFileSync(settings, "notifications:\n  recall_errors: false\n");
-		expect(await handleHook(store, input, (async () => { throw new DOMException("timeout", "TimeoutError"); }) as typeof fetch)).toEqual({});
+		// timeout は recall_errors: false でも短い 1 行を人に出す (/retrieve の遅さを黙って隠さない)。
+		const timedOut = await handleHook(store, input, (async () => { throw new DOMException("timeout", "TimeoutError"); }) as typeof fetch);
+		expect(timedOut.systemMessage).toBe(RECALL_TIMEOUT_MESSAGE);
+		expect((timedOut.hookSpecificOutput as any).additionalContext).toContain("(timeout)");
 		expect(store.status().recall).toMatchObject({ status: "unavailable", lastError: { kind: "timeout" } });
 		const recovered = await handleHook(store, input, fetcher);
 		expect(recovered.systemMessage).toBeUndefined(); expect(recovered.hookSpecificOutput).toBeDefined();
@@ -127,7 +135,9 @@ describe("hook/MCP feedback loop", () => {
 		const { store, input } = await fixture();
 		writeFileSync(join(store.home, "settings.yaml"), yaml);
 		writeFileSync(input.transcript_path, '{"type":"user","message":{"role":"user","content":"retained"}}\n');
-		expect(await handleHook(store, input, (async () => Response.json({ unexpected: true })) as typeof fetch)).toEqual({});
+		const quiet = await handleHook(store, input, (async () => Response.json({ unexpected: true })) as typeof fetch);
+		expect(quiet.systemMessage).toBeUndefined();
+		expect((quiet.hookSpecificOutput as any).additionalContext).toContain("(invalid_response)");
 		expect(store.status()).toMatchObject({ settingsError: code, notifications: { recall_errors: false }, recall: { lastError: { kind: "invalid_response" } } });
 		expect(JSON.stringify(store.status())).not.toContain("SECRET_YAML");
 		expect(store.batch()).toHaveLength(1);

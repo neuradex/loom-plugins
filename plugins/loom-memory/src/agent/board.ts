@@ -244,6 +244,14 @@ export function boardHook(home: string, input: JsonRecord, receipt?: string): Bo
 	return undefined;
 }
 
+/** Grok の StopCancelled / StopFailure が名指して終えたターンの板を閉じる (Grok の Stop はターンを終えないので
+ * boardHook は閉じない)。板の今のターンがそのターンの receipt のときだけ。書き込みは boardHook と同じく最善努力。 */
+export function endBoardTurn(home: string, session: string, receipt: string): void {
+	const board = readBoard(home, session);
+	if (board.turn !== "open" || board.turnReceipt !== receipt) return;
+	try { writeBoard(home, session, { ...board, turn: "ended" }); } catch { /* the turn already ended in SQLite */ }
+}
+
 /** Appends the board block to a hook reply's additionalContext, after the recall
  * cards: recency within the context is the position that fired best in Loom CLI. */
 export function withBoard(output: JsonRecord, board: Board | undefined, event: string, receipt: boolean): JsonRecord {

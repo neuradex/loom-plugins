@@ -1,0 +1,139 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/absolute/path/to/loom-memory/dist/cli.js",
+              "hook"
+            ],
+            "timeout": 12
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/absolute/path/to/loom-memory/dist/cli.js",
+              "hook"
+            ],
+            "timeout": 12
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/absolute/path/to/loom-memory/dist/cli.js",
+              "hook"
+            ],
+            "timeout": 12
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/absolute/path/to/loom-memory/dist/cli.js",
+              "hook"
+            ],
+            "timeout": 12
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/absolute/path/to/loom-memory/dist/cli.js",
+              "hook"
+            ],
+            "timeout": 12
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/absolute/path/to/loom-memory/dist/cli.js",
+              "hook"
+            ],
+            "timeout": 12
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/absolute/path/to/loom-memory/dist/cli.js",
+              "hook"
+            ],
+            "timeout": 12
+          }
+        ]
+      }
+    ],
+    "StopCancelled": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/absolute/path/to/loom-memory/dist/cli.js",
+              "hook"
+            ],
+            "timeout": 12
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "/absolute/path/to/loom-memory/dist/cli.js",
+              "hook"
+            ],
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}
