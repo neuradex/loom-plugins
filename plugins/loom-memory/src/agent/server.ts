@@ -10,6 +10,8 @@ import { createMemoryClient } from "../memory.js";
 import { AuthRefreshError, httpMarginMs, memoryFailureMessage, TOOL_DEADLINE_MS, ToolDeadlineError } from "./failure.js";
 import { RoutingError } from "./routing.js";
 import { registerBugReportTools } from "./bug-report.js";
+import { captureLock } from "./capture-lock.js";
+import { ANSWER_MAX, closeInquiry, openInquiries, openInquiry, QUESTION_MAX, readBoard } from "./board.js";
 import { readSession, SESSION_DEFAULT_CHARS, SESSION_DEFAULT_LIMIT, SESSION_MAX_CHARS, SESSION_MAX_LIMIT, SESSION_MIN_CHARS, SESSION_REF } from "./session.js";
 
 const ref = z.string().regex(/^(kn|tp|ep):\d+$/);
@@ -21,6 +23,23 @@ function active(store: Store, id: string): Receipt {
 	const receipt = store.db.prepare("SELECT * FROM receipts WHERE id=?").get(id) as unknown as Receipt | undefined;
 	if (!receipt || receipt.state !== "open") throw new Error("This receipt is not active. Use the receipt from the current turn's Loom context.");
 	return receipt;
+}
+/** How recently a session must have captured something to count as live for a
+ * receipt-free board call. A session that crashed without SessionEnd ages out. */
+const LIVE_SESSION_MS = 6 * 3_600_000;
+/** The host session a board call acts on. The receipt is the bridge from an MCP
+ * call to that session; without one, the only live host session in this graph is
+ * the honest guess, and two candidates are none. */
+function boardSession(store: Store, receipt: string | undefined): string {
+	if (receipt) {
+		const row = store.db.prepare("SELECT session FROM receipts WHERE id=?").get(receipt) as { session: string } | undefined;
+		if (!row) throw new Error("This Loom receipt was not found. Use the receipt from the current turn's Loom context.");
+		return row.session;
+	}
+	const live = store.db.prepare(`SELECT session FROM sources WHERE ended=0 AND sealed=0 AND last_seen>? AND session NOT LIKE '%:agent:%'
+	 GROUP BY session ORDER BY MAX(last_seen) DESC LIMIT 2`).all(Date.now() - LIVE_SESSION_MS);
+	if (live.length !== 1) throw new Error("Pass the current turn's receipt so the inquiry joins this session's board.");
+	return String(live[0]!.session);
 }
 function expose(store: Store, id: string | undefined, refs: string[]): void {
 	if (!id) return;
@@ -41,7 +60,7 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	status?: (scope?: Scope, options?: { startLogin?: boolean }) => Promise<unknown>, notSignedIn?: () => Promise<string>,
 	options: { toolDeadlineMs?: number | undefined } = {}): McpServer {
 	const deadlineMs = options.toolDeadlineMs ?? TOOL_DEADLINE_MS;
-	const server = new McpServer({ name: "loom-memory", version: "0.4.6" }, { instructions: SERVER_INSTRUCTIONS });
+	const server = new McpServer({ name: "loom-memory", version: "0.5.0" }, { instructions: SERVER_INSTRUCTIONS });
 	const getStore = async (scope: Scope) => typeof source === "function" ? source(scope) : source;
 	registerBugReportTools(server, getStore, fetcher);
 	// Requests carry the call's HTTP deadline, so one the agent was told failed cannot
@@ -177,6 +196,40 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 		store.db.prepare("UPDATE receipts SET picked=? WHERE id=?").run(encoded, id);
 		return { recorded: true, delivery: "after_turn_completion" };
 	}), { receipt: id }));
+	// Tool descriptions beat the system prompt: they are read right before the call.
+	// Keep them in step with SERVER_INSTRUCTIONS.
+	server.registerTool("inquiry_open", {
+		description: "Register a question whose answer will take a hunt — a grep, several files, tracing a call path. Open it before you start digging, or the moment you notice you are already digging; if you only realize afterwards, open it then and close it right away with what you found. You are expected to answer it yourself. Open questions are shown again with the next prompt until you close them. The board is local to this machine and session.",
+		inputSchema: { question: z.string().trim().min(1).max(QUESTION_MAX).describe("The question, one self-contained sentence"), why: z.string().max(QUESTION_MAX).optional().describe("What it would decide / what you would do differently (optional)"), receipt: receiptArg, cwd: cwdArg },
+		annotations: { readOnlyHint: false, destructiveHint: false },
+	}, async ({ question, why, receipt, cwd }) => run(async (store) => {
+		const session = boardSession(store, receipt);
+		const item = await captureLock(store.home, () => openInquiry(store.home, session, question, why));
+		return { id: item.id, question: item.question, next: `Close it with inquiry_close("${item.id}", answer) the moment you learn the answer.` };
+	}, { receipt, cwd }));
+	server.registerTool("inquiry_close", {
+		description: "Close an open question with what you learned, the moment you learn it. Write the answer for someone who has the question and nothing else — put the path, symbol, or value in it. Use status 'abandoned' if you could not settle it and say what you ruled out.",
+		inputSchema: {
+			id: z.string().min(1).describe("The inquiry id, e.g. q2"), answer: z.string().trim().min(1).max(ANSWER_MAX).describe("What you learned, self-contained"),
+			status: z.enum(["resolved", "abandoned"]).optional(), receipt: receiptArg, cwd: cwdArg,
+		},
+		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+	}, async ({ id, answer, status, receipt, cwd }) => run(async (store) => {
+		const session = boardSession(store, receipt);
+		const result = await captureLock(store.home, () => closeInquiry(store.home, session, id, { answer, status }));
+		if (!result.ok) {
+			const open = openInquiries(readBoard(store.home, session)).map((item) => `"${item.id}" (${item.question.slice(0, 50)})`).join(", ");
+			throw new Error(`inquiry_close failed: ${result.reason}. Open right now: ${open || "(none)"}.`);
+		}
+		return { id: result.item.id, state: result.item.state };
+	}, { receipt, cwd }));
+	server.registerTool("inquiry_list", {
+		description: "Show this session's working board: open and closed inquiries with their answers.",
+		inputSchema: { receipt: receiptArg, cwd: cwdArg }, annotations: { readOnlyHint: true },
+	}, async ({ receipt, cwd }) => run((store) => {
+		const board = readBoard(store.home, boardSession(store, receipt));
+		return { inquiries: board.inquiries.map(({ id, state, question, why, answer }) => ({ id, state, question, why, answer })) };
+	}, { receipt, cwd }));
 	server.registerTool("memory_status", {
 		description: "Show capture backlog, blocked sources and delivery state without exposing credentials or conversation content. When Loom is not signed in it returns login_url: a link for the person to open in a browser, after which capture starts by itself.",
 		inputSchema: { receipt: receiptArg, cwd: cwdArg }, annotations: { readOnlyHint: true },

@@ -88,6 +88,12 @@ disk until then. Bug-report previews use the same redactor, and a credential pas
 prompt no longer reaches the recall query or the local receipt. Record ids still hash the line
 as read, so re-reading a line does not upload it twice.
 
+Version 0.5.0 adds a local working board after Loom CLI's: `inquiry_open` / `inquiry_close`
+let the model register the questions it hunts down while coding and close them with what it
+found, and open ones come back with the next prompt until they are closed. The board stays on
+this machine (one file per session under the data home); nothing on it is sent to the graph yet,
+and its hooks never block or extend a turn.
+
 Version 0.4.6 signs the plugin in with one link. Until now a person whose capture was off
 (`authentication_required`) had to open `/mcp`, pick `plugin:loom-memory:loom`, authenticate it,
 and then ask the agent to relay `connect_collector` into `complete_connection`; pressing

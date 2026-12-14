@@ -88,6 +88,12 @@ The prompt hook gives the model a receipt and up to roughly 6,000 characters of 
 
 Hooks append context; they cannot freely remove earlier host messages or reproduce native reasoning-stream injection. The plugin does not claim Loom CLI's exact folding or hidden reasoning visibility.
 
+## Working board
+
+Loom CLI's board is ported as three local tools. The model calls `inquiry_open` when an answer will take a hunt (a grep, several files, a call path) and `inquiry_close` the moment it knows, with status `abandoned` and what it ruled out when it cannot settle it; `inquiry_list` (also `/loom-memory:board`) shows the session's board. The board is a JSON file per host session under the data home (`board/`), outside the per-graph stores, so a graph switch leaves it in place; files untouched for 30 days are removed, and a session keeps its open questions and its last 100 closed ones. Nothing on the board is sent to the graph.
+
+The board is shown, never enforced. On each prompt, the open questions follow the recall cards under `<loom.system.board>` within a 1,200-character budget, with a line asking for the close of any that are answered. When nothing is open and the session has read, searched or edited files, a one-line nudge to open a question takes their place. The hooks never block a `Stop` or add a turn, and the board does not touch usage receipts.
+
 ## Scaling beyond the first version
 
 Batching reduces request overhead, not the number of stored bytes, index updates or extraction work. Measure three separate bottlenecks: ingress requests/bytes and latency, database/outbox pressure, and downstream worker lag/cost. The local counters are the first part; server metrics remain necessary for capacity decisions.
