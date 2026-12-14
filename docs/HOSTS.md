@@ -24,6 +24,8 @@ To update, run `git pull --ff-only` and start a new conversation. If you move th
 
 This setup registers four hooks: session start, prompt, stop and session end. The marketplace installation registers all of them.
 
+To remove this setup, delete the Loom hooks and MCP servers from `config.toml`. `codex plugin remove` does not touch them, and the hooks keep recording until you do.
+
 ## Grok without Claude Code
 
 Use this when Claude Code is not installed, or when the plugin is disabled for Grok (`[plugins] disabled = ["loom-memory"]` in `~/.grok/config.toml`).

@@ -18,7 +18,7 @@ Records also carry labels:
 
 ## What is sent for recall
 
-Each prompt is sent to Loom to look up related memories, together with the output of `git remote get-url origin`. An HTTP(S) URL that contains a user name or token is not sent. This happens even when capture is off, unless recall is off too.
+Each prompt is sent to Loom to look up related memories, together with the output of `git remote get-url origin`. The URL is left out if it starts with `http://` or `https://` in lowercase and has a user name or token before an `@`. **Credentials anywhere else in the URL, such as in `?token=…`, are sent,** so don't keep them there. The lookup happens even when capture is off, unless recall is off too.
 
 After a turn, the plugin also reports which of the offered memories the agent said it used.
 
@@ -31,7 +31,7 @@ Before a record is stored or uploaded, these are replaced with `[REDACTED]`:
 - `Authorization: Bearer` values;
 - the plugin's login links, sign-in callback addresses and their secrets.
 
-This also works inside escaped JSON, and for the plugin's own credentials when they are URL-encoded or base64-encoded. Prompts sent for recall and bug reports go through the same step.
+This also works inside escaped JSON, and for the plugin's own credentials when they are URL-encoded, or base64-encoded on their own. A credential inside a longer base64 text may not be recognized. Prompts sent for recall and bug reports go through the same step.
 
 **Nothing else is removed.** API keys, passwords, `.env` files and personal data that appear in a session are uploaded with it.
 
@@ -54,11 +54,11 @@ To delete all of it, quit every agent session and remove the folder. This signs 
 
 ## Turning capture off
 
-`"capture": false` in `config.json` stops recording and uploading for every agent on the machine. Waiting records stay on disk. `"recall": false` stops the lookup on each prompt. Change the file while no session is running, because the plugin rewrites it when it renews your sign-in.
+`"capture": false` in `config.json` stops recording and uploading for every agent that uses this data folder. If you use several folders through `LOOM_MEMORY_HOME`, change the file in each. Waiting records stay on disk. `"recall": false` stops the lookup on each prompt. Change the file while no session is running, because the plugin rewrites it when it renews your sign-in.
 
 Two things to know:
 
-- When capture is turned back on, the plugin continues each recorded transcript where it stopped, so what was written in the meantime is uploaded too.
+- When capture is turned back on, the plugin continues each recorded transcript where it stopped, so what was written in the meantime is uploaded too. A session that started while capture was off is read from its start if you continue it.
 - The plugin follows a recorded transcript for as long as it runs anywhere on the machine. If you turn it off for one project, start a new session there instead of continuing a recorded one.
 
 ## How signing in works

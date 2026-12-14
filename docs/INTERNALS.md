@@ -20,7 +20,7 @@ All paths below are inside `plugins/loom-memory/`.
 | Command | Use |
 |---|---|
 | `status` | Prints sign-in, graph, queue, delivery and recall state as JSON |
-| `flush` | Uploads one batch now and prints the status |
+| `flush` | Uploads one batch without waiting for it to fill, and prints the status. A retry delay after a failed upload still applies. |
 | `login` | Prints a login link, and a direct link for a browser on another machine |
 | `login --callback '<address>'` | Finishes a sign-in made through the direct link |
 | `configure` | Reads a configuration with a static token from stdin. For old installations and tests only. |
@@ -39,13 +39,13 @@ Details:
 - The same file reached through another path, such as a symlink, keeps its saved position. A file that was truncated and rewritten is read from the start.
 - A record's id is a hash of the line as read, so reading a line again does not store it twice.
 - Large records are split into parts and can be rebuilt from their metadata. A single line over 16 MiB, invalid JSON or a full queue stops that transcript at its position and is reported in the status. Nothing is dropped.
-- Records are grouped into segments. A segment closes after 60 seconds without activity, at the end of a session, or at the end of a turn once it is 5 minutes old. When all its records are uploaded, the plugin asks Loom to process it.
+- Records are grouped into segments. A segment closes after 60 seconds without activity, at the end of a session, or at the end of a turn once it is 5 minutes old. It stays open while its transcript has a reading error. When all its records are uploaded, the plugin asks Loom to process it.
 
 ## Delivery
 
 - By default a batch holds up to 100 records or 512 KiB, and small batches wait up to 10 seconds. One process uploads for each graph, however many sessions are open.
 - A record leaves the queue only after Loom confirms its key. Loom ignores repeated keys, so retrying is safe.
-- Temporary failures are retried with growing, randomized delays, and `Retry-After` is respected. Rejected requests (`400`, `401`, `403`, `404`, `413`, `422`) wait 5 minutes.
+- Temporary failures are retried with growing, randomized delays, and `Retry-After` is respected. Rejected requests (`400`, `401`, `403`, `404`, `413`, `422`) are retried after 5 minutes or more. A rejected batch is not discarded, and later records for that graph wait behind it.
 - The queue is limited to 1 GiB per graph. When it is full, capture stops at its saved position, so don't delete transcripts until it recovers.
 
 `config.json` accepts `capture`, `recall`, `batchEvents`, `batchBytes`, `flushMs`, `maxQueueBytes`, `segmentIdleMs` and `segmentMaxMs`. Limits and defaults are in `src/agent/config.ts`.
@@ -98,7 +98,7 @@ The agent can note a question with `inquiry_open` while it looks for an answer, 
 2. The person reviews the preview.
 3. `submit_bug_report` sends exactly that draft. Any change needs a new draft.
 
-If it is unclear whether a report arrived, the draft is not sent again. If Loom rejected it, the draft can be retried. Reports go to Loom support and not into your memories.
+If it is unclear whether a report arrived, the draft is not sent again. The draft can be retried only if Loom answered `400`, `401`, `403`, `413` or `429`. Reports go to Loom support and not into your memories.
 
 ## Processes, limits and locks
 
