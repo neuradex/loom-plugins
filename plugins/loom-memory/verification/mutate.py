@@ -23,11 +23,15 @@ M=[
 ("M17 legacy session follows variable", A+'routing.ts', 'legacy ? { ...resolveProject(cwd), source: "default" as const } : decideGraph(cwd, this.env)', 'decideGraph(cwd, this.env)'),
 ("M18 switch keeps source env", A+'routing.ts', "source='.loom.yml' WHERE session=?", "source=source WHERE session=?"),
 ("M19 switch note missing", A+'routing.ts', 'if (decided.source !== "env") return {};', 'return {};'),
-("M20 status source missing", A+'runtime.ts', 'const source = project ? sourceOf(project) : "default";', 'const source: GraphSource = "default";'),
+("M20 status source missing", A+'runtime.ts', 'const source: GraphSource = project ? sourceOf(project as { file: string | null; source?: GraphSource | null }) : "default";', 'const source: GraphSource = "default";'),
 ("M21 orientation does not name the variable", A+'orientation.ts', 'const env = project?.source === "env";', 'const env = false;'),
 ("M22 binding source not stored", A+'routing.ts', 'binding.graph, binding.source ?? null);', 'binding.graph, null);'),
 ("M23 NULL source read as default", A+'routing.ts', 'return binding.source ?? (binding.file ? ".loom.yml" : "default");', 'return binding.source ?? "default";'),
 ("M24 failed decision binds anyway", A+'routing.ts', ': decideGraph(cwd, this.env);\n', ': (() => { try { return decideGraph(cwd, this.env); } catch { return { ...resolveProject(cwd), source: "default" as const }; } })();\n'),
+("M25 cut ignores the env decision", A+'routing.ts', 'if (decided?.source === "env" || matching.some', 'if (matching.some'),
+("M26 cut ignores env bindings", A+'routing.ts', '|| matching.some(binding => binding.source === "env") ||', '||'),
+("M27 cut ignores unresolved paths", A+'routing.ts', '(failure !== undefined || !resolves(scope.cwd))', '(failure !== undefined)'),
+("M28 cut ignores an invalid variable", A+'routing.ts', '(failure !== undefined || !resolves(scope.cwd))', '(!resolves(scope.cwd))'),
 ]
 only = sys.argv[1:] 
 for name, f, a, b in M:

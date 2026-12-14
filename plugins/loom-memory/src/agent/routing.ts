@@ -6,7 +6,7 @@ import { collectWaiting } from "./collector.js";
 import { captureLock } from "./capture-lock.js";
 import { Store, type Source } from "./store.js";
 import { projectFileSnapshot, resolveProject, writeProjectGraph, type Project } from "./project.js";
-import { decideGraph, ledgerKey, pinsPersonal, type GraphDecision, type GraphSource } from "./graph-source.js";
+import { decideGraph, ledgerKey, pinsPersonal, resolves, type GraphDecision, type GraphSource } from "./graph-source.js";
 
 /** A tool could not tell which graph it is for. The message tells the agent what to pass;
  * it holds no credentials or content, so callers may show it as it is. */
@@ -53,6 +53,11 @@ function bind(base: Store, binding: Binding): void {
 
 export interface Scope { receipt?: string | undefined; cwd?: string | undefined; session?: string | undefined }
 /** `source` is null on a binding made before sources were recorded. */
+/** As GraphSource, and "receiptless": a tool call with only a cwd that was given personal memory
+ * because its answer would have depended on LOOM_MEMORY_GRAPH (see select()). */
+export type RoutedSource = GraphSource | "receiptless";
+export const RECEIPTLESS_NOTE = "Without the current turn's receipt, a lookup here would depend on LOOM_MEMORY_GRAPH (or on a session it routed, or on a path that does not resolve), so it uses personal memory. Pass the receipt to use the session's own graph.";
+
 export interface Binding extends Project { session: string; source?: GraphSource | null; last_cwd?: string | null }
 interface Switch { id: string; session: string; from: string | null; graph: string | null; file: string; cwd: string; sources: Source[]; phase: "prepared" | "applied" }
 
@@ -113,7 +118,7 @@ export class Routing {
 			catch { return { graph, error: "This graph's local database could not be opened." }; }
 		});
 	}
-	async select(scope: Scope = {}, waiting?: () => void): Promise<{ store: Store; project?: (Project & { source?: GraphSource | null; note?: string }) | undefined }> {
+	async select(scope: Scope = {}, waiting?: () => void): Promise<{ store: Store; project?: (Project & { source?: RoutedSource | null; note?: string }) | undefined }> {
 		const base = await this.base(waiting);
 		if (scope.receipt) {
 			for (const store of await this.all(waiting)) {
@@ -158,8 +163,19 @@ export class Routing {
 			// their hooks use (the stored one, not today's .loom.yml, environment or config.json).
 			// In a folder a .loom.yml keeps personal, only personal sessions count: a session
 			// that moved here keeps capturing to its graph, but a tool call here never opens it.
-			const bindings = (base.db.prepare("SELECT * FROM project_sessions WHERE cwd=? OR last_cwd=?").all(cwd, cwd) as unknown as Binding[])
-				.filter(binding => !pinned || binding.graph === null);
+			const matching = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=? OR last_cwd=?").all(cwd, cwd) as unknown as Binding[];
+			// Cut (owner rule, 2026-12-14): a receiptless lookup never answers a graph that comes from
+			// the environment. When its answer would depend on LOOM_MEMORY_GRAPH (the decision here,
+			// a session the variable routed, a variable that does not parse, or a path whose realpath
+			// fails while the variable is set), it uses personal memory. With a receipt (hooks inject
+			// one every turn) a call keeps the session's graph.
+			const variable = this.env.LOOM_MEMORY_GRAPH !== undefined;
+			if (decided?.source === "env" || matching.some(binding => binding.source === "env") || (variable && (failure !== undefined || !resolves(scope.cwd)))) {
+				const personal = { ...base.config, graph: undefined };
+				return { store: waiting ? await this.opening(personal, waiting) : this.open(personal),
+					project: { cwd, file: decided?.file ?? null, graph: null, source: "receiptless", note: RECEIPTLESS_NOTE } };
+			}
+			const bindings = matching.filter(binding => !pinned || binding.graph === null);
 			const graphs = new Set(bindings.map(binding => binding.graph));
 			const recorded = bindings[0] && { cwd, file: bindings[0].file, graph: bindings[0].graph, source: sourceOf(bindings[0]) };
 			if (graphs.size > 1) throw new RoutingError("Multiple Loom session graphs exist here. Pass the current turn's receipt to select its graph.", "ambiguous_cwd",

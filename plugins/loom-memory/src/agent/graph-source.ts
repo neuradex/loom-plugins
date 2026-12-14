@@ -39,6 +39,9 @@ export function pinsPersonal(decision: GraphDecision): boolean {
 	return decision.graph === null && decision.source === ".loom.yml";
 }
 
+/** Whether a path's realpath succeeds. */
+export function resolves(path: string): boolean { return physical(path) !== undefined; }
+
 /** Whether `child` is `root` or below it. Both must be physical paths. The comparison is exact:
  * realpath already gives a case-insensitive filesystem's own spelling, and on a case-sensitive
  * one (Linux, a case-sensitive NTFS or APFS directory) `Team` and `team` are different folders. */

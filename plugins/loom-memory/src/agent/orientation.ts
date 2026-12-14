@@ -18,7 +18,7 @@ export function ago(ms: number): string {
 	return `${Math.floor(ms / DAY)} d ago`;
 }
 
-export function sessionOrientation(store: Store, project: (Project & { source?: GraphSource | null }) | undefined, settings: Settings, now = Date.now()): SessionOrientation {
+export function sessionOrientation(store: Store, project: (Project & { source?: GraphSource | "receiptless" | null }) | undefined, settings: Settings, now = Date.now()): SessionOrientation {
 	const graph = store.config.graph ?? "personal";
 	const file = project?.file ?? null;
 	const env = project?.source === "env";

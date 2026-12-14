@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -188,15 +189,15 @@ describe("review round 1: privacy wins on any doubt", () => {
 		expect(await runtime.status({ cwd: workspace })).toMatchObject({ graph: "personal" });
 	});
 
-	it("a cwd-only call follows the binding when the variable later turns invalid (codex 5)", async () => {
+	it("a cwd-only call does not fail when the variable later turns invalid; it uses personal memory (codex 5, then the cut)", async () => {
 		const { home, workspace } = await layout();
 		const first = runtimeWith(home, env(workspace));
 		await first.routing.select({ session: "bound", cwd: workspace });
 		first.close();
 		const later = runtimeWith(home, { LOOM_MEMORY_GRAPH: "Not A Slug", LOOM_MEMORY_GRAPH_ROOT: workspace });
 		expect((await later.routing.select({ session: "bound", cwd: workspace })).store.config.graph).toBe("acme/team");
-		expect((await later.routing.select({ cwd: workspace })).store.config.graph).toBe("acme/team");
-		expect(await later.status({ cwd: workspace })).toMatchObject({ graph: "acme/team", graph_source: "env" });
+		expect((await later.routing.select({ cwd: workspace })).store.config.graph).toBeUndefined();
+		expect(await later.status({ cwd: workspace })).toMatchObject({ graph: "personal", graph_source: "receiptless" });
 	});
 
 	it("hooks and a cwd-only call agree on a default binding, before and after config.json changes its graph (grok 4)", async () => {
@@ -220,7 +221,7 @@ describe("review round 1: privacy wins on any doubt", () => {
 describe("review round 2: hooks and tools agree", () => {
 	const env = (root: string) => ({ LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: root });
 
-	it("keys the ledger by real path, so a receiptless call at ROOT/link/.. follows the personal session there (codex r2 a)", async () => {
+	it("keys the ledger by real path, so a receiptless call at ROOT/link/.. follows the personal session there, and never the env graph (codex r2 a, the cut)", async () => {
 		const { home, workspace, outside } = await layout();
 		const sub = join(outside, "sub"); mkdirSync(sub);
 		writeFileSync(join(outside, ".loom.yml"), 'graph: ""\n');
@@ -230,10 +231,11 @@ describe("review round 2: hooks and tools agree", () => {
 		expect((await runtime.routing.select({ session: "team", cwd: workspace })).store.config.graph).toBe("acme/team");
 		expect((await runtime.routing.select({ session: "private", cwd: tricky })).store.config.graph).toBeUndefined();
 		expect((await runtime.routing.select({ cwd: tricky })).store.config.graph).toBeUndefined();
-		expect((await runtime.routing.select({ cwd: workspace })).store.config.graph).toBe("acme/team");
+		// The cut: inside the root a receiptless answer would come from the variable, so it is personal.
+		expect((await runtime.routing.select({ cwd: workspace })).store.config.graph).toBeUndefined();
 	});
 
-	it("keeps a moved session's latest cwd through a switch, so tools there follow the switched graph (codex r2 b)", async () => {
+	it("keeps a moved session's latest cwd through a switch (codex r2 b)", async () => {
 		const { home, workspace, outside } = await layout();
 		writeFileSync(join(outside, ".loom.yml"), 'graph: ""\n');
 		const runtime = runtimeWith(home, env(workspace));
@@ -242,8 +244,13 @@ describe("review round 2: hooks and tools agree", () => {
 		await runtime.routing.switchGraph({ session: "mover", cwd: workspace }, "acme/b");
 		// Before the session's next hook: the switch itself must keep last_cwd.
 		expect(await binding(runtime, "mover")).toMatchObject({ graph: "acme/b", last_cwd: workspace });
-		expect((await runtime.routing.select({ cwd: workspace })).store.config.graph).toBe("acme/b");
-		expect((await runtime.routing.select({ session: "mover", cwd: workspace })).store.config.graph).toBe("acme/b");
+		// Outside the root, with no pin, a receiptless call there follows the switched session.
+		const plain = join(outside, "..", "plain"); mkdirSync(plain);
+		await runtime.routing.select({ session: "mover", cwd: plain });
+		await runtime.routing.switchGraph({ session: "mover", cwd: plain }, "acme/c");
+		expect(await binding(runtime, "mover")).toMatchObject({ graph: "acme/c", last_cwd: realpathSync(plain) });
+		expect((await runtime.routing.select({ cwd: plain })).store.config.graph).toBe("acme/c");
+		expect((await runtime.routing.select({ session: "mover", cwd: workspace })).store.config.graph).toBe("acme/c");
 	});
 });
 
@@ -280,6 +287,72 @@ describe("grok re-review 1: pins win for receiptless calls and unresolved paths"
 	});
 });
 
+describe("final re-review: receiptless lookups never answer an env graph (the cut)", () => {
+	const env = (root: string) => ({ LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: root });
+
+	it("a legacy personal binding keyed by a symlink path is not replaced by the env graph before its next hook (codex final 1, L3)", async () => {
+		const { home, workspace } = await layout();
+		const linked = join(home, "linked"); symlinkSync(workspace, linked);
+		const runtime = runtimeWith(home, env(workspace));
+		// A binding written before the ledger was keyed by real path: the symlink path, personal.
+		(await runtime.routing.base()).db.prepare("INSERT INTO project_sessions(session,cwd,file,graph) VALUES ('legacy',?,NULL,NULL)").run(linked);
+		expect((await runtime.routing.select({ cwd: linked })).store.config.graph).toBeUndefined();
+		expect(await runtime.status({ cwd: linked })).toMatchObject({ graph: "personal", graph_source: "receiptless" });
+		// Its own hook keeps it personal.
+		expect((await runtime.routing.select({ session: "legacy", cwd: linked })).store.config.graph).toBeUndefined();
+	});
+
+	it("ROOT/missing/.. with a team session at ROOT answers personal: the realpath fails (codex final 2, F7)", async () => {
+		const { home, workspace } = await layout();
+		const runtime = runtimeWith(home, env(workspace));
+		expect((await runtime.routing.select({ session: "team", cwd: workspace })).store.config.graph).toBe("acme/team");
+		const tricky = `${workspace}/missing/..`;
+		expect((await runtime.routing.select({ cwd: tricky })).store.config.graph).toBeUndefined();
+		// With the receipt the team session keeps its graph.
+		const team = await runtime.routing.select({ session: "team", cwd: workspace });
+		const receipt = randomUUID();
+		team.store.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,'','[]')").run(receipt, "team");
+		expect((await runtime.routing.select({ receipt, cwd: tricky })).store.config.graph).toBe("acme/team");
+	});
+
+	it("an unresolved path answers personal even when only a .loom.yml session matches it (the cut, F8)", async () => {
+		const { home, workspace, outside } = await layout();
+		writeFileSync(join(outside, ".loom.yml"), "graph: acme/a\n");
+		const runtime = runtimeWith(home, env(workspace));
+		expect((await runtime.routing.select({ session: "a", cwd: outside })).store.config.graph).toBe("acme/a");
+		expect((await runtime.routing.select({ cwd: outside })).store.config.graph).toBe("acme/a");
+		expect((await runtime.routing.select({ cwd: `${outside}/missing/..` })).store.config.graph).toBeUndefined();
+	});
+
+	it("an invalid variable gives a receiptless call personal memory instead of an error (the cut, F9)", async () => {
+		const { home, workspace } = await layout();
+		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "Not A Slug", LOOM_MEMORY_GRAPH_ROOT: workspace });
+		expect((await runtime.routing.select({ cwd: workspace })).store.config.graph).toBeUndefined();
+		expect(await runtime.status({ cwd: workspace })).toMatchObject({ graph: "personal", graph_source: "receiptless" });
+	});
+
+	it("keys the ledger by real path: a receiptless call in the real folder follows a session that reached it through a symlink (B6)", async () => {
+		const { home, workspace, outside } = await layout();
+		const sub = join(outside, "sub"); mkdirSync(sub);
+		writeFileSync(join(workspace, ".loom.yml"), "graph: acme/a\n");
+		writeFileSync(join(outside, ".loom.yml"), "graph: acme/p\n");
+		symlinkSync(sub, join(workspace, "lnk"));
+		const runtime = runtimeWith(home, {});
+		// Lexically ROOT/lnk/.. is the workspace (acme/a); really it is `outside`.
+		expect((await runtime.routing.select({ session: "via-link", cwd: `${workspace}/lnk/..` })).store.config.graph).toBe("acme/a");
+		expect((await runtime.routing.select({ cwd: outside })).store.config.graph).toBe("acme/a");
+	});
+
+	it("without the variable, receiptless calls are as before", async () => {
+		const { home, workspace } = await layout();
+		writeFileSync(join(workspace, ".loom.yml"), "graph: acme/a\n");
+		const runtime = runtimeWith(home, {});
+		await runtime.routing.select({ session: "a", cwd: workspace });
+		expect((await runtime.routing.select({ cwd: workspace })).store.config.graph).toBe("acme/a");
+		expect((await runtime.routing.select({ cwd: `${workspace}/missing/..` })).store.config.graph).toBe("acme/a");
+	});
+});
+
 describe("session routing with LOOM_MEMORY_GRAPH", () => {
 	it("binds a new session to the env graph and records where it came from", async () => {
 		const { home, workspace } = await layout();
@@ -289,9 +362,14 @@ describe("session routing with LOOM_MEMORY_GRAPH", () => {
 		expect(selected.store.config.graph).toBe("acme/team");
 		expect(selected.project).toMatchObject({ graph: "acme/team", source: "env", file: join(workspace, ".loom.yml") });
 		expect(await binding(runtime, "s1")).toMatchObject({ graph: "acme/team", source: "env" });
-		const status = await runtime.status({ cwd: workspace }) as Record<string, unknown>;
+		// With the turn's receipt (hooks inject one every turn), status shows the session's graph.
+		const receipt = randomUUID();
+		selected.store.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,'','[]')").run(receipt, "s1");
+		const status = await runtime.status({ receipt, cwd: workspace }) as Record<string, unknown>;
 		expect(status).toMatchObject({ graph: "acme/team", graph_source: "env" });
 		expect(String(status.graph_source_detail)).toContain("LOOM_MEMORY_GRAPH");
+		// Without it, the cut: never the env graph.
+		expect(await runtime.status({ cwd: workspace })).toMatchObject({ graph: "personal", graph_source: "receiptless" });
 	});
 
 	it("keeps a running session's graph when the variable changes (child processes, restarts)", async () => {
@@ -343,11 +421,13 @@ describe("session routing with LOOM_MEMORY_GRAPH", () => {
 		expect(await binding(runtime, "existing")).toMatchObject({ graph: null, source: "default" });
 	});
 
-	it("routes a cwd-only tool call the way the session would be routed", async () => {
+	it("gives a receiptless call personal memory where a new session would get the env graph (the cut)", async () => {
 		const { home, workspace } = await layout("acme/config-default");
 		const runtime = runtimeWith(home, { LOOM_MEMORY_GRAPH: "acme/team", LOOM_MEMORY_GRAPH_ROOT: workspace });
-		expect((await runtime.routing.select({ cwd: workspace })).store.config.graph).toBe("acme/team");
-		expect((await runtime.status({ cwd: workspace }) as Record<string, unknown>).graph_source).toBe("env");
+		expect((await runtime.routing.select({ cwd: workspace })).store.config.graph).toBeUndefined();
+		const status = await runtime.status({ cwd: workspace }) as Record<string, unknown>;
+		expect(status).toMatchObject({ graph: "personal", graph_source: "receiptless" });
+		expect(String(status.graph_source_detail)).toContain("receipt");
 	});
 
 	it("reads a binding made before sources were recorded as before: its .loom.yml, else the default", async () => {

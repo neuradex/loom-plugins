@@ -36155,6 +36155,9 @@ function ledgerKey2(cwd) {
 function pinsPersonal(decision) {
   return decision.graph === null && decision.source === ".loom.yml";
 }
+function resolves(path) {
+  return physical(path) !== void 0;
+}
 function contains(root, child, separator = sep) {
   if (child === root) return true;
   return child.startsWith(root.endsWith(separator) ? root : root + separator);
@@ -36255,6 +36258,7 @@ function livePin(cwd) {
 function bind(base, binding) {
   base.db.prepare("INSERT INTO project_sessions(session,cwd,file,graph,source) VALUES (?,?,?,?,?)").run(binding.session, binding.cwd, binding.file, binding.graph, binding.source ?? null);
 }
+var RECEIPTLESS_NOTE = "Without the current turn's receipt, a lookup here would depend on LOOM_MEMORY_GRAPH (or on a session it routed, or on a path that does not resolve), so it uses personal memory. Pass the receipt to use the session's own graph.";
 var Routing = class {
   /** `env` holds LOOM_MEMORY_GRAPH and LOOM_MEMORY_GRAPH_ROOT (see graph-source.ts). */
   constructor(home, env = process.env) {
@@ -36364,7 +36368,16 @@ var Routing = class {
           pinned = true;
         }
       }
-      const bindings = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=? OR last_cwd=?").all(cwd, cwd).filter((binding) => !pinned || binding.graph === null);
+      const matching = base.db.prepare("SELECT * FROM project_sessions WHERE cwd=? OR last_cwd=?").all(cwd, cwd);
+      const variable = this.env.LOOM_MEMORY_GRAPH !== void 0;
+      if (decided?.source === "env" || matching.some((binding) => binding.source === "env") || variable && (failure !== void 0 || !resolves(scope.cwd))) {
+        const personal = { ...base.config, graph: void 0 };
+        return {
+          store: waiting ? await this.opening(personal, waiting) : this.open(personal),
+          project: { cwd, file: decided?.file ?? null, graph: null, source: "receiptless", note: RECEIPTLESS_NOTE }
+        };
+      }
+      const bindings = matching.filter((binding) => !pinned || binding.graph === null);
       const graphs2 = new Set(bindings.map((binding) => binding.graph));
       const recorded = bindings[0] && { cwd, file: bindings[0].file, graph: bindings[0].graph, source: sourceOf(bindings[0]) };
       if (graphs2.size > 1) throw new RoutingError(
@@ -45588,6 +45601,7 @@ async function adoptEnrollment(routing) {
   }
 }
 function graphSource(project) {
+  if (project?.source === "receiptless") return { graph_source: "receiptless", graph_source_detail: project.note ?? "" };
   const source = project ? sourceOf(project) : "default";
   const base = source === "env" ? "Chosen by the LOOM_MEMORY_GRAPH environment variable (set by the Orca workspace) when the session started; inside LOOM_MEMORY_GRAPH_ROOT it outranks .loom.yml." : source === ".loom.yml" ? `Pinned by ${project.file}.` : "No .loom.yml or LOOM_MEMORY_GRAPH chose a graph: the account default (personal memory unless config.json names a graph).";
   return { graph_source: source, graph_source_detail: project?.note ? `${base} ${project.note}` : base };

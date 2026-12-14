@@ -7,7 +7,7 @@ import { z } from "zod";
 import { dataHome, NotConnectedError } from "./config.js";
 import { AlreadyConnectedError, AuthBusyError, AuthLockFaultError, AuthLockReleaseError, completeConnection, connectionRequest } from "./auth.js";
 import { Store } from "./store.js";
-import { Routing, RoutingError, sourceOf, type Scope } from "./routing.js";
+import { Routing, RoutingError, sourceOf, type RoutedSource, type Scope } from "./routing.js";
 import type { GraphSource } from "./graph-source.js";
 import { readSettings } from "./settings.js";
 import { createAgentServer, deliverUsage } from "./server.js";
@@ -43,8 +43,9 @@ export async function adoptEnrollment(routing: Routing): Promise<void> {
 
 /** Where the reported graph came from, for memory_status: `graph_source` is "env"
  * (LOOM_MEMORY_GRAPH), ".loom.yml" or "default" (no pin; config.json's account default). */
-export function graphSource(project: { file: string | null; source?: GraphSource | null; note?: string } | undefined): { graph_source: GraphSource; graph_source_detail: string } {
-	const source = project ? sourceOf(project) : "default";
+export function graphSource(project: { file: string | null; source?: RoutedSource | null; note?: string } | undefined): { graph_source: RoutedSource; graph_source_detail: string } {
+	if (project?.source === "receiptless") return { graph_source: "receiptless", graph_source_detail: project.note ?? "" };
+	const source: GraphSource = project ? sourceOf(project as { file: string | null; source?: GraphSource | null }) : "default";
 	const base = source === "env" ? "Chosen by the LOOM_MEMORY_GRAPH environment variable (set by the Orca workspace) when the session started; inside LOOM_MEMORY_GRAPH_ROOT it outranks .loom.yml."
 		: source === ".loom.yml" ? `Pinned by ${project!.file}.`
 		: "No .loom.yml or LOOM_MEMORY_GRAPH chose a graph: the account default (personal memory unless config.json names a graph).";

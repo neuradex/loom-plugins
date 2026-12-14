@@ -8,12 +8,14 @@
  *   graph LOOM_MEMORY_GRAPH chose (acme/team; no .loom.yml or switch here ever names it).
  * - P2: a `graph: ""` pin on the real ancestry is never overridden by the variable, unless the
  *   real cwd is inside the real ROOT.
- * - P1/P2 for receiptless tool calls in a folder no session has used.
+ * - Receiptless tool calls never answer the variable's graph (the cut), which covers P1/P2 for them.
  * - Pins win for tools: where the real path's nearest .loom.yml binds personal and the
  *   variable may not apply, a receiptless tool call answers personal memory, whatever sessions
  *   moved there.
+ * - The cut: a receiptless tool call never answers the graph LOOM_MEMORY_GRAPH chose.
  * - Agreement: a receiptless tool call where a session's latest hook ran answers that
- *   session's graph, refuses as ambiguous, or (only in such a pinned folder) answers personal.
+ *   session's graph, refuses as ambiguous, or answers personal memory (a pinned folder, or the
+ *   cut). With the receipt, a call always answers the session's graph.
  */
 import { afterEach, expect, it } from "vitest";
 import fc from "fast-check";
@@ -24,7 +26,7 @@ import { parse } from "yaml";
 import { saveConfig } from "../src/agent/config.js";
 import { createRuntime } from "../src/agent/runtime.js";
 import { RoutingError } from "../src/agent/routing.js";
-import { decideGraph, ledgerKey, pinsPersonal } from "../src/agent/graph-source.js";
+import { randomUUID } from "node:crypto";
 
 const RUNS = Number(process.env.FC_RUNS ?? 40);
 const TEAM = "acme/team";
@@ -127,11 +129,17 @@ it(`holds P1, P2 and hook/tool agreement on ${RUNS} random trees`, async () => {
 				const agree = async (session: string) => {
 					const at = latest.get(session);
 					if (!at) return;
-					const own = (await runtime.routing.select({ session, cwd: at })).store.config.graph ?? null;
+					const mine = await runtime.routing.select({ session, cwd: at });
+					const own = mine.store.config.graph ?? null;
+					// With the turn's receipt, a call answers the session's own graph, wherever it is.
+					const receipt = randomUUID();
+					mine.store.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,'','[]')").run(receipt, session);
+					expect((await runtime.routing.select({ receipt, cwd: at })).store.config.graph ?? null).toBe(own);
 					let answer: string | null;
 					try { answer = (await runtime.routing.select({ cwd: at })).store.config.graph ?? null; }
 					catch (error) { if (!(error instanceof RoutingError && error.kind === "ambiguous_cwd")) throw error; return; }
-					if (answer !== own) expect(answer === null && pinsPersonal(decideGraph(at, env))).toBe(true);
+					expect(answer).not.toBe(TEAM);
+					if (answer !== own) expect(answer).toBeNull();
 				};
 				for (const step of ops) {
 					const session = `s${step.session}`;
@@ -143,12 +151,10 @@ it(`holds P1, P2 and hook/tool agreement on ${RUNS} random trees`, async () => {
 						latest.set(session, at);
 						await agree(session);
 					} else if (step.kind === "tool") {
-						const key = ledgerKey(at);
-						const used = (await db()).prepare("SELECT 1 FROM project_sessions WHERE cwd=? OR last_cwd=?").get(key, key);
 						let graph: string | null | undefined;
 						try { graph = (await runtime.routing.select({ cwd: at })).store.config.graph ?? null; }
 						catch (error) { if (!(error instanceof RoutingError && error.kind === "ambiguous_cwd")) throw error; }
-						if (!used && graph === TEAM) expect(mayUseEnv(at)).toBe(true);
+						expect(graph).not.toBe(TEAM); // the cut
 						if (!mayUseEnv(at) && nearestPlacedEmpty(at)) expect(graph).toBeNull(); // pins win, never ambiguous
 					} else {
 						// switch_graph writes .loom.yml in the folder the session was bound in, which a real

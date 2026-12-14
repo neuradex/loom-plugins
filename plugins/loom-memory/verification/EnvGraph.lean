@@ -143,81 +143,121 @@ theorem personal_pin_never_overridden (w : World) (e g : Option String) (root : 
 /-! ## Receiptless tool calls
 
 The ledger keys bindings by real path (`ledgerKey`). A hook binds a new session to the decision
-at its real cwd, or keeps an existing session's graph and records its latest real cwd (`last`).
-A tool call with only a cwd answers the graph of the bindings matching that real path, refuses
-(none) when they disagree, and otherwise uses the decision a new session there would get. In a
-folder a .loom.yml keeps personal, only personal bindings count. -/
+at its real cwd (remembering whether the variable chose it), or keeps an existing session's
+graph and records its latest real cwd (`last`). A tool call with only a cwd:
+
+- **the cut:** answers personal memory when its answer would depend on LOOM_MEMORY_GRAPH: the
+  decision there is the variable's, a matching binding was chosen by the variable, or the cwd's
+  realpath fails;
+- otherwise answers the graph of the bindings matching that real path, refuses (none) when they
+  disagree, and with no binding uses the decision a new session there would get. In a folder a
+  .loom.yml keeps personal, only personal bindings count.
+
+A call with the turn's receipt is routed by the receipt to the session's own graph; that path
+does not depend on the variable and is not modelled. -/
 
 structure Binding where
   session : Nat
   key : Path
   last : Option Path
   graph : Option String
+  fromEnv : Bool
 
 abbrev Ledger := List Binding
 
 def Binding.matches (k : Path) (b : Binding) : Bool := b.key == k || b.last == some k
 
+def Choice.isEnv : Choice → Bool
+  | .env _ => true
+  | _ => false
+
 /-- Whether a binding may answer a tool call at `k`, given the decision `f` there. -/
 def counts (k : Path) (f : Choice) (b : Binding) : Bool :=
   b.matches k && (!f.pinsPersonal || b.graph == none)
 
-def hook (L : Ledger) (s : Nat) (k : Path) (fresh : Option String) : Ledger × Option String :=
+def hook (L : Ledger) (s : Nat) (k : Path) (fresh : Option String) (fromEnv : Bool) : Ledger × Option String :=
   match L.find? (·.session == s) with
   | some b => (L.map (fun x => if x.session == s then { x with last := some k } else x), b.graph)
-  | none => ({ session := s, key := k, last := none, graph := fresh } :: L, fresh)
+  | none => ({ session := s, key := k, last := none, graph := fresh, fromEnv := fromEnv } :: L, fresh)
 
-def tool (L : Ledger) (k : Path) (f : Choice) (cfg : Option String) : Option (Option String) :=
+def cut (L : Ledger) (k : Path) (f : Choice) (resolved : Bool) : Bool :=
+  f.isEnv || !resolved || L.any (fun b => b.matches k && b.fromEnv)
+
+def tool (L : Ledger) (k : Path) (f : Choice) (resolved : Bool) (cfg : Option String) : Option (Option String) :=
+  if cut L k f resolved then some none else
   match L.filter (counts k f) with
   | [] => some (f.slug cfg)
   | b :: rest => if rest.all (fun x => x.graph == b.graph) then some b.graph else none
 
-/-- switch_graph changes a session's graph and keeps `last` (an upsert, not a replace). -/
+/-- switch_graph changes a session's graph and keeps `last` (an upsert, not a replace). A switch
+writes .loom.yml, so the binding is no longer the variable's. -/
 def switch (L : Ledger) (s : Nat) (g : Option String) : Ledger :=
-  L.map (fun x => if x.session == s then { x with graph := g } else x)
+  L.map (fun x => if x.session == s then { x with graph := g, fromEnv := false } else x)
 
-/-- Whatever a tool call answers comes from one counting binding, and all of them agree. -/
-theorem tool_answers_counting (L : Ledger) (k : Path) (f : Choice) (cfg g : Option String) (b : Binding)
-    (hb : b ∈ L) (hc : counts k f b = true) (ht : tool L k f cfg = some g) : g = b.graph := by
-  have hf : b ∈ L.filter (counts k f) := List.mem_filter.mpr ⟨hb, hc⟩
+/-- **The cut.** A receiptless call never answers from the variable: where the decision is the
+variable's, where a matching session was routed by it, or where the cwd does not resolve, it
+answers personal memory. -/
+theorem tool_never_env_decision (L : Ledger) (k : Path) (e : Option String) (r : Bool) (cfg g : Option String)
+    (ht : tool L k (.env e) r cfg = some g) : g = none := by
+  simp [tool, cut, Choice.isEnv] at ht; exact ht.symm
+
+theorem tool_never_env_binding (L : Ledger) (k : Path) (f : Choice) (r : Bool) (cfg g : Option String) (b : Binding)
+    (hb : b ∈ L) (hm : b.matches k = true) (he : b.fromEnv = true) (ht : tool L k f r cfg = some g) : g = none := by
+  have hc : cut L k f r = true := by
+    simp only [cut, Bool.or_eq_true]
+    exact Or.inr (List.any_eq_true.mpr ⟨b, hb, by simp [hm, he]⟩)
+  simp [tool, hc] at ht; exact ht.symm
+
+theorem tool_unresolved (L : Ledger) (k : Path) (f : Choice) (cfg g : Option String)
+    (ht : tool L k f false cfg = some g) : g = none := by
+  simp [tool, cut] at ht; exact ht.symm
+
+/-- Whatever a tool call answers past the cut comes from one counting binding, and all agree. -/
+theorem tool_answers_counting (L : Ledger) (k : Path) (f : Choice) (r : Bool) (cfg g : Option String) (b : Binding)
+    (hb : b ∈ L) (hc : counts k f b = true) (ht : tool L k f r cfg = some g) : g = b.graph ∨ g = none := by
   unfold tool at ht
   split at ht
-  · rename_i heq; rw [heq] at hf; cases hf
-  · rename_i h rest heq
-    rw [heq] at hf
+  · cases ht; exact Or.inr rfl
+  · have hf : b ∈ L.filter (counts k f) := List.mem_filter.mpr ⟨hb, hc⟩
     split at ht
-    · rename_i hall
-      cases ht
-      cases List.mem_cons.mp hf with
-      | inl e => rw [e]
-      | inr hr =>
-        have := List.all_eq_true.mp hall b hr
-        simp at this
-        exact this.symm
-    · cases ht
+    · rename_i heq; rw [heq] at hf; cases hf
+    · rename_i h rest heq
+      rw [heq] at hf
+      split at ht
+      · rename_i hall
+        cases ht
+        left
+        cases List.mem_cons.mp hf with
+        | inl e => rw [e]
+        | inr hr =>
+          have := List.all_eq_true.mp hall b hr
+          simp at this
+          exact this.symm
+      · cases ht
 
 /-- **Pins win for tools.** Where a .loom.yml keeps the folder personal, a tool call answers
 personal memory or refuses, whatever sessions moved there. -/
-theorem tool_respects_pin (L : Ledger) (k : Path) (f : Choice) (cfg g : Option String)
-    (hp : f.pinsPersonal = true) (ht : tool L k f cfg = some g) : g = none := by
+theorem tool_respects_pin (L : Ledger) (k : Path) (f : Choice) (r : Bool) (cfg g : Option String)
+    (hp : f.pinsPersonal = true) (ht : tool L k f r cfg = some g) : g = none := by
   have hf : f = .file none := by cases f <;> simp_all [Choice.pinsPersonal] <;> split at hp <;> simp_all
   unfold tool at ht
   split at ht
-  · cases ht; simp [hf, Choice.slug]
-  · rename_i b rest heq
-    have hb : b ∈ L.filter (counts k f) := by rw [heq]; exact List.mem_cons_self ..
-    have := (List.mem_filter.mp hb).2
-    simp [counts, hp] at this
-    split at ht
-    · cases ht; exact this.2
-    · cases ht
+  · cases ht; rfl
+  · split at ht
+    · cases ht; simp [hf, Choice.slug]
+    · rename_i b rest heq
+      have hb : b ∈ L.filter (counts k f) := by rw [heq]; exact List.mem_cons_self ..
+      have := (List.mem_filter.mp hb).2
+      simp [counts, hp] at this
+      split at ht
+      · cases ht; exact this.2
+      · cases ht
 
-theorem tool_answers_binding (L : Ledger) (k : Path) (f : Choice) (cfg g : Option String) (b : Binding)
-    (hb : b ∈ L) (hm : b.matches k = true) (ht : tool L k f cfg = some g) :
-    g = b.graph ∨ (f.pinsPersonal = true ∧ g = none) := by
+theorem tool_answers_binding (L : Ledger) (k : Path) (f : Choice) (r : Bool) (cfg g : Option String) (b : Binding)
+    (hb : b ∈ L) (hm : b.matches k = true) (ht : tool L k f r cfg = some g) : g = b.graph ∨ g = none := by
   cases hp : f.pinsPersonal with
-  | true => exact Or.inr ⟨rfl, tool_respects_pin L k f cfg g hp ht⟩
-  | false => exact Or.inl (tool_answers_counting L k f cfg g b hb (by simp [counts, hm, hp]) ht)
+  | true => exact Or.inr (tool_respects_pin L k f r cfg g hp ht)
+  | false => exact tool_answers_counting L k f r cfg g b hb (by simp [counts, hm, hp]) ht
 
 theorem find_some_mem {L : Ledger} {s : Nat} {b : Binding} (h : L.find? (·.session == s) = some b) :
     b ∈ L ∧ b.session = s := by
@@ -226,34 +266,37 @@ theorem find_some_mem {L : Ledger} {s : Nat} {b : Binding} (h : L.find? (·.sess
   simp at hs
   exact ⟨hm, hs⟩
 
-/-- **Agreement.** After a session's hook at real path k, a tool call at k answers that hook's
-graph, refuses as ambiguous, or, only where a .loom.yml keeps k personal, answers personal. -/
-theorem hook_then_tool_agree (L : Ledger) (s : Nat) (k : Path) (fresh : Option String) (f : Choice)
-    (cfg g : Option String) (ht : tool (hook L s k fresh).1 k f cfg = some g) :
-    g = (hook L s k fresh).2 ∨ (f.pinsPersonal = true ∧ g = none) := by
+/-- **Agreement.** After a session's hook at real path k, a receiptless call at k answers that
+hook's graph, refuses as ambiguous, or answers personal memory (a pin, or the cut). It never
+answers a third graph. -/
+theorem hook_then_tool_agree (L : Ledger) (s : Nat) (k : Path) (fresh : Option String) (fe : Bool) (f : Choice)
+    (r : Bool) (cfg g : Option String) (ht : tool (hook L s k fresh fe).1 k f r cfg = some g) :
+    g = (hook L s k fresh fe).2 ∨ g = none := by
   cases hfind : L.find? (·.session == s) with
   | some b =>
     simp only [hook, hfind] at ht ⊢
     obtain ⟨hb, hs⟩ := find_some_mem hfind
-    refine tool_answers_binding _ k f cfg g { b with last := some k } ?_ (by simp [Binding.matches]) ht
+    refine tool_answers_binding _ k f r cfg g { b with last := some k } ?_ (by simp [Binding.matches]) ht
     exact List.mem_map.mpr ⟨b, hb, by simp [hs]⟩
   | none =>
     simp only [hook, hfind] at ht ⊢
-    exact tool_answers_binding _ k f cfg g _ (List.mem_cons_self ..) (by simp [Binding.matches]) ht
+    exact tool_answers_binding _ k f r cfg g _ (List.mem_cons_self ..) (by simp [Binding.matches]) ht
 
-/-- A switch keeps the paths a binding matches, so agreement survives it: a tool call where the
-session last ran answers the switched graph, refuses, or answers personal in a pinned folder. -/
-theorem switch_then_tool_agree (L : Ledger) (s : Nat) (k : Path) (g' : Option String) (f : Choice)
+/-- A switch keeps the paths a binding matches, so agreement survives it. -/
+theorem switch_then_tool_agree (L : Ledger) (s : Nat) (k : Path) (g' : Option String) (f : Choice) (r : Bool)
     (cfg g : Option String) (b : Binding) (hb : b ∈ L) (hs : b.session = s) (hm : b.matches k = true)
-    (ht : tool (switch L s g') k f cfg = some g) : g = g' ∨ (f.pinsPersonal = true ∧ g = none) := by
-  have hb' : { b with graph := g' } ∈ switch L s g' :=
+    (ht : tool (switch L s g') k f r cfg = some g) : g = g' ∨ g = none := by
+  have hb' : { b with graph := g', fromEnv := false } ∈ switch L s g' :=
     List.mem_map.mpr ⟨b, hb, by simp [hs]⟩
-  exact tool_answers_binding _ k f cfg g _ hb' (by simpa [Binding.matches] using hm) ht
+  exact tool_answers_binding _ k f r cfg g _ hb' (by simpa [Binding.matches] using hm) ht
 
 /-! check.sh fails if any of these depends on `sorryAx`. -/
 #print axioms outside_root_never_env
 #print axioms invalid_root_never_env
 #print axioms personal_pin_never_overridden
 #print axioms tool_respects_pin
+#print axioms tool_never_env_decision
+#print axioms tool_never_env_binding
+#print axioms tool_unresolved
 #print axioms hook_then_tool_agree
 #print axioms switch_then_tool_agree
