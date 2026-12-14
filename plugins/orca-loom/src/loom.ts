@@ -207,6 +207,9 @@ export interface Queue {
   allEvents: number | null
   /** Last successful upload for this workspace's graph (ms), null when none or unknown. */
   lastUpload: number | null
+  /** Newest successful upload across this account's graphs (ms), null when none or unknown.
+   * Shown when the workspace's graph is unknown, or has uploaded nothing yet. */
+  lastUploadAny: number | null
   error?: string
 }
 
@@ -266,7 +269,7 @@ function routedGraphs(lib: Sqlite, home: string, secret: Secret, base: string | 
 
 /** Reads this account's queues read-only. `graph` undefined = the workspace's graph is unknown. */
 export async function readQueue(home: string, secret: Secret | null, base: string | null, graph: string | null | undefined): Promise<Queue> {
-  const unknown: Queue = { events: null, allEvents: null, lastUpload: null }
+  const unknown: Queue = { events: null, allEvents: null, lastUpload: null, lastUploadAny: null }
   if (!secret) return unknown
   const lib = await sqlite()
   if (!lib) return { ...unknown, error: 'node:sqlite is not available in this worker runtime' }
@@ -276,8 +279,25 @@ export async function readQueue(home: string, secret: Secret | null, base: strin
   } catch {
     return { ...unknown, error: 'loom-memory’s queue could not be read' }
   }
-  const queue: Queue = { events: graph === undefined ? null : 0, allEvents: 0, lastUpload: null }
+  const queue: Queue = { events: graph === undefined ? null : 0, allEvents: 0, lastUpload: null, lastUploadAny: null }
   let failed = false
+  // The workspace's own store is read even when the routing ledger does not name it yet (a
+  // .loom.yml graph whose first session has not been routed); it is not counted in allEvents,
+  // as loom-memory's Routing.all() would not drain it.
+  const extra = graph !== undefined && !graphs.includes(graph)
+  if (extra) {
+    try {
+      const store = readStore(lib, home, accountKey(secret, graph))
+      if (store) {
+        queue.events = store.events
+        queue.lastUpload = store.lastUpload
+        queue.lastUploadAny = store.lastUpload
+      }
+    } catch {
+      failed = true
+      queue.events = null
+    }
+  }
   for (const g of graphs) {
     let store
     try {
@@ -289,6 +309,9 @@ export async function readQueue(home: string, secret: Secret | null, base: strin
     }
     if (!store) continue
     queue.allEvents! += store.events
+    if (store.lastUpload !== null && (queue.lastUploadAny === null || store.lastUpload > queue.lastUploadAny)) {
+      queue.lastUploadAny = store.lastUpload
+    }
     if (graph !== undefined && g === graph) {
       queue.events = store.events
       queue.lastUpload = store.lastUpload

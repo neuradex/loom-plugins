@@ -15,7 +15,7 @@ export const SIGNED_OUT: LoomStatus = {
   graphMode: 'env',
   graphs: null,
   graphsError: null,
-  queue: { events: null, allEvents: null, lastUpload: null }
+  queue: { events: null, allEvents: null, lastUpload: null, lastUploadAny: null }
 }
 
 export const SIGNED_IN: LoomStatus = {
@@ -32,7 +32,7 @@ export const SIGNED_IN: LoomStatus = {
     { slug: 'acme', label: 'Acme (team)', isOrgDefault: true },
     { slug: 'personal', label: 'a graph named personal', isOrgDefault: false }
   ],
-  queue: { events: 4, allEvents: 7, lastUpload: 1_700_000_000_000 }
+  queue: { events: 4, allEvents: 7, lastUpload: 1_700_000_000_000, lastUploadAny: 1_700_000_000_000 }
 }
 
 export const EXPIRED: LoomStatus = {
@@ -50,5 +50,5 @@ export const REMOTE: LoomStatus = {
   workspace: { id: 'identity:r-1', name: 'remote', path: '/home/me/src', hostId: 'runtime:bmax', local: false },
   loomYml: null,
   destination: { known: false, reason: 'This workspace is not on this machine, so its .loom.yml cannot be read from here.' },
-  queue: { events: null, allEvents: 7, lastUpload: null }
+  queue: { events: null, allEvents: 7, lastUpload: null, lastUploadAny: 1_700_000_000_000 }
 }

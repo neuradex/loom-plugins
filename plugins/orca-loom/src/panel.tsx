@@ -192,9 +192,23 @@ export default function Panel() {
       ) : null}
       <Row gap="xs">
         <Text muted size="sm">
-          Last upload
+          Last upload here
         </Text>
-        {s.queue.lastUpload ? <RelativeTime at={s.queue.lastUpload} muted /> : <Text size="sm">none yet</Text>}
+        {s.queue.lastUpload ? (
+          <RelativeTime at={s.queue.lastUpload} muted />
+        ) : (
+          <Text size="sm">{s.queue.events === null ? 'unknown' : 'none yet'}</Text>
+        )}
+      </Row>
+      <Row gap="xs">
+        <Text muted size="sm">
+          Last upload, any graph
+        </Text>
+        {s.queue.lastUploadAny ? (
+          <RelativeTime at={s.queue.lastUploadAny} muted />
+        ) : (
+          <Text size="sm">{s.queue.allEvents === null ? 'unknown' : 'none yet'}</Text>
+        )}
       </Row>
       {s.queue.error ? (
         <Text tone="warning" size="sm">

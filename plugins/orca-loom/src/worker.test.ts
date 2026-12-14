@@ -25,6 +25,7 @@ function setup(
     graphMode?: string
     loomYml?: string
     focus?: string
+    displayName?: string
     rows?: (workspace: string) => Row[]
     storage?: Record<string, unknown>
     truncated?: boolean
@@ -42,7 +43,7 @@ function setup(
     settings: options.graphMode ? { graphMode: options.graphMode } : {},
     storage: (options.storage ?? {}) as never,
     results: {
-      'workspace.readContext': { workspaceId: options.focus ?? 'wt-1', branch: 'main', displayName: 'web', terminals: [] },
+      'workspace.readContext': { workspaceId: options.focus ?? 'wt-1', branch: 'main', displayName: options.displayName ?? 'web', terminals: [] },
       'workspace.list': { workspaces: rows, truncated: options.truncated ?? false },
       'statusBar.update': { ok: true }
     }
@@ -59,7 +60,7 @@ function leaks(w: TestWorker, ...values: unknown[]): boolean {
 const launch = (workspaceId: string | null) => ({
   agent: 'claude',
   workspaceId,
-  workspaceKind: workspaceId ? ('worktree' as const) : null,
+  workspaceKind: workspaceId ? (workspaceId.startsWith('folder:') ? ('folder' as const) : ('worktree' as const)) : null,
   command: 'claude',
   env: {}
 })
@@ -428,4 +429,101 @@ test('identity-keyed: a path with "::" never suffix-matches a shorter one (codex
   ])
   assert.deepEqual(await launchEnv(worker!, `repo-1::/elsewhere::${workspace}`), {})
   assert.deepEqual(await launchEnv(worker!, `repo-1::${workspace}`), { LOOM_MEMORY_GRAPH: 'acme' })
+})
+
+const folderRows = (path: string): Row[] => [
+  { id: 'wt-1', kind: 'worktree', name: 'web', path: '/elsewhere', branch: 'main', hostId: 'local' },
+  { id: 'f-123', kind: 'folder', name: 'notes', path, branch: null, hostId: null }
+]
+
+test('folder workspace: folder:<id> is matched to its listed row, so .loom.yml, queue and pick work', async () => {
+  const { home, host } = setup({ focus: 'folder:f-123', displayName: 'notes', loomYml: 'graph: acme\n', rows: folderRows })
+  addStore(home, null, { routes: ['acme'] })
+  addStore(home, 'acme', { events: 2, lastSuccess: 4321 })
+  worker = await mountWorker(main, { host })
+  const status = await worker.request('loom.status', { refresh: true })
+  assert.equal(status.workspace?.id, 'folder:f-123')
+  assert.equal(status.workspace?.local, true)
+  assert.deepEqual(status.destination, { known: true, graph: 'acme', source: 'loom-yml' })
+  assert.equal(status.queue.events, 2)
+  assert.equal(status.queue.lastUpload, 4321)
+  assert.equal((host.callsOf('statusBar.update').at(-1) as { text: string }).text, 'Loom: acme ✓')
+  const picked = await worker.request('loom.pickGraph', { workspaceId: 'folder:f-123', graph: 'acme-research' })
+  assert.equal(picked.applied, 'env')
+  assert.deepEqual(await launchEnv(worker, 'folder:f-123'), { LOOM_MEMORY_GRAPH: 'acme-research' })
+})
+
+test('folder workspace listed under another id: matched by its one folder name, never a worktree', async () => {
+  const { host } = setup({
+    focus: 'folder:f-123',
+    displayName: 'notes',
+    rows: (path) => [
+      { id: 'notes-worktree', kind: 'worktree', name: 'notes', path: '/elsewhere', branch: 'main', hostId: 'local' },
+      { id: 'identity:abc', kind: 'folder', name: 'notes', path, branch: null, hostId: 'local' }
+    ]
+  })
+  worker = await mountWorker(main, { host })
+  const status = await worker.request('loom.status', { refresh: true })
+  assert.equal(status.workspace?.path?.endsWith('workspace'), true)
+  assert.equal(status.destination.known, true)
+})
+
+test('folder workspace: two folder rows with its name, or a truncated list, stay unknown', async () => {
+  const two = setup({
+    focus: 'folder:f-123',
+    displayName: 'notes',
+    rows: (path) => [
+      { id: 'a', kind: 'folder', name: 'notes', path, branch: null, hostId: null },
+      { id: 'b', kind: 'folder', name: 'notes', path: '/other', branch: null, hostId: null }
+    ]
+  })
+  worker = await mountWorker(main, { host: two.host })
+  assert.equal((await worker.request('loom.status', { refresh: true })).destination.known, false)
+  await worker.deactivate()
+  const cut = setup({ focus: 'folder:f-123', displayName: 'notes', rows: folderRows, truncated: true })
+  worker = await mountWorker(main, { host: cut.host })
+  assert.equal((await worker.request('loom.status', { refresh: true })).destination.known, false)
+})
+
+test('last upload: the newest across the account is shown even when this graph is unknown', async () => {
+  const { home, host } = setup({ focus: 'not-listed' })
+  addStore(home, null, { routes: ['acme'], lastSuccess: 1000 })
+  addStore(home, 'acme', { lastSuccess: 7000 })
+  worker = await mountWorker(main, { host })
+  const status = await worker.request('loom.status', { refresh: true })
+  assert.equal(status.queue.lastUpload, null)
+  assert.equal(status.queue.lastUploadAny, 7000)
+})
+
+test('dev request: a named workspace is read and picked for without focus, and nothing is posted', async () => {
+  const { host } = setup({ rows: (path) => [...folderRows(path), { id: 'wt-2', kind: 'worktree', name: 'api', path, branch: 'main', hostId: 'local' }] })
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', { refresh: true })
+  const posts = worker.posts.length
+  const bars = host.callsOf('statusBar.update').length
+  const named = await worker.request('loom.status', { workspaceId: 'folder:f-123' })
+  assert.equal(named.workspace?.id, 'folder:f-123')
+  assert.equal(named.destination.known, true)
+  const picked = await worker.request('loom.pickGraph', { workspaceId: 'folder:f-123', graph: 'acme', named: true })
+  assert.equal(picked.applied, 'env')
+  assert.deepEqual(picked.status.picked, { graph: 'acme' })
+  assert.deepEqual(await launchEnv(worker, 'folder:f-123'), { LOOM_MEMORY_GRAPH: 'acme' })
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), {}, 'the focused workspace got the named pick')
+  // A pick under the listed id also reaches a launch that carries folder:<id>.
+  await worker.request('loom.pickGraph', { workspaceId: 'wt-2', graph: null, named: true })
+  assert.deepEqual(await launchEnv(worker, 'wt-2'), { LOOM_MEMORY_GRAPH: '' })
+  assert.equal(worker.posts.length, posts, 'a named read reached the panel')
+  assert.equal(host.callsOf('statusBar.update').length, bars, 'a named read reached the status bar')
+  // An id Orca does not list is refused and stores nothing.
+  const refused = await worker.request('loom.pickGraph', { workspaceId: 'wt-9', graph: 'acme', named: true })
+  assert.equal(refused.applied, 'none')
+  assert.equal(refused.status.workspace, null)
+  assert.equal((await worker.request('loom.status', { workspaceId: 'wt-9' })).workspace, null)
+})
+
+test('a folder launch finds a pick stored under the folder row’s listed id', async () => {
+  const { host } = setup({ rows: folderRows })
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.pickGraph', { workspaceId: 'f-123', graph: 'acme', named: true })
+  assert.deepEqual(await launchEnv(worker, 'folder:f-123'), { LOOM_MEMORY_GRAPH: 'acme' })
 })

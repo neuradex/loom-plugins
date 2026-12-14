@@ -133,10 +133,19 @@ test('counts only this account’s routed queues, and unknown as unknown', async
   addStore(home, 'acme', { events: 3, lastSuccess: 1000 })
   addStore(home, 'never-routed', { events: 50 })
   addStore(home, null, { events: 40, dir: 'f'.repeat(64) }) // another account's directory
-  assert.deepEqual(await readQueue(home, secret, null, 'acme'), { events: 3, allEvents: 5, lastUpload: 1000 })
-  assert.deepEqual(await readQueue(home, secret, null, null), { events: 2, allEvents: 5, lastUpload: 5000 })
-  assert.deepEqual(await readQueue(home, secret, null, undefined), { events: null, allEvents: 5, lastUpload: null })
-  assert.deepEqual(await readQueue(home, null, null, 'acme'), { events: null, allEvents: null, lastUpload: null })
+  assert.deepEqual(await readQueue(home, secret, null, 'acme'), { events: 3, allEvents: 5, lastUpload: 1000, lastUploadAny: 5000 })
+  assert.deepEqual(await readQueue(home, secret, null, null), { events: 2, allEvents: 5, lastUpload: 5000, lastUploadAny: 5000 })
+  assert.deepEqual(await readQueue(home, secret, null, undefined), { events: null, allEvents: 5, lastUpload: null, lastUploadAny: 5000 })
+  assert.deepEqual(await readQueue(home, null, null, 'acme'), { events: null, allEvents: null, lastUpload: null, lastUploadAny: null })
+})
+
+test('reads the workspace graph’s own store even before the ledger names it', async () => {
+  const { home } = makeHome()
+  const secret = readEnrollment(home).secret!
+  addStore(home, null, { events: 1, lastSuccess: 2000 })
+  addStore(home, 'fresh', { events: 3, lastSuccess: 9000 })
+  // Not counted in allEvents (Routing.all() does not drain it), but its own count and upload show.
+  assert.deepEqual(await readQueue(home, secret, null, 'fresh'), { events: 3, allEvents: 1, lastUpload: 9000, lastUploadAny: 9000 })
 })
 
 test('an unreadable queue is reported, not counted as zero', async () => {

@@ -5,7 +5,14 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
 
 - **Panel** (`src/panel.tsx`, components UI, right sidebar "Loom"): whether loom-memory is
   signed in and as whom, which graph this workspace captures to (nearest `.loom.yml`, as
-  loom-memory finds it), the graphs you can pick, queued records and the last upload.
+  loom-memory finds it), the graphs you can pick, queued records, and the last upload for
+  this workspace's graph and for any graph of the account ("unknown" when it could not be
+  read, "none yet" only when it was read and nothing has uploaded).
+- **Folder workspaces.** Orca names a focused folder workspace `folder:<id>`, but
+  `workspace.list` does not list it under that id (Orca 1.4.302). The worker matches it to
+  the one folder row whose id is `<id>` (or ends in `:<id>`), else to the one folder row with
+  the name Orca shows. Two candidates, or a truncated list, leave it unknown. Picks for it are
+  stored under `folder:<id>`, the id a launch there carries.
   A **Log in** button opens the login page (setting `loginUrl`), only when pressed.
 - **Status bar** item `Loom: <graph> ✓/✗`; pressing it toggles the right sidebar.
 - **Worker** (`src/worker.ts`, `src/loom.ts`): reads `LOOM_MEMORY_HOME` or
@@ -42,6 +49,22 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
 - `tests/orca-loom-parity.test.ts` (repository root, run by CI) checks the rules copied from
   loom-memory (`config.json` rules, API URL, queue key, `.loom.yml` reading) against
   loom-memory's own functions.
+
+## Check the graph env without moving focus
+
+The panel picks only for the focused workspace. A dev request can pick for any workspace
+Orca lists, then run the launch hook for it, so nobody has to click:
+
+```sh
+orca plugin dev load . --approve <fingerprint>
+orca plugin dev request . loom.status --data '{"workspaceId":"folder:<id>"}'   # read it; posts nothing
+orca plugin dev request . loom.pickGraph --data '{"workspaceId":"folder:<id>","graph":"<slug>","named":true}'
+orca plugin dev hook . agent.launch.before --data '{"agent":"claude","workspaceId":"folder:<id>","workspaceKind":"folder","command":"claude","env":{}}'
+orca plugin dev request . loom.pickGraph --data '{"workspaceId":"folder:<id>","graph":null,"clear":true,"named":true}'   # undo
+```
+
+The hook's decision should carry `LOOM_MEMORY_GRAPH=<slug>`. With no pick, it carries
+nothing: that is expected. A named read or pick never reaches the panel or the status bar.
 
 ## Check locally
 

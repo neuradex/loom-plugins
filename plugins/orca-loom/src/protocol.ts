@@ -42,18 +42,23 @@ declare global {
     graphs: { slug: string | null; label: string; isOrgDefault: boolean }[] | null
     /** Why `graphs` is missing: a fixed sentence, never server text. */
     graphsError: string | null
-    queue: { events: number | null; allEvents: number | null; lastUpload: number | null; error?: string }
+    /** `lastUpload`: this workspace's graph; `lastUploadAny`: the newest across this account's
+     * graphs. null = none recorded, or not read (then `error` says why, or the graph is unknown). */
+    queue: { events: number | null; allEvents: number | null; lastUpload: number | null; lastUploadAny: number | null; error?: string }
   }
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Reads loom-memory's state; `refresh` asks Loom for the graph list again. */
-    'loom.status': { input: { refresh?: boolean }; output: LoomStatus }
+    /** Reads loom-memory's state; `refresh` asks Loom for the graph list again. `workspaceId`
+     * (dev requests; the panel never sends it) reads that workspace instead of the focused one,
+     * without posting to the panel or the status bar. */
+    'loom.status': { input: { refresh?: boolean; workspaceId?: string }; output: LoomStatus }
     /** Picks a graph (null = personal memory) for the workspace the panel showed; refused when
-     * focus has moved since. `clear` forgets the pick. */
+     * focus has moved since. `clear` forgets the pick. `named` (dev requests; the panel never
+     * sends it) picks for the workspace `workspaceId` names, focused or not, if Orca lists it. */
     'loom.pickGraph': {
-      input: { workspaceId: string; graph: string | null; clear?: boolean }
+      input: { workspaceId: string; graph: string | null; clear?: boolean; named?: boolean }
       output: { applied: 'none' | 'env'; message: string; status: LoomStatus }
     }
   }
