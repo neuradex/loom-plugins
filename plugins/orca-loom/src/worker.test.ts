@@ -31,6 +31,8 @@ function setup(
     storage?: Record<string, unknown>
     truncated?: boolean
     settings?: Record<string, string>
+    /** Host answers that replace the defaults; given the home so they can rotate a token. */
+    results?: (dirs: { home: string; workspace: string }, rows: Row[]) => Record<string, unknown>
   } = {}
 ) {
   const dirs = makeHome({ connected: options.connected, expired: options.expired, url: options.url })
@@ -47,7 +49,8 @@ function setup(
     results: {
       'workspace.readContext': { workspaceId: options.focus ?? 'wt-1', branch: 'main', displayName: options.displayName ?? 'web', terminals: [] },
       'workspace.list': { workspaces: rows, truncated: options.truncated ?? false },
-      'statusBar.update': { ok: true }
+      'statusBar.update': { ok: true },
+      ...options.results?.(dirs, rows)
     }
   })
   return { ...dirs, host, seen }
@@ -700,4 +703,88 @@ test('a rotated token never reuses the cached list: a slug equal to the new toke
   assert.deepEqual(host.data().storage, {})
   assert.ok(!picked.status.graphs?.some((g) => g.slug === 'acme'))
   assert.deepEqual(await launchEnv(worker, 'wt-1'), {})
+})
+
+// --- Review of 3e2f6d3 ---
+
+const pickAccount = () => createHash('sha256').update(JSON.stringify(['loom-orca pick account', 'https://loom.test', USER_ID])).digest('hex')
+const rotate = (home: string, change: { token?: string; refreshToken?: string }) =>
+  writeConfig(home, {
+    token: change.token ?? FAKE_TOKEN,
+    userId: USER_ID,
+    oauth: { refreshToken: change.refreshToken ?? FAKE_REFRESH, expiresAt: Date.now() + 3_600_000 },
+    url: 'https://loom.test'
+  })
+
+test('a focused raw id saves its pick under the identity row the launch looks up', async () => {
+  const { host, workspace } = setup({
+    focus: 'repo-1::RAW',
+    rows: (path) => [
+      { id: `repo-1::${path}`, kind: 'worktree', name: 'raw', path: '/elsewhere', branch: 'main', hostId: 'local' },
+      identityAt(path)
+    ],
+    results: (dirs, rows) => ({
+      'workspace.readContext': { workspaceId: `repo-1::${dirs.workspace}`, branch: 'main', displayName: 'api', terminals: [] },
+      'workspace.list': { workspaces: rows, truncated: false }
+    })
+  })
+  worker = await mountWorker(main, { host })
+  const status = await worker.request('loom.status', { refresh: true })
+  assert.equal(status.workspace?.id, 'identity:abc')
+  const picked = await worker.request('loom.pickGraph', { workspaceId: 'identity:abc', graph: 'acme' })
+  assert.equal(picked.applied, 'env')
+  assert.deepEqual(Object.keys(host.data().storage), ['pick:identity:abc'])
+  assert.deepEqual(await launchEnv(worker, `repo-1::${workspace}`), { LOOM_MEMORY_GRAPH: 'acme' })
+})
+
+test('a cached graph list is keyed by the refresh token and checked again', async () => {
+  const { home, host } = setup()
+  worker = await mountWorker(main, { host })
+  assert.ok((await worker.request('loom.status', {})).graphs?.some((g) => g.slug === 'acme'))
+  rotate(home, { refreshToken: 'acme' })
+  const status = await worker.request('loom.status', {})
+  assert.ok(!JSON.stringify(status.graphs).toLowerCase().includes('acme'), 'a cached slug or label reveals the new refresh token')
+  for (const graph of ['acme', 'acme-research']) {
+    assert.equal((await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph })).applied, 'none')
+  }
+  assert.deepEqual(host.data().storage, {})
+})
+
+test('a token that rotates during workspace.list keeps the now-secret slug out of the launch', async () => {
+  let armed = false
+  const { host } = setup({
+    storage: { 'pick:wt-1': { graph: 'acme', account: pickAccount() } },
+    results: (dirs, rows) => ({
+      'workspace.list': () => {
+        // Only the launch's own list call rotates the token (not the worker's startup status).
+        if (armed) rotate(dirs.home, { token: 'acme' })
+        return { workspaces: rows, truncated: false }
+      }
+    })
+  })
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', {})
+  armed = true
+  assert.deepEqual(await launchEnv(worker, 'wt-1'), {})
+})
+
+test('a token that rotates during storage.set leaves no pick and no slug in the reply', async () => {
+  const store = new Map<string, unknown>()
+  const { host } = setup({
+    results: (dirs) => ({
+      'storage.get': ({ key }: { key: string }) => store.get(key) ?? null,
+      'storage.delete': ({ key }: { key: string }) => (store.delete(key), { ok: true }),
+      'storage.set': ({ key, value }: { key: string; value: unknown }) => {
+        rotate(dirs.home, { token: 'acme' })
+        store.set(key, value)
+        return { ok: true }
+      }
+    })
+  })
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', { refresh: true })
+  const picked = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
+  assert.equal(picked.applied, 'none')
+  assert.equal(store.size, 0)
+  assert.ok(!JSON.stringify(picked).toLowerCase().includes('acme'), 'the reply names the slug that is now a credential')
 })

@@ -314,3 +314,31 @@ test('an accepted config never shows a graph that is the token in any case, a sl
     assert.equal(secret?.graph, graph, 'routing must use the real graph')
   }
 })
+
+// --- Review of 3e2f6d3 ---
+
+test('an 8-character slice of the token embedded in other text is hidden everywhere', async () => {
+  const { home } = makeHome()
+  const slice = FAKE_TOKEN.slice(3, 11).toLowerCase()
+  const good = { token: FAKE_TOKEN, userId: USER_ID, oauth: { refreshToken: FAKE_REFRESH, expiresAt: Date.now() + 60_000 } }
+  writeConfig(home, { ...good, url: `https://x${slice}y.example.com`, graph: `team-${slice}-x` })
+  const accepted = readEnrollment(home)
+  assert.equal(accepted.enrollment.connection, 'connected')
+  assert.equal(accepted.enrollment.apiOrigin, null)
+  assert.equal(accepted.enrollment.graph, null)
+  writeConfig(home, { ...good, url: `https://x${slice}y.example.com`, unknownKey: true })
+  assert.equal(readEnrollment(home).enrollment.apiOrigin, null)
+  const listed = await fetchGraphs(
+    accepted.secret!,
+    fakeLoom(undefined, {
+      text: JSON.stringify({
+        graphs: [
+          { kind: 'shared', slug: `a-${slice}`, label: 'fine' },
+          { kind: 'shared', slug: 'acme', label: `Team ${slice} label` }
+        ]
+      })
+    }),
+    accepted.credentials
+  )
+  assert.deepEqual(listed.graphs, [{ slug: 'acme', label: 'acme', isOrgDefault: false }])
+})

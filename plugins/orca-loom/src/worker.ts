@@ -119,12 +119,22 @@ function isLocal(row: { hostId: string | null; path: string }): boolean {
   return !/^(\\\\wsl\.localhost\\|\\\\wsl\$\\|\/\/wsl\.localhost\/)/i.test(row.path)
 }
 
-/** Which credential a cached graph list belongs to: the token too, so a rotated token never
- * reuses a list read (and filtered) for the previous one. */
-function credentialOf(secret: Secret): string {
+/** Which credentials a cached graph list belongs to: every token in config.json (access and
+ * refresh), so a rotated token never reuses a list read and filtered for the previous ones. */
+function credentialOf(secret: Secret, credentials: readonly string[]): string {
   return createHash('sha256')
-    .update(JSON.stringify(['loom-orca graphs', secret.url, secret.userId, secret.token]))
+    .update(JSON.stringify(['loom-orca graphs', secret.url, secret.userId, secret.token, [...credentials].sort()]))
     .digest('hex')
+}
+
+/** A graph list with every value that reveals one of `credentials` dropped again: a slug, its
+ * label (the slug is shown instead) and the account name. Run on every answer, cached or not. */
+export function scrubGraphs(value: Graphs, credentials: readonly string[]): Graphs {
+  const graphs = value.graphs
+    .filter((g) => g.slug === null || !exposes(g.slug, credentials))
+    .map((g) => (exposes(g.label, credentials) ? { ...g, label: g.slug ?? 'Personal' } : g))
+  const accountName = value.accountName !== null && exposes(value.accountName, credentials) ? null : value.accountName
+  return { graphs, accountName }
 }
 
 /** `Loom: <graph> ✓` within Orca's 64 characters, the graph cut first. */
@@ -176,7 +186,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       return null
     }
     if (!context?.workspaceId) return null
-    const row = workspaceRow(await list(), context.workspaceId)
+    // resolveRow, as named reads and launches use: a raw worktree id becomes its identity row,
+    // so the pick saved here is the one a launch looks up.
+    const row = resolveRow(await list(), context.workspaceId)
     return row ? fromRow(row) : { id: context.workspaceId, name: context.displayName, path: null, hostId: null, local: false, listed: false }
   }
 
@@ -192,12 +204,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** The graph list for this credential. A failure drops the cached list, so an old answer (or
    * another account's) is never shown or used. */
   async function graphs(secret: Secret, credentials: readonly string[], refresh: boolean): Promise<{ value: Graphs | null; error: GraphsError | null }> {
-    const credential = credentialOf(secret)
+    const credential = credentialOf(secret, credentials)
     if (graphsCache && graphsCache.credential !== credential) graphsCache = null
-    if (!refresh && graphsCache && Date.now() - graphsCache.at < GRAPHS_TTL_MS) return { value: graphsCache.value, error: null }
+    if (!refresh && graphsCache && Date.now() - graphsCache.at < GRAPHS_TTL_MS) {
+      return { value: scrubGraphs(graphsCache.value, credentials), error: null }
+    }
     try {
       graphsCache = { credential, at: Date.now(), value: await fetchGraphs(secret, fetch, credentials) }
-      return { value: graphsCache.value, error: null }
+      return { value: scrubGraphs(graphsCache.value, credentials), error: null }
     } catch (error) {
       graphsCache = null
       return {
@@ -359,6 +373,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!still()) return refuse('The Loom sign-in changed while the graph list loaded; nothing was changed.')
     // Stored only once it is checked, so a refused pick never reaches a later launch.
     await orca.storage.set(pickKey(workspace.id), { graph, account })
+    // The sign-in can change while storage writes: if the slug now reveals a credential (or the
+    // account changed), the pick is taken back, and the reply names no slug.
+    if (!still()) {
+      await orca.storage.delete(pickKey(workspace.id)).catch(() => undefined)
+      return refuse('The Loom sign-in changed while the pick was saved; the pick was not kept.')
+    }
     return {
       applied: 'env',
       message: `New agents in this workspace should start with ${GRAPH_ENV}=${graph ?? ''} (not yet checked on a real Orca launch). loom-memory does not read it yet, so capture is unchanged.`,
@@ -373,9 +393,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.hooks.on('agent.launch.before', async (event, next) => {
     if (!event.workspaceId) return next(event)
     let pick: { graph: string | null } | null = null
+    let current: { account: string; credentials: string[] } | null = null
     try {
       if ((await mode()) !== 'env') return next(event)
-      const current = currentAccount()
+      current = currentAccount()
       if (!current) return next(event)
       const row = resolveRow(await orca.host.call('workspace.list', {}), event.workspaceId)
       if (!row) return next(event)
@@ -384,6 +405,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       return next(event)
     }
     if (!pick) return next(event)
+    // Checked again with no await before next(): the token may have rotated while the list or
+    // storage answered, and a slug that now reveals a credential must not reach the agent.
+    const now = currentAccount()
+    if (!now || now.account !== current.account) return next(event)
+    if (pick.graph !== null && exposes(pick.graph, now.credentials)) return next(event)
     return next({ ...event, env: { ...event.env, [GRAPH_ENV]: pick.graph ?? '' } })
   })
 

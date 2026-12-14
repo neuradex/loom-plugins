@@ -103,14 +103,19 @@ export interface Secret {
   graph: string | null
 }
 
-/** Whether `text` could reveal one of `credentials`: it contains one, or is a slice of at least
- * 8 characters of one, ignoring case (a hostname or a slug may be lowercased). */
+/** Length of the shortest credential slice `exposes` looks for inside other text. */
+const SLICE = 8
+
+/** Whether `text` could reveal one of `credentials`, ignoring case (a hostname or a slug may be
+ * lowercased): it contains a whole credential, or shares any run of at least 8 characters with
+ * one (a slice of the token embedded in a hostname, a slug or a label). */
 export function exposes(text: string, credentials: readonly string[]): boolean {
   const t = text.toLowerCase()
   for (const credential of credentials) {
     const c = credential.toLowerCase()
     if (!c) continue
-    if (t.includes(c) || (t.length >= 8 && c.includes(t))) return true
+    if (t.includes(c)) return true
+    for (let i = 0; i + SLICE <= c.length; i++) if (t.includes(c.slice(i, i + SLICE))) return true
   }
   return false
 }

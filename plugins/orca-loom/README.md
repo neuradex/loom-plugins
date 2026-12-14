@@ -30,9 +30,11 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
   the panel, stored, logged or put into an error, and text from Loom's answers is shown only
   when it cannot be a credential. Nothing shown (account id, API origin, `.loom.yml` or
   installation graph, graph slugs, picks) may contain the access or refresh token in any
-  case, or be a slice of 8 or more characters of one: such a value is hidden, and a hidden
-  installation graph still routes the queue. The graph list is cached per token, so a rotated
-  token is checked against a fresh list. An expired token is not refreshed here (only loom-memory
+  case, or share a run of 8 or more characters with one: such a value is hidden, and a hidden
+  installation graph still routes the queue. The graph list is cached per access and refresh
+  token and checked again on every answer, cached or not. A pick, and a launch's environment,
+  are checked against the tokens once more after the last host call, so a token that rotates
+  meanwhile never lets its slug be stored, echoed or injected. An expired token is not refreshed here (only loom-memory
   rotates it); the panel says it has expired.
 - **Graph pick** (setting `graphMode`):
   - `env` (default): an `agent.launch.before` hook starts new agents in that workspace with
