@@ -114,7 +114,7 @@ export type FakeListener = {
 
 /** A stand-in for loom-memory's login listener (in this test process): a loopback server that
  * answers /status as loom-memory's does. */
-export async function fakeListener(options: { tag?: string; acceptsUntil?: number; expiresAt?: number; id?: string; answerId?: string } = {}): Promise<FakeListener> {
+export async function fakeListener(options: { tag?: string; acceptsUntil?: number; expiresAt?: number; id?: string; answerId?: string; delayMs?: number } = {}): Promise<FakeListener> {
   const id = options.id ?? `listener-${options.tag ?? 'A'}-0123456789abcdef`
   const key = fakeKey(options.tag)
   const expiresAt = options.expiresAt ?? Date.now() + 30 * 60_000
@@ -122,6 +122,13 @@ export async function fakeListener(options: { tag?: string; acceptsUntil?: numbe
   const server = createServer((request, response) => {
     if (request.url?.startsWith('/status')) {
       if (request.url.includes('touch=1')) touched++
+      if (options.delayMs) {
+        setTimeout(() => {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ id: options.answerId ?? id, expiresAt, acceptsUntil: options.acceptsUntil ?? Date.now() + 100 * 60_000 }))
+        }, options.delayMs)
+        return
+      }
       response.writeHead(200, { 'content-type': 'application/json' })
       response.end(JSON.stringify({ id: options.answerId ?? id, expiresAt, acceptsUntil: options.acceptsUntil ?? Date.now() + 100 * 60_000 }))
       return
@@ -145,13 +152,13 @@ export async function fakeListener(options: { tag?: string; acceptsUntil?: numbe
 /** A stand-in for loom-memory's `cli.js`, run as `node <cli> login`. `body` is CommonJS run for
  * that command; `runs` has one entry per run: its arguments, the LOOM_MEMORY_HOME it was given,
  * the names of the environment variables it saw, and its pid. */
-export function fakeCli(body: string): { cli: string; runs: () => { args: string[]; home: string | undefined; env: string[]; pid: number }[] } {
+export function fakeCli(body: string): { cli: string; runs: () => { args: string[]; home: string | undefined; api: string | null; env: string[]; pid: number }[] } {
   const dir = mkdtempSync(join(tmpdir(), 'loom-orca-cli-'))
   const cli = join(dir, 'cli.js')
   const log = join(dir, 'runs.log')
   writeFileSync(
     cli,
-    `const fs = require('node:fs');\nfs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.slice(2), home: process.env.LOOM_MEMORY_HOME, env: Object.keys(process.env).sort(), pid: process.pid }) + '\\n');\n${body}\n`
+    `const fs = require('node:fs');\nfs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.slice(2), home: process.env.LOOM_MEMORY_HOME, api: process.env.LOOM_MEMORY_API_URL ?? null, env: Object.keys(process.env).sort(), pid: process.pid }) + '\\n');\n${body}\n`
   )
   return {
     cli,

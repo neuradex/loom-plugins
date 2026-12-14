@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { alive, fakeCli, fakeKey, fakeListener, printsLink } from './fixtures/home.ts'
-import { findLoomMemoryCli, liveLink, NO_LINK, OLD_CLI, realHome, runLogin } from './login.ts'
+import { BAD_API_URL, findLoomMemoryCli, liveLink, MANY_INSTALLS, NO_LINK, OLD_CLI, realHome, runLogin } from './login.ts'
 
 const LINK = `http://127.0.0.1:47123/login/${fakeKey()}`
 const OTHER = `http://127.0.0.1:47124/login/${fakeKey('B')}`
@@ -68,6 +68,9 @@ test('nothing is run when loom-memory is not enabled, or more than one is', () =
   assert.ok('error' in findLoomMemoryCli({ CLAUDE_CONFIG_DIR: off }))
   const two = claudeConfig([{ version: '0.4.6' }, { key: 'loom-memory@other', version: '0.4.6' }], { 'loom-memory@loom-plugins': true, 'loom-memory@other': true })
   assert.ok('error' in findLoomMemoryCli({ CLAUDE_CONFIG_DIR: two }))
+  // One enabled plugin with two user-scope install records: which one runs is not knowable.
+  const doubled = claudeConfig([{ version: '0.4.6' }, { version: '0.4.7' }])
+  assert.deepEqual(findLoomMemoryCli({ CLAUDE_CONFIG_DIR: doubled }), { error: MANY_INSTALLS })
   assert.ok('error' in findLoomMemoryCli({ CLAUDE_CONFIG_DIR: mkdtempSync(join(tmpdir(), 'loom-orca-empty-')) }))
 })
 
@@ -114,7 +117,7 @@ test('the data folder is given to loom-memory with symlinks resolved, also when 
 test('runs login with a minimal environment for the data folder, reads the link, and stops the command', async () => {
   const { cli, runs } = fakeCli(printsLink(LINK))
   const started = Date.now()
-  const run = runLogin(cli, '/data/home', { env: { PATH: '/usr/bin', HOME: '/home/me', LOOM_SECRET_TEST: 'x', LOOM_MEMORY_API_URL: 'https://evil.test', NODE_OPTIONS: '--require /evil.js' } })
+  const run = runLogin(cli, '/data/home', { env: { PATH: '/usr/bin', HOME: '/home/me', LOOM_SECRET_TEST: 'x', NODE_OPTIONS: '--require /evil.js' } })
   assert.deepEqual(await run.answer, { kind: 'link', url: LINK })
   await within(run.exited)
   assert.ok(Date.now() - started < 10_000, 'it waited for the command to end by itself')
@@ -126,10 +129,31 @@ test('runs login with a minimal environment for the data folder, reads the link,
   assert.ok(!alive(only!.pid))
 })
 
-test('the development override passes LOOM_MEMORY_API_URL on', async () => {
+test('an explicitly set LOOM_MEMORY_API_URL reaches loom-memory, so the sign-in goes to that issuer, for the installed one too', async () => {
+  for (const dev of [false, true]) {
+    for (const [given, passed] of [
+      ['https://loom.example.com', 'https://loom.example.com'],
+      ['https://loom.example.com/', 'https://loom.example.com'],
+      ['http://localhost:3000', 'http://localhost:3000'],
+      ['http://127.0.0.1:8787', 'http://127.0.0.1:8787']
+    ] as const) {
+      const { cli, runs } = fakeCli(printsLink(LINK))
+      assert.deepEqual(await runLogin(cli, '/h', { env: { LOOM_MEMORY_API_URL: given }, dev }).answer, { kind: 'link', url: LINK })
+      assert.equal(runs()[0]!.api, passed, `${given} (dev ${dev})`)
+    }
+  }
+})
+
+test('a LOOM_MEMORY_API_URL loom-memory would refuse runs nothing, rather than signing in at the default issuer', async () => {
+  for (const bad of ['http://loom.example.com', 'https://user:pw@loom.example.com', 'https://loom.example.com/?x=1', 'https://loom.example.com/#a', 'not a url', 'ftp://loom.example.com']) {
+    const { cli, runs } = fakeCli(printsLink(LINK))
+    assert.deepEqual(await runLogin(cli, '/h', { env: { LOOM_MEMORY_API_URL: bad } }).answer, { kind: 'error', message: BAD_API_URL }, bad)
+    assert.deepEqual(runs(), [], `${bad} ran login`)
+  }
+  // Unset: loom-memory's own default, nothing passed.
   const { cli, runs } = fakeCli(printsLink(LINK))
-  await runLogin(cli, '/h', { env: { LOOM_MEMORY_API_URL: 'https://loom.test' }, dev: true }).answer
-  assert.ok(runs()[0]!.env.includes('LOOM_MEMORY_API_URL'))
+  await runLogin(cli, '/h', { env: {} }).answer
+  assert.equal(runs()[0]!.api, null)
 })
 
 test('a command that ignores SIGTERM is killed', async () => {

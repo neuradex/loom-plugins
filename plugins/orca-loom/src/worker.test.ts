@@ -7,7 +7,7 @@ import { addStore, alive, FAKE_REFRESH, FAKE_TOKEN, fakeCli, fakeKey, fakeListen
 import fc from 'fast-check'
 import { exposes } from './loom.ts'
 import * as main from './worker.ts'
-import { pickKey, STATUS_TEXT_MAX, statusText } from './worker.ts'
+import { pickKey, PressKeys, STATUS_TEXT_MAX, statusText } from './worker.ts'
 
 const realFetch = globalThis.fetch
 let worker: TestWorker | undefined
@@ -1965,6 +1965,69 @@ test('one login command at a time, and deactivating the plugin kills it', async 
     }
     worker = undefined
   }
+})
+
+test('deactivating while a press waits on the listener probe starts no login command', async () => {
+  const { home, host } = setup({ connected: false })
+  // A login.json whose listener answers slowly, and as someone else: not live, so a press would
+  // go on to start loom-memory's login.
+  const slow = await listener({ answerId: 'someone-else-0123456789abcdef', delayMs: 600 })
+  slow.publish(home)
+  const { cli, runs } = fakeCli(printsLink(`http://127.0.0.1:47123/login/${fakeKey()}`))
+  process.env.LOOM_MEMORY_CLI = cli
+  worker = await mountWorker(main, { host })
+  const key = await pressKey(worker)
+  const pending = worker.request('loom.loginLink', { key }, { panel: PANEL })
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  await worker.deactivate()
+  assert.equal((await pending).kind, 'error')
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  assert.deepEqual(runs(), [], 'a login command was started after deactivate')
+  worker = undefined
+})
+
+test('a key issued to one open panel does not work from another, swapped or reused', () => {
+  // orca/testing gives every request the same panel id, so two open panels are checked here on
+  // the keys the loom.loginKey and loom.loginLink handlers keep by Orca's panel id.
+  const keys = new PressKeys()
+  const a = keys.issue('panel-a')
+  const b = keys.issue('panel-b')
+  assert.notEqual(a, b)
+  assert.equal(keys.take('panel-b', a), false, 'panel b used panel a’s key')
+  // That attempt spent panel b's key too.
+  assert.equal(keys.take('panel-b', b), false)
+  assert.equal(keys.take('panel-a', a), true)
+  assert.equal(keys.take('panel-a', a), false, 'a key worked twice')
+  const c = keys.issue('panel-c')
+  for (const wrong of [undefined, '', 42, c.slice(1), `${c}x`]) {
+    assert.equal(keys.take('panel-c', wrong), false, String(wrong))
+    keys.issue('panel-c')
+  }
+  assert.equal(keys.take('panel-none', 'anything'), false)
+})
+
+test('reconnect_needed: the press runs loom-memory’s login, which signs in again for that state', async () => {
+  const { home, host } = setup({ connected: false })
+  writeConfig(home, { token: FAKE_TOKEN, userId: USER_ID, oauth: { refreshToken: FAKE_REFRESH, expiresAt: Date.now() + 3_600_000, needsReconnect: true }, url: 'https://loom.test' })
+  const live = await listener()
+  const { cli, runs } = fakeCli(printsLink(live.url, live.login))
+  process.env.LOOM_MEMORY_CLI = cli
+  worker = await mountWorker(main, { host })
+  assert.equal((await worker.request('loom.status', {})).connection, 'reconnect_needed')
+  assert.deepEqual(await press(worker), { kind: 'link', url: live.url })
+  assert.equal(runs().length, 1)
+  assert.ok(!leaks(worker))
+})
+
+test('config_error: the press runs nothing and says to fix config.json', async () => {
+  const { home, host } = setup({ connected: false })
+  writeFileSync(join(home, 'config.json'), '{ not json')
+  const { cli, runs } = fakeCli(printsLink(`http://127.0.0.1:47123/login/${fakeKey()}`))
+  process.env.LOOM_MEMORY_CLI = cli
+  worker = await mountWorker(main, { host })
+  assert.equal((await worker.request('loom.status', {})).connection, 'config_error')
+  assert.deepEqual(await press(worker), { kind: 'error', message: main.CONFIG_ERROR })
+  assert.deepEqual(runs(), [])
 })
 
 test('signed in: no login command is run', async () => {

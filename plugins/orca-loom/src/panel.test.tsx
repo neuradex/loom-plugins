@@ -4,7 +4,7 @@ import { realpathSync } from 'node:fs'
 import { fakeLoom, makeHome } from './fixtures/home.ts'
 import { EXPIRED, REMOTE, SIGNED_IN, SIGNED_OUT } from './fixtures/status.ts'
 import * as panel from './panel.tsx'
-import { PERSONAL } from './panel.tsx'
+import { CONFIG_HELP, PERSONAL, REJECTED_HELP } from './panel.tsx'
 import * as main from './worker.ts'
 
 let view: TestPanel | undefined
@@ -115,15 +115,29 @@ test('a development loom-memory (LOOM_MEMORY_CLI) is labelled next to Log in', a
   assert.ok(!JSON.stringify(view.tree()).includes('LOOM_MEMORY_CLI'))
 })
 
-test('a sign-in Loom refused keeps Log in, which says what repairs it', async () => {
-  const message = 'Loom still refuses the saved sign-in.'
-  const host = signInHost(() => ({ ...SIGNED_IN, connection: 'rejected', graphs: null }), () => ({ kind: 'error', message }))
+test('a sign-in Loom refused offers no Log in that could not work, and says what repairs it', async () => {
+  const host = signInHost(() => ({ ...SIGNED_IN, connection: 'rejected', graphs: null }), () => ({ kind: 'link', url: LINK }))
+  view = await mount(panel, { host })
+  await view.settled()
+  assert.equal(view.find({ role: 'button', text: 'Log in' }), null)
+  assert.ok(shows(view, REJECTED_HELP))
+})
+
+test('an unreadable config.json offers no Log in, and says what repairs it', async () => {
+  const host = signInHost(() => ({ ...SIGNED_OUT, connection: 'config_error' }), () => ({ kind: 'link', url: LINK }))
+  view = await mount(panel, { host })
+  await view.settled()
+  assert.equal(view.find({ role: 'button', text: 'Log in' }), null)
+  assert.ok(shows(view, CONFIG_HELP))
+})
+
+test('a sign-in loom-memory marked for renewal offers Log in, which opens the link', async () => {
+  const host = signInHost(() => ({ ...SIGNED_IN, connection: 'reconnect_needed', graphs: null }), () => ({ kind: 'link', url: LINK }))
   view = await mount(panel, { host })
   await view.settled()
   await host.deliver()
   await view.press({ role: 'button', text: 'Log in' })
-  assert.ok(shows(view, message))
-  assert.equal(host.callsOf('shell.openExternal').length, 0)
+  assert.deepEqual(host.callsOf('shell.openExternal'), [{ url: LINK }])
 })
 
 test('expired: says so even though graphs were listed before, and offers no login', async () => {

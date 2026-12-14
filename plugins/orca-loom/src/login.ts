@@ -21,6 +21,8 @@ export const NO_CLI = 'loom-memory is not enabled in Claude Code. Install and en
 export const MANY_CLI = 'More than one loom-memory is enabled in Claude Code, so none is run. Leave one enabled, then try again.'
 export const OUTSIDE_CLI = "The enabled loom-memory is not inside Claude Code's plugin cache, so it is not run."
 export const DEV_CLI = 'LOOM_MEMORY_CLI does not name an existing cli.js by its full path.'
+export const MANY_INSTALLS = 'Claude Code lists more than one install of the enabled loom-memory, so none is run. Reinstall loom-memory in Claude Code, then try again.'
+export const BAD_API_URL = 'LOOM_MEMORY_API_URL is set to an address loom-memory does not accept (https, or http on localhost), so nothing was run.'
 export const OLD_CLI = 'This loom-memory cannot sign in from Orca. Update the loom-memory plugin to 0.4.6 or later.'
 export const NO_LINK = 'loom-memory could not prepare a login link. Check the network connection and press Log in again.'
 
@@ -65,7 +67,8 @@ export function findLoomMemoryCli(env: Record<string, string | undefined> = proc
   const plugins = isRecord(installed) && isRecord(installed.plugins) ? installed.plugins : {}
   const entries = plugins[enabled[0]!]
   const user = (Array.isArray(entries) ? entries : []).filter((e): e is { installPath: string } => isRecord(e) && e.scope === 'user' && typeof e.installPath === 'string')
-  if (user.length !== 1) return { error: NO_CLI }
+  if (user.length > 1) return { error: MANY_INSTALLS }
+  if (!user.length) return { error: NO_CLI }
   const cli = realFile(join(user[0]!.installPath, 'dist', 'cli.js'))
   if (!cli) return { error: NO_CLI }
   let cache: string
@@ -88,15 +91,38 @@ export function realHome(path: string): string {
   }
 }
 
+/**
+ * LOOM_MEMORY_API_URL as loom-memory itself takes it (its enrollmentUrl and validateConfig): an
+ * explicitly set issuer is where a new sign-in goes, so it is passed on for the installed
+ * loom-memory too, or the sign-in would land at the default issuer, in another account. `null`:
+ * not set. `false`: set to an address loom-memory would refuse.
+ */
+export function apiUrlOf(env: Record<string, string | undefined>): string | null | false {
+  const value = env.LOOM_MEMORY_API_URL
+  if (value === undefined || value === '') return null
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    return false
+  }
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  if (url.username || url.password || url.search || url.hash || value.includes('?') || value.includes('#')) return false
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) return false
+  return value.replace(/\/+$/, '')
+}
+
 /** What the login command may see of the worker's environment: enough to run Node and find the
- * home folder, plus the data folder. LOOM_MEMORY_API_URL only with the development override. */
+ * home folder, the data folder, and the issuer when one is set (apiUrlOf). */
 const PASSED = ['PATH', 'HOME', 'USERPROFILE', 'SystemRoot', 'SYSTEMROOT', 'windir', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL']
-export function childEnv(env: Record<string, string | undefined>, home: string, dev: boolean): Record<string, string> {
+export function childEnv(env: Record<string, string | undefined>, home: string): Record<string, string> {
   const out: Record<string, string> = {}
-  for (const name of dev ? [...PASSED, 'LOOM_MEMORY_API_URL'] : PASSED) {
+  for (const name of PASSED) {
     const value = env[name]
     if (value !== undefined) out[name] = value
   }
+  const api = apiUrlOf(env)
+  if (api) out.LOOM_MEMORY_API_URL = api
   // Orca's worker may run inside Electron: ELECTRON_RUN_AS_NODE makes its binary plain Node.
   return { ...out, ELECTRON_RUN_AS_NODE: '1', LOOM_MEMORY_HOME: home }
 }
@@ -271,9 +297,11 @@ export function runLogin(
     stop()
     settle(a)
   }
+  const env = options.env ?? process.env
+  if (apiUrlOf(env) === false) return { answer: Promise.resolve({ kind: 'error', message: BAD_API_URL }), stop: () => undefined, exited: Promise.resolve() }
   try {
     child = spawn(process.execPath, [cli, 'login'], {
-      env: childEnv(options.env ?? process.env, home, options.dev === true),
+      env: childEnv(env, home),
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true
     })

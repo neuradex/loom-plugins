@@ -73,8 +73,16 @@ async function pick(clear = false): Promise<void> {
 
 /** What the sign-in says under Log in: a fixed sentence, never the link. */
 const loginNote = atom<string | null>(null)
-/** Shown with Log in, rejected included: a press checks a refused sign-in with Loom again. */
-const canSignIn = (s: LoomStatus) => s.connection !== 'connected' && s.connection !== 'expired'
+/** Log in is offered only where loom-memory's login can sign in: signed out, or a sign-in it
+ * marked for renewal. Not for a sign-in Loom refuses (loom-memory 0.4.6 still counts it as signed
+ * in and would not start a new one) or an unreadable config.json: those show what repairs them. */
+const canSignIn = (s: LoomStatus) => s.connection === 'not_connected' || s.connection === 'reconnect_needed'
+
+/** What repairs a refused sign-in: loom-memory renews the token, or marks the sign-in for renewal
+ * (then Log in appears), the next time an agent uses Loom. The panel follows by itself. */
+export const REJECTED_HELP =
+  'Loom refused the saved sign-in. loom-memory renews it, or asks for a new sign-in, the next time an agent uses Loom (start any agent session); this panel follows by itself, and Log in appears here if a new sign-in is needed.'
+export const CONFIG_HELP = "loom-memory's config.json cannot be read. Fix it, or move it aside to sign in again; this panel follows by itself."
 
 /** The one-use key the worker posted to this panel for its next press; kept in memory only. */
 let pressKey: string | null = null
@@ -195,8 +203,10 @@ export default function Panel() {
               {s.connection === 'expired'
                 ? 'loom-memory renews it the next time an agent uses Loom; capture is queued meanwhile.'
                 : s.connection === 'rejected'
-                  ? 'Loom refused the saved sign-in. Log in checks it with Loom again.'
-                  : 'Capture and recall are off until you sign in.'}
+                  ? REJECTED_HELP
+                  : s.connection === 'config_error'
+                    ? CONFIG_HELP
+                    : 'Capture and recall are off until you sign in.'}
             </Text>
             {canLogIn ? (
               <Stack gap="xs">
