@@ -35069,7 +35069,7 @@ function grokToolObservation(input) {
 }
 
 // plugins/loom-memory/src/agent/grok-turns.ts
-import { readFileSync as readFileSync4, statSync as statSync5 } from "node:fs";
+import { closeSync as closeSync4, openSync as openSync4, readSync as readSync3 } from "node:fs";
 var PENDING_TTL_MS = 30 * 6e4;
 var KEEP_TURNS = 64;
 var ledgerKey = (session) => `grokTurns:${session}`;
@@ -35083,41 +35083,57 @@ function msOrder(ms, last = false) {
 }
 var arrival = () => msOrder(Date.now());
 var storesOf = (scope) => [.../* @__PURE__ */ new Set([scope.home, ...scope.stores])];
-var TRANSCRIPT_BYTES = 32 * 1048576;
-function userPrompts(scope, session) {
+var READ_CHUNK = 1048576;
+function userTexts(line) {
+  let record2;
+  try {
+    record2 = JSON.parse(line);
+  } catch {
+    return [];
+  }
+  if (!record2 || typeof record2 !== "object" || record2.type !== void 0) return [];
+  if (!record2.message || typeof record2.message !== "object" || (record2.role ?? record2.message.role) !== "user") return [];
+  const content = record2.message.content;
+  if (typeof content === "string") return [content];
+  if (!Array.isArray(content)) return [];
+  const texts = content.filter((part) => part && typeof part === "object" && typeof part.text === "string").map((part) => part.text);
+  return texts.length > 1 ? [...texts, texts.join(""), texts.join("\n")] : texts;
+}
+function transcriptProves(scope, session, turn) {
   const paths = /* @__PURE__ */ new Set();
   for (const store of storesOf(scope)) {
     for (const row of store.db.prepare("SELECT path FROM sources WHERE session=?").all(session)) {
       if (typeof row.path === "string" && row.path) paths.add(row.path);
     }
   }
-  const prompts = [];
+  const proves = (line) => line.trim() !== "" && userTexts(line).some((text) => turn === digest2(JSON.stringify([session, null, text])));
   for (const path of paths) {
-    let text;
+    let fd;
     try {
-      if (statSync5(path).size > TRANSCRIPT_BYTES) continue;
-      text = readFileSync4(path, "utf8");
+      fd = openSync4(path, "r");
     } catch {
       continue;
     }
-    for (const line of text.split("\n")) {
-      let record2;
-      try {
-        record2 = JSON.parse(line);
-      } catch {
-        continue;
+    try {
+      const chunk = Buffer.alloc(READ_CHUNK);
+      let rest = Buffer.alloc(0);
+      for (; ; ) {
+        const read2 = readSync3(fd, chunk, 0, READ_CHUNK, null);
+        if (read2 === 0) break;
+        let data = Buffer.concat([rest, chunk.subarray(0, read2)]);
+        for (let newline = data.indexOf(10); newline !== -1; newline = data.indexOf(10)) {
+          if (proves(data.subarray(0, newline).toString("utf8"))) return true;
+          data = data.subarray(newline + 1);
+        }
+        rest = Buffer.from(data);
       }
-      if ((record2?.role ?? record2?.message?.role) !== "user") continue;
-      const content = record2.message?.content;
-      if (typeof content === "string") prompts.push(content);
-      else if (Array.isArray(content)) {
-        const texts = content.filter((part) => part && typeof part === "object" && typeof part.text === "string").map((part) => part.text);
-        prompts.push(...texts);
-        if (texts.length > 1) prompts.push(texts.join(""), texts.join("\n"));
-      }
+      if (rest.length && proves(rest.toString("utf8"))) return true;
+    } catch {
+    } finally {
+      closeSync4(fd);
     }
   }
-  return prompts;
+  return false;
 }
 function migrate(scope, session) {
   const ledger = { v: 2, turns: {} };
@@ -35148,7 +35164,7 @@ function migrate(scope, session) {
     const receipt = typeof state.receipts?.[turn] === "string" ? state.receipts[turn] : void 0;
     const saved = receipt ? store.db.prepare("SELECT context FROM receipts WHERE id=?").get(receipt) : void 0;
     const context = typeof saved?.context === "string" ? saved.context : void 0;
-    const fallback = context !== void 0 && turn === digest2(JSON.stringify([session, null, context])) || userPrompts(scope, session).some((prompt) => turn === digest2(JSON.stringify([session, null, prompt])));
+    const fallback = context !== void 0 && turn === digest2(JSON.stringify([session, null, context])) || transcriptProves(scope, session, turn);
     const at = !fallback && typeof state.current === "object" && typeof state.current.promptAt === "number" && state.current.promptAt > 0 ? state.current.promptAt : void 0;
     const order = at !== void 0 ? msOrder(at, true) : ledger.turns[turn]?.order ?? "";
     ledger.turns[turn] = { ...ledger.turns[turn], order, claimed: true, ...at !== void 0 ? { floor: msOrder(at) } : {} };
@@ -35308,7 +35324,7 @@ function closeReceipt(stores, receipt, how) {
 }
 
 // plugins/loom-memory/src/agent/board.ts
-import { mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync5, renameSync as renameSync2, statSync as statSync6, unlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync4, renameSync as renameSync2, statSync as statSync5, unlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join8 } from "node:path";
 import { randomUUID as randomUUID6 } from "node:crypto";
 var BOARD_TAG_OPEN = "<loom.system.board>";
@@ -35330,7 +35346,7 @@ function boardPath(home, session) {
 function readBoard(home, session) {
   let raw;
   try {
-    raw = readFileSync5(boardPath(home, session), "utf8");
+    raw = readFileSync4(boardPath(home, session), "utf8");
   } catch {
     return empty();
   }
@@ -35408,7 +35424,7 @@ function prune(dir, keep) {
     const path = join8(dir, name);
     if (path === keep) continue;
     try {
-      if (statSync6(path).mtimeMs < cutoff) unlinkSync(path);
+      if (statSync5(path).mtimeMs < cutoff) unlinkSync(path);
     } catch {
     }
   }
@@ -36105,7 +36121,7 @@ function registerGraphTools(server, routing, fetcher = fetch, notSignedIn, optio
 // plugins/loom-memory/src/agent/routing.ts
 import { join as join9 } from "node:path";
 import { randomUUID as randomUUID8 } from "node:crypto";
-import { existsSync as existsSync3, statSync as statSync7 } from "node:fs";
+import { existsSync as existsSync3, statSync as statSync6 } from "node:fs";
 var RoutingError = class extends Error {
   /** ambiguous_cwd: the cwd's sessions went to more than one graph (`graphs`, `project`). */
   constructor(message2, kind, detail = {}) {
@@ -36119,7 +36135,7 @@ var RoutingError = class extends Error {
 };
 function caughtUp(store, source, read2) {
   Object.assign(source, store.db.prepare("SELECT * FROM sources WHERE id=?").get(source.id));
-  if (!source.path || !existsSync3(source.path) || source.offset === statSync7(source.path).size) return true;
+  if (!source.path || !existsSync3(source.path) || source.offset === statSync6(source.path).size) return true;
   if (source.error !== "Catching up with transcript.") throw new Error("Complete or repair the current transcript before switching; its cursor is retained.");
   if (read2 >= 99) throw new Error("Transcript is still catching up. What was read so far is kept, so retrying the graph switch continues from there.");
   return false;

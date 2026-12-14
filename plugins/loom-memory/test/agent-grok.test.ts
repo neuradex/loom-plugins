@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Store } from "../src/agent/store.js";
@@ -842,5 +842,44 @@ describe("Grok turns: failed fallback recall, same-millisecond tools, and the bo
 		await handleHook(store, grok("UserPromptSubmit", { prompt: "q", promptId: "p1" }), fetcher);
 		expect(retrieves).toHaveLength(0);
 		expect(context(await tool("c"))).toContain("which module owns the cursor");
+	});
+});
+
+// 38d7056 で見つかった穴の回帰テスト。どれも 38d7056 では失敗する。
+describe("Grok turns: the transcript that proves a 7c1af89 fallback", () => {
+	// 想起に失敗した 7c1af89 のターン: receipt は無く、預かりは失敗の 1 行だけ。promptAt はフックの時計。
+	const failedLegacy = (a: Store, raw: string, lines: string[]) => {
+		const turn = digest(JSON.stringify(["grok-session", null, raw]));
+		const transcript = join(a.home, "legacy-grok.jsonl");
+		writeFileSync(transcript, lines.join("\n") + "\n");
+		a.source("grok-session", transcript);
+		a.set("grokRecall:grok-session", { current: { turn, promptAt: Date.now() }, receipts: {},
+			pending: { turn, at: Date.now(), context: "OLD FAILURE NOTE" } });
+	};
+	const userLine = (text: string) => JSON.stringify({ role: "user", message: { content: [{ type: "text", text }] } });
+	const replace = async (g: ReturnType<typeof graphs>) => {
+		const earlier = new Date(Date.now() - 1000).toISOString().replace("Z", "456789+00:00");
+		await g.on(g.b, g.grok("UserPromptSubmit", { prompt: "newer", promptId: "p3", timestamp: earlier }), card("NEWER"));
+		await g.on(g.b, g.withTranscript("PreToolUse", { tool_use_id: "c", timestamp: undefined }));
+		return context(await g.on(g.b, g.withTranscript("PostToolUse", { tool_use_id: "c", tool_response: "ok", timestamp: undefined })));
+	};
+	it("1. reads a transcript just over 32 MiB to the matching user message", async () => {
+		const g = graphs();
+		const raw = "the prompt that failed";
+		const filler = JSON.stringify({ role: "assistant", message: { content: [{ type: "text", text: "f".repeat(1_048_000) }] } });
+		failedLegacy(g.a, raw, [...Array.from({ length: 33 }, () => filler), userLine(raw)]);
+		expect(statSync(join(g.a.home, "legacy-grok.jsonl")).size).toBeGreaterThan(32 * 1_048_576);
+		const delivered = await replace(g);
+		expect(g.states(g.b)).toEqual(["open"]);
+		expect(delivered).toContain("NEWER");
+		expect(delivered).not.toContain("OLD FAILURE NOTE");
+	});
+	it("2. does not take a typed summary row with role user as the matching user message", async () => {
+		const g = graphs();
+		const raw = "the prompt that failed";
+		failedLegacy(g.a, raw, [JSON.stringify({ type: "summary", role: "user", message: { content: [{ type: "text", text: raw }] } })]);
+		const delivered = await replace(g);
+		expect(g.states(g.b)).toEqual([]);
+		expect(delivered ?? "").not.toContain("NEWER");
 	});
 });

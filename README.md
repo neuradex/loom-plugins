@@ -333,7 +333,8 @@ Grok differs from Claude Code in ways the client handles itself:
   yields to any timestamped prompt, including one the earlier version filled in with its own clock
   because the prompt carried neither `promptId` nor a time, which is recognised when the turn id is
   the earlier version's digest of the prompt saved in its receipt or of a user message in the
-  session's recorded Grok transcript, even when that turn's recall failed and left no receipt; any
+  session's recorded Grok transcript (read in full, however large; typed rows such as summaries are
+  not user messages), even when that turn's recall failed and left no receipt; any
   other turn keeps the millisecond rule, and a tool call in that millisecond still belongs to it). A prompt becomes the current turn only when its `timestamp` (nanosecond precision)
   is strictly later than the current turn's; a prompt with the same timestamp, none or an unreadable
   one, and a replayed `promptId`, neither queries `/retrieve`, closes a receipt nor drops cards. An

@@ -2,7 +2,7 @@ import { digest } from "./config.js";
 import type { JsonRecord } from "./collector.js";
 import type { Store } from "./store.js";
 import { grokStateKey } from "./grok.js";
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, openSync, readSync } from "node:fs";
 
 /**
  * Grok のターン台帳。セッションごとに 1 つ、グラフに関係なく 1 か所 (登録用ストア = home) に置く。
@@ -76,38 +76,52 @@ function msOrder(ms: number, last = false): string {
 const arrival = (): string => msOrder(Date.now());
 const storesOf = (scope: GrokScope): Store[] => [...new Set([scope.home, ...scope.stores])];
 
-/** 照合のために読むトランスクリプトの上限。移行はセッションごとに 1 回だけ。 */
-const TRANSCRIPT_BYTES = 32 * 1_048_576;
-/** このセッションの Grok のトランスクリプト (どのグラフの sources にあっても) にあるユーザーの発言。
- * 読めない・壊れた行は飛ばす。 */
-function userPrompts(scope: GrokScope, session: string): string[] {
+/** トランスクリプトを読む単位。大きさに上限は設けず、行ごとに順に読んで一致したところで止める。 */
+const READ_CHUNK = 1_048_576;
+/** Grok のトランスクリプトの 1 行がユーザーの発言なら、その本文の候補を返す。Grok の行は type を持たず
+ * role が message の外にある。type のある行 (summary など) は role が user でも発言ではない。 */
+function userTexts(line: string): string[] {
+	let record: { type?: unknown; role?: unknown; message?: { role?: unknown; content?: unknown } };
+	try { record = JSON.parse(line); } catch { return []; }
+	if (!record || typeof record !== "object" || record.type !== undefined) return [];
+	if (!record.message || typeof record.message !== "object" || (record.role ?? record.message.role) !== "user") return [];
+	const content = record.message.content;
+	if (typeof content === "string") return [content];
+	if (!Array.isArray(content)) return [];
+	const texts = content.filter((part) => part && typeof part === "object" && typeof part.text === "string").map((part) => part.text as string);
+	return texts.length > 1 ? [...texts, texts.join(""), texts.join("\n")] : texts;
+}
+/** このセッションの Grok のトランスクリプト (どのグラフの sources にあっても) に、digest([セッション, null, 発言]) が
+ * turn になるユーザーの発言があるか。読めないファイル・壊れた行は飛ばす。 */
+function transcriptProves(scope: GrokScope, session: string, turn: string): boolean {
 	const paths = new Set<string>();
 	for (const store of storesOf(scope)) {
 		for (const row of store.db.prepare("SELECT path FROM sources WHERE session=?").all(session) as Array<{ path?: unknown }>) {
 			if (typeof row.path === "string" && row.path) paths.add(row.path);
 		}
 	}
-	const prompts: string[] = [];
+	const proves = (line: string) => line.trim() !== "" && userTexts(line).some((text) => turn === digest(JSON.stringify([session, null, text])));
 	for (const path of paths) {
-		let text: string;
+		let fd: number;
+		try { fd = openSync(path, "r"); } catch { continue; }
 		try {
-			if (statSync(path).size > TRANSCRIPT_BYTES) continue;
-			text = readFileSync(path, "utf8");
-		} catch { continue; }
-		for (const line of text.split("\n")) {
-			let record: { role?: unknown; message?: { role?: unknown; content?: unknown } };
-			try { record = JSON.parse(line); } catch { continue; }
-			if ((record?.role ?? record?.message?.role) !== "user") continue;
-			const content = record.message?.content;
-			if (typeof content === "string") prompts.push(content);
-			else if (Array.isArray(content)) {
-				const texts = content.filter((part) => part && typeof part === "object" && typeof part.text === "string").map((part) => part.text as string);
-				prompts.push(...texts);
-				if (texts.length > 1) prompts.push(texts.join(""), texts.join("\n"));
+			const chunk = Buffer.alloc(READ_CHUNK);
+			let rest: Buffer = Buffer.alloc(0);
+			for (;;) {
+				const read = readSync(fd, chunk, 0, READ_CHUNK, null);
+				if (read === 0) break;
+				let data = Buffer.concat([rest, chunk.subarray(0, read)]);
+				for (let newline = data.indexOf(10); newline !== -1; newline = data.indexOf(10)) {
+					if (proves(data.subarray(0, newline).toString("utf8"))) return true;
+					data = data.subarray(newline + 1);
+				}
+				rest = Buffer.from(data);
 			}
-		}
+			if (rest.length && proves(rest.toString("utf8"))) return true;
+		} catch { /* 読めないところまでで判断する */ }
+		finally { closeSync(fd); }
 	}
-	return prompts;
+	return false;
 }
 
 function migrate(scope: GrokScope, session: string): GrokLedger {
@@ -149,7 +163,7 @@ function migrate(scope: GrokScope, session: string): GrokLedger {
 		// 想起に失敗したターンには receipt が無いので、トランスクリプトだけで照合する。
 		const context = typeof saved?.context === "string" ? saved.context : undefined;
 		const fallback = (context !== undefined && turn === digest(JSON.stringify([session, null, context])))
-			|| userPrompts(scope, session).some((prompt) => turn === digest(JSON.stringify([session, null, prompt])));
+			|| transcriptProves(scope, session, turn);
 		const at = !fallback && typeof state.current === "object" && typeof state.current.promptAt === "number" && state.current.promptAt > 0 ? state.current.promptAt : undefined;
 		const order = at !== undefined ? msOrder(at, true) : ledger.turns[turn]?.order ?? "";
 		ledger.turns[turn] = { ...ledger.turns[turn], order, claimed: true, ...(at !== undefined ? { floor: msOrder(at) } : {}) };
