@@ -11,6 +11,7 @@ import { AuthRefreshError, httpMarginMs, memoryFailureMessage, TOOL_DEADLINE_MS,
 import { RoutingError } from "./routing.js";
 import { registerBugReportTools } from "./bug-report.js";
 import { captureLock } from "./capture-lock.js";
+import { PLUGIN_VERSION } from "./version.js";
 import { ANSWER_MAX, closeInquiry, openInquiries, openInquiry, QUESTION_MAX, readBoard, turnOpen } from "./board.js";
 import { readSession, SESSION_DEFAULT_CHARS, SESSION_DEFAULT_LIMIT, SESSION_MAX_CHARS, SESSION_MAX_LIMIT, SESSION_MIN_CHARS, SESSION_REF } from "./session.js";
 
@@ -63,7 +64,7 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	status?: (scope?: Scope, options?: { startLogin?: boolean }) => Promise<unknown>, notSignedIn?: () => Promise<string>,
 	options: { toolDeadlineMs?: number | undefined } = {}): McpServer {
 	const deadlineMs = options.toolDeadlineMs ?? TOOL_DEADLINE_MS;
-	const server = new McpServer({ name: "loom-memory", version: "0.5.0" }, { instructions: SERVER_INSTRUCTIONS });
+	const server = new McpServer({ name: "loom-memory", version: PLUGIN_VERSION }, { instructions: SERVER_INSTRUCTIONS });
 	const getStore = async (scope: Scope) => typeof source === "function" ? source(scope) : source;
 	registerBugReportTools(server, getStore, fetcher);
 	// Requests carry the call's HTTP deadline, so one the agent was told failed cannot

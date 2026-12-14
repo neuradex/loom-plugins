@@ -18,7 +18,7 @@ Records also carry labels:
 
 ## What is sent for recall
 
-Each prompt is sent to Loom to look up related memories, together with the output of `git remote get-url origin`. The URL is left out if it starts with `http://` or `https://` in lowercase and has a user name or token before an `@`. **Credentials anywhere else in the URL, such as in `?token=…`, are sent,** so don't keep them there. The lookup happens even when capture is off, unless recall is off too.
+Each prompt is sent to Loom to look up related memories, together with a key for the project's repository. The key is the host and path of `git remote get-url origin`, in lowercase and without `.git`: both `https://user:token@github.com/acme/app.git?x=1` and `git@github.com:acme/app.git` become `github.com/acme/app`. The user name, password or token, port, query (`?…`) and fragment (`#…`) are never sent, whatever the scheme or its case. No key is sent if the remote is a local path (including `C:repo`) or a `file:` URL, uses a scheme other than `http(s)`, `ssh`, `git` or `ftp(s)`, or has an `@` the plugin can't place, such as a password containing `@` or `/`. No key is sent either if there is no `origin`. A secret written into the path itself, such as `https://host/<token>/repo`, would still be sent, so don't keep one there. The lookup happens even when capture is off, unless recall is off too.
 
 After a turn, the plugin also reports which of the offered memories the agent said it used.
 

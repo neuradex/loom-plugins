@@ -7,8 +7,8 @@ import { accessToken } from "./auth.js";
 import { RoutingError, type Scope } from "./routing.js";
 import { REDACTED } from "./redact.js";
 import type { Store } from "./store.js";
+import { PLUGIN_VERSION } from "./version.js";
 
-const VERSION = "0.5.0";
 const MAX_TRANSCRIPT_BYTES = 1536 * 1024;
 const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
 const scopeArgs = {
@@ -88,7 +88,7 @@ export function registerBugReportTools(server: McpServer, getStore: (scope: Scop
 		const session = row?.session as string | undefined ?? session_id;
 		if (include_transcript && !session) throw new Error("Attaching a transcript requires a receipt or host session_id.");
 		const attachment = include_transcript ? await transcript(store, session!) : { text: null, lines: 0, bytes: 0, truncated: false, redactions: 0 };
-		const clean = scrub(JSON.stringify({ title, body, client_version: VERSION, platform: `${platform()} ${arch()} ${release()}`, model,
+		const clean = scrub(JSON.stringify({ title, body, client_version: PLUGIN_VERSION, platform: `${platform()} ${arch()} ${release()}`, model,
 			session_id: session, diagnostics: { client: "loom-memory-plugin", node: process.version, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
 				graph: store.config.graph ?? "personal", gateway_url: store.config.url, capture_enabled: store.config.capture, recall_enabled: store.config.recall,
 				status: store.status() } }), store);
