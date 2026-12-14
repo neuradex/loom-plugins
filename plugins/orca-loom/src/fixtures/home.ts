@@ -1,7 +1,7 @@
 // A throwaway loom-memory home and workspace for tests: never the real ~/.loom.
 // Queue directories are named with loom.ts's accountKey; tests/orca-loom-parity.test.ts (root
 // CI) checks that it equals loom-memory's own accountKey, so these fixtures cannot drift alone.
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -93,3 +93,32 @@ export function fakeLoom(seen: Seen = { calls: [] }, answer?: { text?: string; r
     })
   }) as typeof fetch
 }
+
+/** A loopback login link of the shape loom-memory prints (the key is a fake secret). */
+export const FAKE_LINK = 'http://127.0.0.1:47123/login/FAKE-LOGIN-KEY-0123456789abcdefghijklmnop'
+
+/** A stand-in for loom-memory's `cli.js`, run with `node <cli> login`. `body` is CommonJS run
+ * for that command; `runs` collects one line per run (with the LOOM_MEMORY_HOME it saw). */
+export function fakeCli(body: string): { cli: string; runs: () => string[] } {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-orca-cli-'))
+  const cli = join(dir, 'cli.js')
+  const log = join(dir, 'runs.log')
+  writeFileSync(
+    cli,
+    `const fs = require('node:fs');\nfs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + ' ' + process.env.LOOM_MEMORY_HOME + '\\n');\n${body}\n`
+  )
+  return {
+    cli,
+    runs: () => {
+      try {
+        return readFileSync(log, 'utf8').split('\n').filter(Boolean)
+      } catch {
+        return []
+      }
+    }
+  }
+}
+
+/** What loom-memory 0.4.6's `login` prints first, then (here) a long wait, as if it were asking
+ * Loom for the direct link. */
+export const PRINTS_LINK = `console.log(['Sign in to Loom with a browser on this machine:', '  ${FAKE_LINK}', '', 'Browser on another machine?'].join('\\n')); setTimeout(() => {}, 30000);`

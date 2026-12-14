@@ -6,6 +6,7 @@
 // message below is a fixed sentence (at most with a file path or a slug in it).
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createHash } from 'node:crypto'
+import { findLoomMemoryCli, NO_CLI, runLogin, type LoginAnswer } from './login.ts'
 import { existsSync, lstatSync, readlinkSync, statSync, watch, type FSWatcher } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, resolve } from 'node:path'
@@ -34,6 +35,13 @@ export const STATUS_TEXT_MAX = 64
 const SAFE_BAR = ['Loom', 'L', '·', '-', '?']
 const GRAPHS_TTL_MS = 5 * 60_000
 const POLL_MS = 60_000
+/** A prepared login link is handed out for this long; loom-memory's listener stays up for at
+ * least 30 minutes after it last handed the link out. */
+const LOGIN_LINK_MS = 10 * 60_000
+/** After a link is handed out, how often and for how long sign-in is looked for, besides the
+ * folder watcher. */
+const LOGIN_CHECK_MS = 2_000
+const LOGIN_WAIT_MS = 15 * 60_000
 
 type Mode = LoomStatus['graphMode']
 type Picked = { applied: 'none' | 'env'; message: string; status: LoomStatus }
@@ -476,6 +484,75 @@ export default function activate(orca: OrcaWorkerApi): void {
     await orca.storage.set(key, { revoked: true }).catch(() => undefined)
   }
 
+  // Sign-in. The link is kept in this worker's memory only, for LOGIN_LINK_MS; it is given to the
+  // panel only by loom.loginLink, to be opened at once, and never posted, stored or logged.
+  let loginCache: { url: string; at: number } | null = null
+  let loginRun: Promise<LoginAnswer> | null = null
+  const signedIn = () => {
+    const c = readEnrollment(dataHome()).enrollment.connection
+    return c === 'connected' || c === 'expired'
+  }
+  function prepareLogin(): Promise<LoginAnswer> {
+    if (signedIn()) {
+      loginCache = null
+      return Promise.resolve({ kind: 'connected' })
+    }
+    if (loginCache && Date.now() - loginCache.at < LOGIN_LINK_MS) return Promise.resolve({ kind: 'link', url: loginCache.url })
+    loginRun ??= (async (): Promise<LoginAnswer> => {
+      const cli = findLoomMemoryCli()
+      if (!cli) return { kind: 'error', message: NO_CLI }
+      const answer = await runLogin(cli, dataHome())
+      loginCache = answer.kind === 'link' ? { url: answer.url, at: Date.now() } : null
+      return answer
+    })().finally(() => (loginRun = null))
+    return loginRun
+  }
+  /** Until sign-in completes (or LOGIN_WAIT_MS passes), looks for it every LOGIN_CHECK_MS too, in
+   * case the folder watcher misses config.json being written. */
+  let loginTimer: ReturnType<typeof setInterval> | null = null
+  function awaitSignIn(): void {
+    if (loginTimer) clearInterval(loginTimer)
+    const until = Date.now() + LOGIN_WAIT_MS
+    loginTimer = setInterval(() => {
+      if (Date.now() > until || stopped) {
+        if (loginTimer) clearInterval(loginTimer)
+        loginTimer = null
+        return
+      }
+      connectionChanged()
+    }, LOGIN_CHECK_MS)
+    loginTimer.unref?.()
+  }
+  /** Reads the status again (and posts it) when loom-memory's connection changed: a sign-in
+   * finished, or the credential was removed. */
+  let lastConnection: LoomStatus['connection'] | null = null
+  function connectionChanged(): void {
+    const now = readEnrollment(dataHome()).enrollment.connection
+    if (lastConnection === null || now === lastConnection) {
+      lastConnection = now
+      return
+    }
+    lastConnection = now
+    if (now === 'connected' || now === 'expired') {
+      loginCache = null
+      if (loginTimer) clearInterval(loginTimer)
+      loginTimer = null
+    }
+    void status(true).catch(() => undefined)
+  }
+  // Starts loom-memory's login listener ahead of a press, so the press can open the link before
+  // Orca's click allowance runs out. Answers without the link.
+  orca.panels.handle('loom.prepareLogin', async () => {
+    const answer = await prepareLogin()
+    return answer.kind === 'link' ? { kind: 'ready' as const } : answer
+  })
+  // The link itself, for the panel to open right away (a press on Log in).
+  orca.panels.handle('loom.loginLink', async () => {
+    const answer = await prepareLogin()
+    if (answer.kind === 'link') awaitSignIn()
+    return answer
+  })
+
   orca.panels.handle('loom.pickGraph', async ({ workspaceId, graph, clear, named: byName }): Promise<Picked> => {
     const mine = ++requests
     // The panel picks for the focused workspace it showed. A dev request may pass `named` to
@@ -630,6 +707,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   // A plugin with main and status bar items keeps its worker running while it is enabled.
+  connectionChanged()
   void status().catch(() => undefined)
   const timer = setInterval(() => {
     void barTask(ensureBarSafe)
@@ -694,6 +772,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (stopped) return
       if (watchPlan().key !== plan.key) watchHome()
       barChanged()
+      connectionChanged()
     }
     for (const path of plan.paths) {
       try {
@@ -711,6 +790,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   stopTimer = () => {
     stopped = true
     clearInterval(timer)
+    if (loginTimer) clearInterval(loginTimer)
     for (const w of watchers) w.close()
   }
 }

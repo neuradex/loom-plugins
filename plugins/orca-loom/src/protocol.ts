@@ -61,6 +61,11 @@ declare module 'orca' {
       input: { workspaceId: string; graph: string | null; clear?: boolean; named?: boolean }
       output: { applied: 'none' | 'env'; message: string; status: LoomStatus }
     }
+    /** Starts loom-memory's login listener ahead of a press on Log in; never carries the link. */
+    'loom.prepareLogin': { input: Record<string, never> | undefined; output: { kind: 'ready' } | { kind: 'connected' } | { kind: 'error'; message: string } }
+    /** loom-memory's loopback login link (http://127.0.0.1:<port>/login/<key>), for the panel to
+     * open at once and forget. It holds a secret key: never shown, stored or logged. */
+    'loom.loginLink': { input: Record<string, never> | undefined; output: { kind: 'link'; url: string } | { kind: 'connected' } | { kind: 'error'; message: string } }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel whenever the worker reads a new status. */

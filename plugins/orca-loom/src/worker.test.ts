@@ -3,7 +3,7 @@ import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join } from 'node:path'
-import { addStore, FAKE_REFRESH, FAKE_TOKEN, fakeLoom, makeHome, USER_ID, writeConfig, type Seen } from './fixtures/home.ts'
+import { addStore, FAKE_LINK, FAKE_REFRESH, FAKE_TOKEN, fakeCli, fakeLoom, makeHome, PRINTS_LINK, USER_ID, writeConfig, type Seen } from './fixtures/home.ts'
 import { exposes } from './loom.ts'
 import * as main from './worker.ts'
 import { pickKey, STATUS_TEXT_MAX, statusText } from './worker.ts'
@@ -15,6 +15,7 @@ afterEach(async () => {
   worker = undefined
   globalThis.fetch = realFetch
   delete process.env.LOOM_MEMORY_HOME
+  delete process.env.LOOM_MEMORY_CLI
 })
 
 type Row = { id: string; kind: 'worktree' | 'folder'; name: string; path: string; branch: string | null; hostId: string | null }
@@ -1835,4 +1836,53 @@ test('root: a later launch retries the path and follows a retargeted symlink', a
   rmSync(join(base, 'link'))
   symlinkSync(join(base, 'b'), join(base, 'link'))
   assert.equal((await launchEnv(worker, 'wt-2')).LOOM_MEMORY_GRAPH_ROOT, realpathSync(join(base, 'b')))
+})
+
+test('signed out: the login link comes from loom-memory for this data folder, and is never posted, stored or logged', async () => {
+  const { home, host } = setup({ connected: false })
+  const { cli, runs } = fakeCli(PRINTS_LINK)
+  process.env.LOOM_MEMORY_CLI = cli
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', {})
+  // Prepared ahead of a press: the answer does not carry the link.
+  assert.deepEqual(await worker.request('loom.prepareLogin', {}), { kind: 'ready' })
+  assert.deepEqual(await worker.request('loom.loginLink', {}), { kind: 'link', url: FAKE_LINK })
+  // The prepared link is reused, not asked for again.
+  assert.deepEqual(runs(), [`login ${home}`])
+  await worker.request('loom.status', { refresh: true })
+  const key = FAKE_LINK.slice(FAKE_LINK.lastIndexOf('/') + 1)
+  const kept = JSON.stringify([worker.logs, worker.posts, worker.host.data(), worker.host.callsOf('statusBar.update'), worker.host.callsOf('storage.set')])
+  assert.ok(!kept.includes(key), 'the login key was posted, stored, logged or shown')
+})
+
+test('signed in: no login command is run', async () => {
+  const { host } = setup()
+  const { cli, runs } = fakeCli(PRINTS_LINK)
+  process.env.LOOM_MEMORY_CLI = cli
+  worker = await mountWorker(main, { host })
+  assert.deepEqual(await worker.request('loom.loginLink', {}), { kind: 'connected' })
+  assert.deepEqual(runs(), [])
+})
+
+test('without loom-memory installed, the login says so', async () => {
+  const { host } = setup({ connected: false })
+  process.env.LOOM_MEMORY_CLI = '/nowhere/cli.js'
+  worker = await mountWorker(main, { host })
+  const answer = await worker.request('loom.loginLink', {})
+  assert.equal(answer.kind, 'error')
+  assert.match((answer as { message: string }).message, /loom-memory was not found/)
+})
+
+test('when the sign-in finishes, the panel is sent a signed-in status by itself', async () => {
+  const { home, host } = setup({ connected: false })
+  process.env.LOOM_MEMORY_CLI = fakeCli(PRINTS_LINK).cli
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', {})
+  assert.equal((await worker.request('loom.loginLink', {})).kind, 'link')
+  const before = worker.posts.length
+  // loom-memory's listener saves the credential.
+  writeConfig(home, { token: FAKE_TOKEN, userId: USER_ID, oauth: { refreshToken: FAKE_REFRESH, expiresAt: Date.now() + 3_600_000 }, url: 'https://loom.test' })
+  const signedIn = () => worker!.posts.slice(before).some((p) => (p as { payload?: LoomStatus }).payload?.connection === 'connected')
+  assert.ok(await waitFor(signedIn, 5000), 'no signed-in status was posted')
+  assert.ok(!leaks(worker), 'a token reached the panel, storage or logs')
 })

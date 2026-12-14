@@ -20,8 +20,18 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
 - **Last upload, any graph** is the newest upload across the graphs loom-memory drains for
   this account, the same whichever workspace is shown, and "unknown" if any of those stores
   could not be read.
-  A **Log in** button opens `https://withloom.ai/login`, only when pressed. The URL is fixed
-  in the panel: the worker sends the panel no URL from settings or config.
+- **Log in** signs loom-memory itself in (loom-memory 0.4.6 or later). While loom-memory is
+  signed out, the worker runs loom-memory's `cli.js login` for the same data folder and reads
+  the loopback link it prints (`http://127.0.0.1:<port>/login/<key>`). The worker keeps that
+  link in memory for 10 minutes and does not hand it to the panel ahead of time. A press on
+  **Log in** asks for the link and opens it with `shell.openExternal`. In the browser,
+  loom-memory's own listener sends the person to Loom and saves the sign-in to `config.json`.
+  The worker sees the change, through the folder watcher plus a check every 2 seconds for up to
+  15 minutes after the press, and posts a signed-in status, so the panel shows **Signed in**
+  by itself. The link holds a secret key: it is never drawn, posted, stored or logged.
+  `cli.js` is `LOOM_MEMORY_CLI` when that is set; otherwise it is the newest loom-memory listed
+  in Claude Code's `installed_plugins.json` (under `CLAUDE_CONFIG_DIR` or `~/.claude`). The
+  command runs with Orca's own binary (`ELECTRON_RUN_AS_NODE=1`).
 - **Status bar** item `Loom: <graph> ✓/✗`; pressing it toggles the right sidebar.
 - **Worker** (`src/worker.ts`, `src/loom.ts`): reads `LOOM_MEMORY_HOME` or
   `~/.loom/agent-memory` (`config.json`, and this account's `accounts/*/capture.sqlite`

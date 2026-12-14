@@ -21,15 +21,57 @@ afterEach(async () => {
 /** Whether `text` is drawn anywhere, KeyValue values and Callout titles included. */
 const shows = (v: TestPanel, text: string) => JSON.stringify(v.tree()).includes(JSON.stringify(text))
 
-test('signed out: offers the login page, opened only by a press', async () => {
-  const host = mockHost({ requests: { 'loom.status': () => SIGNED_OUT } })
+test('signed out: Log in opens loom-memory’s login link, only on a press, and never draws it', async () => {
+  const asked: string[] = []
+  const link = 'http://127.0.0.1:47123/login/FAKE-LOGIN-KEY-0123456789abcdefghijklmnop'
+  const host = mockHost({
+    requests: {
+      'loom.status': () => SIGNED_OUT,
+      'loom.prepareLogin': () => (asked.push('prepare'), { kind: 'ready' }),
+      'loom.loginLink': () => (asked.push('link'), { kind: 'link', url: link })
+    }
+  })
   view = await mount(panel, { host })
   assert.ok(shows(view, 'Not signed in'))
+  // The listener is started ahead of the press; nothing is opened yet.
+  assert.deepEqual(asked, ['prepare'])
   assert.equal(host.callsOf('shell.openExternal').length, 0)
   await view.press({ role: 'button', text: 'Log in' })
-  assert.deepEqual(host.callsOf('shell.openExternal'), [{ url: 'https://withloom.ai/login' }])
+  assert.deepEqual(host.callsOf('shell.openExternal'), [{ url: link }])
+  assert.ok(shows(view, 'Finish signing in in the browser. This panel shows Signed in by itself when it is done.'))
+  assert.ok(!JSON.stringify(view.tree()).includes('FAKE-LOGIN-KEY'), 'the login link was drawn')
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
+})
+
+test('Log in says why when loom-memory cannot sign in, and opens nothing', async () => {
+  const message = 'This loom-memory cannot sign in from Orca. Update the loom-memory plugin to 0.4.6 or later.'
+  const host = mockHost({
+    requests: {
+      'loom.status': () => SIGNED_OUT,
+      'loom.prepareLogin': () => ({ kind: 'ready' }),
+      'loom.loginLink': () => ({ kind: 'error', message })
+    }
+  })
+  view = await mount(panel, { host })
+  await view.press({ role: 'button', text: 'Log in' })
+  assert.equal(host.callsOf('shell.openExternal').length, 0)
+  assert.ok(shows(view, message))
+})
+
+test('Log in when loom-memory turns out to be signed in already reads the status again', async () => {
+  let reads = 0
+  const host = mockHost({
+    requests: {
+      'loom.status': () => (reads++ === 0 ? SIGNED_OUT : SIGNED_IN),
+      'loom.prepareLogin': () => ({ kind: 'connected' }),
+      'loom.loginLink': () => ({ kind: 'connected' })
+    }
+  })
+  view = await mount(panel, { host })
+  await view.press({ role: 'button', text: 'Log in' })
+  assert.equal(host.callsOf('shell.openExternal').length, 0)
+  assert.ok(shows(view, 'Signed in'))
 })
 
 test('expired: says so even though graphs were listed before, and offers no login', async () => {

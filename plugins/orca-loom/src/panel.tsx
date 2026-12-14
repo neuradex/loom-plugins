@@ -17,7 +17,8 @@ import {
   Skeleton,
   Stack,
   Text,
-  type PanelContext
+  type PanelContext,
+  type PluginRequests
 } from 'orca'
 
 /** The Select value for personal memory. Graph slugs never contain ':', so none can be it. */
@@ -34,6 +35,13 @@ function accept(next: LoomStatus): void {
   const current = read(status)
   if (current && next.seq < current.seq) return
   set(status, next)
+  if (!canSignIn(next)) {
+    prepared = false
+    set(loginNote, null)
+  } else if (!prepared) {
+    prepared = true
+    void prepareLogin()
+  }
 }
 
 async function load(refresh = false): Promise<void> {
@@ -69,13 +77,56 @@ async function pick(clear = false): Promise<void> {
   }
 }
 
-/** Loom's login page. Fixed: the worker sends the panel no URL from settings or config. */
-export const LOGIN_URL = 'https://withloom.ai/login'
+/** What the sign-in says under Log in: a fixed sentence, never the link. */
+const loginNote = atom<string | null>(null)
+let prepared = false
+const canSignIn = (s: LoomStatus) => s.connection !== 'connected' && s.connection !== 'expired'
 
-/** Opens Loom's login page. Only from a press: Orca refuses openExternal otherwise. */
+/** While signed out, has the worker start loom-memory's login listener ahead of a press, so the
+ * press opens the link at once. The link stays in the worker. */
+async function prepareLogin(): Promise<void> {
+  try {
+    const answer = await plugin.request('loom.prepareLogin', {})
+    if (answer.kind === 'error') set(loginNote, answer.message)
+  } catch {
+    // A press asks again.
+  }
+}
+
+/** Signs loom-memory in: opens its login link in the browser. Only from a press (Orca refuses
+ * openExternal otherwise). The link is used here and dropped: never drawn, stored or posted. The
+ * panel shows Signed in by itself once loom-memory has saved the sign-in. */
 async function logIn(): Promise<void> {
-  const result = await shell.openExternal(LOGIN_URL)
-  if (!result.opened) set(message, 'The login page was not opened.')
+  let answer: PluginRequests['loom.loginLink']['output']
+  try {
+    answer = await plugin.request('loom.loginLink', {})
+  } catch {
+    set(loginNote, 'The Loom worker did not answer. Press Log in again.')
+    return
+  }
+  if (answer.kind === 'connected') {
+    set(loginNote, null)
+    void load(true)
+    return
+  }
+  if (answer.kind === 'error') {
+    set(loginNote, answer.message)
+    return
+  }
+  let opened: { opened: boolean; reason?: string }
+  try {
+    opened = await shell.openExternal(answer.url)
+  } catch {
+    opened = { opened: false }
+  }
+  set(
+    loginNote,
+    opened.opened
+      ? 'Finish signing in in the browser. This panel shows Signed in by itself when it is done.'
+      : opened.reason === 'cancelled'
+        ? 'The login page was not opened.'
+        : 'The login page could not be opened. Press Log in again.'
+  )
 }
 
 export function setup(ctx: PanelContext): void {
@@ -125,7 +176,8 @@ export default function Panel() {
   }
   const connection = connectionText(s)
   const signedIn = s.connection === 'connected'
-  const canLogIn = s.connection !== 'connected' && s.connection !== 'expired'
+  const canLogIn = canSignIn(s)
+  const loginText = read(loginNote)
   const options = (s.graphs ?? []).map((g) => ({
     value: toValue(g.slug),
     label: g.slug ? `${g.label}${g.isOrgDefault ? '' : ` · ${g.slug}`}` : 'Personal'
@@ -155,8 +207,9 @@ export default function Panel() {
                   </Button>
                 </Row>
                 <Text muted size="xs">
-                  Opens the Loom website. Connecting loom-memory itself still goes through an agent's /mcp sign-in.
+                  Signs loom-memory in on this machine: opens Loom's sign-in in the browser.
                 </Text>
+                {loginText ? <Text size="xs">{loginText}</Text> : null}
               </Stack>
             ) : null}
           </Stack>
