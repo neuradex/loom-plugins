@@ -4,6 +4,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import { SERVER_INSTRUCTIONS } from "./hooks.js";
 import { HEARTBEAT_META } from "./server.js";
+import { PLUGIN_VERSION } from "./version.js";
 
 const RECOVERY_MESSAGE = "The Loom worker stopped responding. Its connection is being recovered; saved experience is retained. This operation was not replayed. Before retrying a write, check whether it completed.";
 
@@ -30,7 +31,7 @@ interface Options {
 export function createSupervisedServer(workerPath: string, options: Options = {}) {
 	const timeout = options.requestTimeoutMs ?? SUPERVISOR_REQUEST_TIMEOUT_MS;
 	const healthTimeout = options.healthTimeoutMs ?? 15_000;
-	const server = new Server({ name: "loom-memory", version: "0.5.0" }, {
+	const server = new Server({ name: "loom-memory", version: PLUGIN_VERSION }, {
 		capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS,
 	});
 	let worker: Worker | undefined;
@@ -75,7 +76,7 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 			// relay raw exceptions, credentials or repeated recovery notices to users.
 			transport.stderr?.on("data", () => {});
 			let finish!: () => void;
-			const current: Worker = { client: new Client({ name: "loom-supervisor", version: "0.5.0" }),
+			const current: Worker = { client: new Client({ name: "loom-supervisor", version: PLUGIN_VERSION }),
 				transport, exited: new Promise<void>(resolve => { finish = resolve; }), ended: false };
 			transport.onclose = () => {
 				current.ended = true; finish();

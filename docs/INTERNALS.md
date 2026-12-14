@@ -136,5 +136,5 @@ The hosted Loom service supports all of this. Older servers may lack team graphs
 ## Releasing a change
 
 - `npm run check` runs the type check, tests, build, manifest validation and a smoke test of the bundle. CI also checks that the committed bundle is current, on Node.js 22 and 24.
-- A published change needs a higher version in both plugin manifests and the Claude marketplace file. `npm run validate` checks that they agree.
+- A published change needs a higher version in both plugin manifests and the Claude marketplace file. `npm run validate` checks that they agree. The code reads its version from `plugins/loom-memory/.claude-plugin/plugin.json` when it is built (`src/agent/version.ts`); a test fails if a version is written anywhere else in the source, and the smoke test fails if the bundle reports a different version than the manifest.
 - Add the user-facing notes to [CHANGELOG.md](../CHANGELOG.md).

@@ -31,14 +31,17 @@ try {
     try {const response=await promise;assert(!response.error,JSON.stringify(response.error));return response.result;}
     finally {clearTimeout(timer);pending.delete(id);}
   };
-  await call(1,'initialize',{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'distribution-smoke',version:'1'}});
+  const init=await call(1,'initialize',{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'distribution-smoke',version:'1'}});
+  // The shipped bundle must report the version in the manifest; a stale dist/ fails here.
+  const {version}=JSON.parse(await readFile(join(plugin,'.claude-plugin/plugin.json'),'utf8'));
+  assert.deepEqual(init.serverInfo,{name:'loom-memory',version},'dist/cli.js reports a different version than .claude-plugin/plugin.json');
   child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
   const tools=await call(2,'tools/list',{});
   assert.deepEqual(tools.tools.map(x=>x.name).sort(),['complete_connection','create_graph','inquiry_close','inquiry_list','inquiry_open','list_graph_organizations','list_graphs','memory_read','memory_search','memory_status','prepare_bug_report','read_session','remember','report_memory_use','submit_bug_report','switch_graph']);
   const result=await call(3,'tools/call',{name:'memory_status',arguments:{}});
   assert(!result.isError, JSON.stringify(result));assert.equal(JSON.parse(result.content[0].text).queue.events,0);
   assert(!JSON.stringify(result).includes('synthetic-smoke-token'));
-  console.log('Installed bundle: MCP initialize, sixteen tools, and memory_status passed without node_modules or external services.');
+  console.log('Installed bundle: MCP initialize with the manifest version, sixteen tools, and memory_status passed without node_modules or external services.');
 } finally {
   if(child && child.exitCode===null){
     const exited=new Promise(done=>child.once('exit',done));child.kill('SIGTERM');

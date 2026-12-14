@@ -83,7 +83,7 @@ The nearest `.loom.yml` in the project folder or above it applies. Commit it and
 | | |
 |---|---|
 | **Recorded** | Your prompts, the agent's replies and exposed reasoning, tool calls and their results, and subagent sessions, from sessions you run after signing in. Resuming an older session uploads that whole session. |
-| **Sent for recall** | Each prompt, and the project's Git `origin` URL. |
+| **Sent for recall** | Each prompt, and the host and path of the project's Git `origin` URL. |
 | **Removed first** | The plugin's own sign-in credentials, and values that look like OAuth tokens. **Other secrets, such as API keys or passwords in tool output, are not removed.** |
 | **Where it goes** | Your chosen graph in Loom (`api.neuradex.ai`). Records waiting to upload, past prompts and your sign-in stay in `~/.loom/agent-memory/`. |
 
