@@ -35,13 +35,7 @@ function accept(next: LoomStatus): void {
   const current = read(status)
   if (current && next.seq < current.seq) return
   set(status, next)
-  if (!canSignIn(next)) {
-    prepared = false
-    set(loginNote, null)
-  } else if (!prepared) {
-    prepared = true
-    void prepareLogin()
-  }
+  if (!canSignIn(next)) set(loginNote, null)
 }
 
 async function load(refresh = false): Promise<void> {
@@ -79,30 +73,29 @@ async function pick(clear = false): Promise<void> {
 
 /** What the sign-in says under Log in: a fixed sentence, never the link. */
 const loginNote = atom<string | null>(null)
-let prepared = false
+/** Shown with Log in, rejected included: a press checks a refused sign-in with Loom again. */
 const canSignIn = (s: LoomStatus) => s.connection !== 'connected' && s.connection !== 'expired'
 
-/** While signed out, has the worker start loom-memory's login listener ahead of a press, so the
- * press opens the link at once. The link stays in the worker. */
-async function prepareLogin(): Promise<void> {
-  try {
-    const answer = await plugin.request('loom.prepareLogin', {})
-    if (answer.kind === 'error') set(loginNote, answer.message)
-  } catch {
-    // A press asks again.
-  }
+/** The one-use key the worker posted to this panel for its next press; kept in memory only. */
+let pressKey: string | null = null
+function armLogin(): void {
+  void plugin.request('loom.loginKey', {}).catch(() => undefined)
 }
 
-/** Signs loom-memory in: opens its login link in the browser. Only from a press (Orca refuses
- * openExternal otherwise). The link is used here and dropped: never drawn, stored or posted. The
+/** Signs loom-memory in: asks the worker for the link of loom-memory's login listener (the worker
+ * starts one if none is running) and opens it in the browser. Only from a press: Orca refuses
+ * openExternal otherwise. The link is used here and dropped: never drawn, stored or posted. The
  * panel shows Signed in by itself once loom-memory has saved the sign-in. */
 async function logIn(): Promise<void> {
+  const key = pressKey
+  pressKey = null
   let answer: PluginRequests['loom.loginLink']['output']
   try {
-    answer = await plugin.request('loom.loginLink', {})
+    answer = key ? await plugin.request('loom.loginLink', { key }) : { kind: 'error', message: 'Press Log in again.' }
   } catch {
-    set(loginNote, 'The Loom worker did not answer. Press Log in again.')
-    return
+    answer = { kind: 'error', message: 'The Loom worker did not answer. Press Log in again.' }
+  } finally {
+    armLogin()
   }
   if (answer.kind === 'connected') {
     set(loginNote, null)
@@ -113,24 +106,28 @@ async function logIn(): Promise<void> {
     set(loginNote, answer.message)
     return
   }
-  let opened: { opened: boolean; reason?: string }
+  let opened: { opened: boolean; reason?: string } | null
   try {
     opened = await shell.openExternal(answer.url)
   } catch {
-    opened = { opened: false }
+    // Most often the press's allowance ran out while loom-memory started its listener; that
+    // listener is running now, so the next press opens at once.
+    opened = null
   }
   set(
     loginNote,
-    opened.opened
-      ? 'Finish signing in in the browser. This panel shows Signed in by itself when it is done.'
-      : opened.reason === 'cancelled'
-        ? 'The login page was not opened.'
-        : 'The login page could not be opened. Press Log in again.'
+    opened === null
+      ? 'The sign-in is ready. Press Log in again to open it.'
+      : opened.opened
+        ? 'Finish signing in in the browser. This panel shows Signed in by itself when it is done.'
+        : 'The login page was not opened.'
   )
 }
 
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('loom.status', accept))
+  ctx.subscriptions.push(plugin.on('loom.loginKey', ({ key }) => (pressKey = key)))
+  armLogin()
   void load()
 }
 
@@ -197,7 +194,9 @@ export default function Panel() {
             <Text>
               {s.connection === 'expired'
                 ? 'loom-memory renews it the next time an agent uses Loom; capture is queued meanwhile.'
-                : 'Capture and recall are off until you sign in.'}
+                : s.connection === 'rejected'
+                  ? 'Loom refused the saved sign-in. Log in checks it with Loom again.'
+                  : 'Capture and recall are off until you sign in.'}
             </Text>
             {canLogIn ? (
               <Stack gap="xs">
@@ -209,6 +208,11 @@ export default function Panel() {
                 <Text muted size="xs">
                   Signs loom-memory in on this machine: opens Loom's sign-in in the browser.
                 </Text>
+                {s.devCli ? (
+                  <Text size="xs" tone="warning">
+                    Development: Log in runs the loom-memory LOOM_MEMORY_CLI names, not the one Claude Code enabled.
+                  </Text>
+                ) : null}
                 {loginText ? <Text size="xs">{loginText}</Text> : null}
               </Stack>
             ) : null}

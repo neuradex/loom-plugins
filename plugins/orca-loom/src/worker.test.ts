@@ -1,9 +1,10 @@
 // Runs src/worker.ts's activate(orca) over a mock host, against a throwaway loom-memory home.
-import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import { afterEach, assert, hostError, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join } from 'node:path'
-import { addStore, FAKE_LINK, FAKE_REFRESH, FAKE_TOKEN, fakeCli, fakeLoom, makeHome, PRINTS_LINK, USER_ID, writeConfig, type Seen } from './fixtures/home.ts'
+import { addStore, alive, FAKE_REFRESH, FAKE_TOKEN, fakeCli, fakeKey, fakeListener, type FakeListener, fakeLoom, makeHome, printsLink, type Seen, USER_ID, writeConfig } from './fixtures/home.ts'
+import fc from 'fast-check'
 import { exposes } from './loom.ts'
 import * as main from './worker.ts'
 import { pickKey, STATUS_TEXT_MAX, statusText } from './worker.ts'
@@ -1532,6 +1533,28 @@ test('a cleanup whose read fails keeps the slug from being launched, and a safe 
   assert.deepEqual(graphOnly(await launchEnv(worker, 'wt-1')), { LOOM_MEMORY_GRAPH: 'personal' })
 })
 
+// Sign-in. A press on Log in asks loom.loginLink with the key the worker posted to that panel only.
+const PANEL = 'loom'
+async function pressKey(w: TestWorker): Promise<string> {
+  const before = w.posts.length
+  await w.request('loom.loginKey', undefined, { panel: PANEL })
+  const post = w.posts.slice(before).find((p) => p.event === 'loom.loginKey')
+  assert.ok(post, 'no key was posted to the panel')
+  assert.ok(post.panel, 'the key was posted to every panel, not to the one that asked')
+  return (post.payload as { key: string }).key
+}
+const press = async (w: TestWorker) => w.request('loom.loginLink', { key: await pressKey(w) }, { panel: PANEL })
+const listeners: { close(): Promise<void> }[] = []
+afterEach(async () => {
+  for (const l of listeners.splice(0)) await l.close()
+})
+async function listener(options: Parameters<typeof fakeListener>[0] = {}) {
+  const l = await fakeListener(options)
+  listeners.push(l)
+  return l
+}
+const keyIn = (w: TestWorker, key: string) =>
+  JSON.stringify([w.logs, w.posts, w.host.data(), w.host.calls.filter((c) => c.method !== 'never')]).includes(key)
 
 // --- LOOM_MEMORY_GRAPH_ROOT (loom-memory 0.6.0): one test per row of PR #15's case table ---
 
@@ -1838,51 +1861,223 @@ test('root: a later launch retries the path and follows a retargeted symlink', a
   assert.equal((await launchEnv(worker, 'wt-2')).LOOM_MEMORY_GRAPH_ROOT, realpathSync(join(base, 'b')))
 })
 
-test('signed out: the login link comes from loom-memory for this data folder, and is never posted, stored or logged', async () => {
-  const { home, host } = setup({ connected: false })
-  const { cli, runs } = fakeCli(PRINTS_LINK)
+test('signed out: nothing is run before Log in is pressed', async () => {
+  const { host } = setup({ connected: false })
+  const { cli, runs } = fakeCli(printsLink(`http://127.0.0.1:47123/login/${fakeKey()}`))
   process.env.LOOM_MEMORY_CLI = cli
   worker = await mountWorker(main, { host })
   await worker.request('loom.status', {})
-  // Prepared ahead of a press: the answer does not carry the link.
-  assert.deepEqual(await worker.request('loom.prepareLogin', {}), { kind: 'ready' })
-  assert.deepEqual(await worker.request('loom.loginLink', {}), { kind: 'link', url: FAKE_LINK })
-  // The prepared link is reused, not asked for again.
-  assert.deepEqual(runs(), [`login ${home}`])
   await worker.request('loom.status', { refresh: true })
-  const key = FAKE_LINK.slice(FAKE_LINK.lastIndexOf('/') + 1)
-  const kept = JSON.stringify([worker.logs, worker.posts, worker.host.data(), worker.host.callsOf('statusBar.update'), worker.host.callsOf('storage.set')])
-  assert.ok(!kept.includes(key), 'the login key was posted, stored, logged or shown')
+  await pressKey(worker)
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  assert.deepEqual(runs(), [])
+})
+
+test('the link goes only to a request with the key posted to that panel: never to a bare request, and each key works once', async () => {
+  const { home, host } = setup({ connected: false })
+  const live = await listener()
+  live.publish(home)
+  const { cli, runs } = fakeCli('')
+  process.env.LOOM_MEMORY_CLI = cli
+  worker = await mountWorker(main, { host })
+  // `orca plugin dev request` with no panel open sees no key.
+  for (const input of [{}, { key: '' }, { key: 'guess' }] as { key: string }[]) {
+    const answer: { kind: string } = await worker.request('loom.loginLink', input)
+    assert.equal(answer.kind, 'error')
+    assert.ok(!JSON.stringify(answer).includes(live.key))
+  }
+  const key = await pressKey(worker)
+  assert.deepEqual(await worker.request('loom.loginLink', { key }, { panel: PANEL }), { kind: 'link', url: live.url })
+  assert.equal((await worker.request('loom.loginLink', { key }, { panel: PANEL })).kind, 'error')
+  assert.deepEqual(runs(), [])
+  assert.ok(!keyIn(worker, live.key), 'the login key was posted, stored, logged or shown')
+})
+
+test('a running listener’s link is handed out without running anything, and only while it is alive', async () => {
+  const { home, host } = setup({ connected: false })
+  const live = await listener()
+  live.publish(home)
+  const { cli, runs } = fakeCli('setTimeout(() => {}, 30000)')
+  process.env.LOOM_MEMORY_CLI = cli
+  worker = await mountWorker(main, { host })
+  assert.deepEqual(await press(worker), { kind: 'link', url: live.url })
+  assert.deepEqual(runs(), [])
+  // The listener ended (its lifetime, or replaced): its link is not handed out again.
+  await live.close()
+  listeners.length = 0
+  const answer = await press(worker)
+  assert.equal(answer.kind, 'error')
+  assert.equal(runs().length, 1)
+})
+
+test('without a listener, the press runs login for the real data folder and hands out the link of the listener it started', async () => {
+  const { home, host } = setup({ connected: false })
+  const linked = join(dirname(home), 'linked-home')
+  symlinkSync(home, linked)
+  process.env.LOOM_MEMORY_HOME = linked
+  const live = await listener()
+  const { cli, runs } = fakeCli(printsLink(live.url, live.login))
+  process.env.LOOM_MEMORY_CLI = cli
+  worker = await mountWorker(main, { host })
+  assert.deepEqual(await press(worker), { kind: 'link', url: live.url })
+  const [run] = runs()
+  assert.equal(run!.home, realpathSync(home))
+  assert.ok(!keyIn(worker, live.key), 'the login key was posted, stored, logged or shown')
+})
+
+test('when another session replaced the listener, the replacement’s link is handed out', async () => {
+  const { home, host } = setup({ connected: false })
+  const first = await listener({ tag: 'A' })
+  const second = await listener({ tag: 'B' })
+  // login prints the first listener's link, but login.json already names the second.
+  const { cli } = fakeCli(printsLink(first.url, second.login))
+  process.env.LOOM_MEMORY_CLI = cli
+  worker = await mountWorker(main, { host })
+  assert.deepEqual(await press(worker), { kind: 'link', url: second.url })
+  void home
+})
+
+test('one login command at a time, and deactivating the plugin kills it', async () => {
+  const { host } = setup({ connected: false })
+  const { cli, runs } = fakeCli(`process.on('SIGTERM', () => {}); setTimeout(() => {}, 30000)`)
+  process.env.LOOM_MEMORY_CLI = cli
+  worker = await mountWorker(main, { host })
+  // A second press while the first one's command still runs (each with its own key).
+  const first = worker.request('loom.loginLink', { key: await pressKey(worker) }, { panel: PANEL })
+  const second = worker.request('loom.loginLink', { key: await pressKey(worker) }, { panel: PANEL })
+  const presses = [first, second]
+  while (!runs().length) await new Promise((resolve) => setTimeout(resolve, 20))
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal(runs().length, 1)
+  const pid = runs()[0]!.pid
+  try {
+    await worker.deactivate()
+    // Killed by deactivate (SIGTERM, then SIGKILL after 2 s), well before its own 20 s timeout.
+    const until = Date.now() + 4000
+    while (alive(pid) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.ok(!alive(pid), 'the login command outlived the plugin')
+    for (const answer of await Promise.all(presses)) assert.equal(answer.kind, 'error')
+  } finally {
+    try {
+      process.kill(pid, 'SIGKILL')
+    } catch {
+      // Gone.
+    }
+    worker = undefined
+  }
 })
 
 test('signed in: no login command is run', async () => {
   const { host } = setup()
-  const { cli, runs } = fakeCli(PRINTS_LINK)
+  const { cli, runs } = fakeCli('')
   process.env.LOOM_MEMORY_CLI = cli
   worker = await mountWorker(main, { host })
-  assert.deepEqual(await worker.request('loom.loginLink', {}), { kind: 'connected' })
+  assert.deepEqual(await press(worker), { kind: 'connected' })
   assert.deepEqual(runs(), [])
 })
 
-test('without loom-memory installed, the login says so', async () => {
+test('a sign-in Loom refuses is not taken for signed in: the press checks with Loom again and says what repairs it', async () => {
+  const { host } = setup()
+  globalThis.fetch = fakeLoom({ calls: [] }, { response: () => new Response('no', { status: 401 }) })
+  const { cli, runs } = fakeCli('')
+  process.env.LOOM_MEMORY_CLI = cli
+  worker = await mountWorker(main, { host })
+  assert.equal((await worker.request('loom.status', {})).connection, 'rejected')
+  const answer = await press(worker)
+  assert.equal(answer.kind, 'error')
+  assert.match((answer as { message: string }).message, /refuses the saved sign-in/)
+  assert.deepEqual(runs(), [])
+  // Loom accepts it again (loom-memory renewed the token): the next press says signed in.
+  globalThis.fetch = fakeLoom()
+  assert.deepEqual(await press(worker), { kind: 'connected' })
+})
+
+test('without loom-memory, the press says so', async () => {
   const { host } = setup({ connected: false })
   process.env.LOOM_MEMORY_CLI = '/nowhere/cli.js'
   worker = await mountWorker(main, { host })
-  const answer = await worker.request('loom.loginLink', {})
+  const answer = await press(worker)
   assert.equal(answer.kind, 'error')
-  assert.match((answer as { message: string }).message, /loom-memory was not found/)
+  assert.match((answer as { message: string }).message, /LOOM_MEMORY_CLI/)
+})
+
+test('the status says when LOOM_MEMORY_CLI overrides the installed loom-memory', async () => {
+  const { host } = setup({ connected: false })
+  worker = await mountWorker(main, { host })
+  assert.equal((await worker.request('loom.status', {})).devCli, false)
+  process.env.LOOM_MEMORY_CLI = fakeCli('').cli
+  assert.equal((await worker.request('loom.status', {})).devCli, true)
 })
 
 test('when the sign-in finishes, the panel is sent a signed-in status by itself', async () => {
   const { home, host } = setup({ connected: false })
-  process.env.LOOM_MEMORY_CLI = fakeCli(PRINTS_LINK).cli
+  const live = await listener()
+  live.publish(home)
   worker = await mountWorker(main, { host })
   await worker.request('loom.status', {})
-  assert.equal((await worker.request('loom.loginLink', {})).kind, 'link')
+  assert.equal((await press(worker)).kind, 'link')
   const before = worker.posts.length
   // loom-memory's listener saves the credential.
   writeConfig(home, { token: FAKE_TOKEN, userId: USER_ID, oauth: { refreshToken: FAKE_REFRESH, expiresAt: Date.now() + 3_600_000 }, url: 'https://loom.test' })
-  const signedIn = () => worker!.posts.slice(before).some((p) => (p as { payload?: LoomStatus }).payload?.connection === 'connected')
+  const signedIn = () => worker!.posts.slice(before).some((p) => p.event === 'loom.status' && (p.payload as LoomStatus).connection === 'connected')
   assert.ok(await waitFor(signedIn, 5000), 'no signed-in status was posted')
   assert.ok(!leaks(worker), 'a token reached the panel, storage or logs')
+})
+
+test('random orders of presses, dev requests, listeners coming and going, and sign-ins and sign-outs', async () => {
+  type Action = 'press' | 'bare' | 'up' | 'down' | 'signIn' | 'signOut'
+  await fc.assert(
+    fc.asyncProperty(fc.array(fc.constantFrom<Action>('press', 'bare', 'up', 'down', 'signIn', 'signOut'), { minLength: 1, maxLength: 7 }), async (actions) => {
+      const { home, host } = setup({ connected: false })
+      // A loom-memory whose login fails at once: a press without a listener gets an error.
+      const { cli, runs } = fakeCli('process.exit(1)')
+      process.env.LOOM_MEMORY_CLI = cli
+      worker = await mountWorker(main, { host })
+      await worker.request('loom.status', {})
+      let up: FakeListener | null = null
+      const seen: string[] = []
+      let signedIn = false
+      try {
+        for (const action of actions) {
+          if (action === 'up' && !up) {
+            up = await fakeListener({ tag: `L${seen.length}` })
+            up.publish(home)
+            seen.push(up.key)
+          } else if (action === 'down' && up) {
+            await up.close()
+            up = null
+          } else if (action === 'signIn') {
+            writeConfig(home, { token: FAKE_TOKEN, userId: USER_ID, oauth: { refreshToken: FAKE_REFRESH, expiresAt: Date.now() + 3_600_000 }, url: 'https://loom.test' })
+            signedIn = true
+          } else if (action === 'signOut') {
+            rmSync(join(home, 'config.json'), { force: true })
+            signedIn = false
+          } else if (action === 'bare') {
+            const answer: { kind: string } = await worker.request('loom.loginLink', { key: 'guess' })
+            assert.equal(answer.kind, 'error')
+          } else if (action === 'press') {
+            const answer = await press(worker)
+            if (signedIn) assert.deepEqual(answer, { kind: 'connected' })
+            else if (up) assert.deepEqual(answer, { kind: 'link', url: up.url })
+            else assert.equal(answer.kind, 'error')
+          }
+        }
+        // The panel ends up showing the final sign-in state by itself.
+        const want = signedIn ? 'connected' : 'not_connected'
+        const shown = () => {
+          const last = worker!.posts.filter((p) => p.event === 'loom.status').at(-1)
+          return (last?.payload as LoomStatus | undefined)?.connection === want
+        }
+        if (actions.some((a) => a === 'signIn' || a === 'signOut')) assert.ok(await waitFor(shown, 5000), `the panel does not show ${want}`)
+        assert.ok(!seen.some((key) => keyIn(worker!, key)), 'a login key was posted, stored, logged or shown')
+        assert.ok(!leaks(worker), 'a token reached the panel, storage or logs')
+        void runs
+      } finally {
+        await up?.close()
+        await worker.deactivate()
+        worker = undefined
+      }
+    }),
+    { numRuns: 20 }
+  )
 })

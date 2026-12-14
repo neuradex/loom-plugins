@@ -5,8 +5,7 @@
 // loom.ts keeps the credential in a Secret that nothing here returns, stores or logs; every
 // message below is a fixed sentence (at most with a file path or a slug in it).
 import type { OrcaWorkerApi } from 'orca/worker'
-import { createHash } from 'node:crypto'
-import { findLoomMemoryCli, NO_CLI, runLogin, type LoginAnswer } from './login.ts'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, lstatSync, readlinkSync, statSync, watch, type FSWatcher } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, resolve } from 'node:path'
@@ -22,6 +21,7 @@ import {
   type Graphs,
   type Secret
 } from './loom.ts'
+import { findLoomMemoryCli, liveLink, NO_LINK, realHome, runLogin, type LoginAnswer, type LoginRun } from './login.ts'
 
 export const STATUS_ITEM = 'loom-status'
 /** The variable the agent.launch.before hook sets: the picked graph's slug, '' for personal. */
@@ -35,13 +35,19 @@ export const STATUS_TEXT_MAX = 64
 const SAFE_BAR = ['Loom', 'L', '·', '-', '?']
 const GRAPHS_TTL_MS = 5 * 60_000
 const POLL_MS = 60_000
-/** A prepared login link is handed out for this long; loom-memory's listener stays up for at
- * least 30 minutes after it last handed the link out. */
-const LOGIN_LINK_MS = 10 * 60_000
 /** After a link is handed out, how often and for how long sign-in is looked for, besides the
  * folder watcher. */
 const LOGIN_CHECK_MS = 2_000
 const LOGIN_WAIT_MS = 15 * 60_000
+/** What a press on Log in says while Loom refuses a sign-in that looks valid here. loom-memory
+ * 0.4.6 signs in again only once it has marked the sign-in for renewal, which it does itself. */
+export const REJECTED =
+  'Loom still refuses the saved sign-in. loom-memory renews it, or asks for a new sign-in, the next time an agent uses Loom; this panel follows by itself, and Log in works here once a new sign-in is needed.'
+const sameKey = (a: string, b: string) => {
+  const x = createHash('sha256').update(a).digest()
+  const y = createHash('sha256').update(b).digest()
+  return timingSafeEqual(x, y)
+}
 
 type Mode = LoomStatus['graphMode']
 type Picked = { applied: 'none' | 'env'; message: string; status: LoomStatus }
@@ -165,6 +171,45 @@ export function scrubGraphs(value: Graphs, credentials: readonly string[]): Grap
     .map((g) => (exposes(g.label, credentials) ? { ...g, label: g.slug ?? 'Personal' } : g))
   const accountName = value.accountName !== null && exposes(value.accountName, credentials) ? null : value.accountName
   return { graphs, accountName }
+}
+
+/**
+ * Calls `publish` when `read()` differs (by `same`) from what was last published. What was read
+ * is recorded only once `publish` resolves, so a failed publish is tried again at the next check;
+ * one publish runs at a time, and a check that comes meanwhile is made again when it ends. The
+ * first check only records.
+ */
+export function changeWatch<T>(read: () => T, publish: () => Promise<unknown>, same: (a: T, b: T) => boolean = Object.is) {
+  let last: { value: T } | null = null
+  let busy = false
+  /** A check came while a publish ran: it is made again once that publish ends. */
+  let again = false
+  async function check(): Promise<void> {
+    const now = read()
+    if (last === null) {
+      last = { value: now }
+      return
+    }
+    if (busy) {
+      again = true
+      return
+    }
+    if (same(now, last.value)) return
+    busy = true
+    try {
+      await publish()
+      last = { value: now }
+    } catch {
+      // Kept as it was: the next check publishes again.
+    } finally {
+      busy = false
+    }
+    if (again) {
+      again = false
+      await check()
+    }
+  }
+  return { check }
 }
 
 /** A status with every shown value that reveals one of `credentials` hidden again. status()
@@ -376,6 +421,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       graphMode,
       graphs: listed?.graphs ?? null,
       graphsError,
+      devCli: Boolean(process.env.LOOM_MEMORY_CLI),
       queue: await readQueue(home, secret, secret?.graph ?? null, real.known ? real.graph : undefined)
     }
     // The tokens may have changed while this read waited (readContext, the graph list, storage,
@@ -484,28 +530,50 @@ export default function activate(orca: OrcaWorkerApi): void {
     await orca.storage.set(key, { revoked: true }).catch(() => undefined)
   }
 
-  // Sign-in. The link is kept in this worker's memory only, for LOGIN_LINK_MS; it is given to the
-  // panel only by loom.loginLink, to be opened at once, and never posted, stored or logged.
-  let loginCache: { url: string; at: number } | null = null
-  let loginRun: Promise<LoginAnswer> | null = null
-  const signedIn = () => {
+  // Sign-in. Nothing is run until a press on Log in. The link is read from loom-memory's running
+  // listener at each press and handed to that press only: never posted, stored, logged or cached.
+  /** One key per open panel, posted to that panel only and good for one loom.loginLink: a
+   * request without it (`orca plugin dev request`, which sees no posts) never gets the link. */
+  const pressKeys = new Map<string, string>()
+  /** The one login command that may be running, owned here: stopped on deactivate. */
+  let loginRun: { run: LoginRun; answer: Promise<LoginAnswer> } | null = null
+  const locallySignedIn = () => {
     const c = readEnrollment(dataHome()).enrollment.connection
     return c === 'connected' || c === 'expired'
   }
-  function prepareLogin(): Promise<LoginAnswer> {
-    if (signedIn()) {
-      loginCache = null
-      return Promise.resolve({ kind: 'connected' })
+  /** Starts `cli.js login` (once at a time) to bring a listener up, and answers with its link. */
+  function startListener(home: string): Promise<LoginAnswer> {
+    if (loginRun) return loginRun.answer
+    const choice = findLoomMemoryCli()
+    if ('error' in choice) return Promise.resolve({ kind: 'error', message: choice.error })
+    const run = runLogin(choice.cli, home, { dev: choice.dev })
+    const current = { run, answer: run.answer }
+    loginRun = current
+    // Free the slot only once the command has really exited (SIGKILL included).
+    void run.exited.then(() => {
+      if (loginRun === current) loginRun = null
+    })
+    return run.answer
+  }
+  async function loginLink(): Promise<LoginAnswer> {
+    if (locallySignedIn()) {
+      // Loom may refuse a credential that looks good here: ask Loom again before saying so.
+      const now = await status(true)
+      if (now.connection === 'rejected') {
+        awaitSignIn()
+        return { kind: 'error', message: REJECTED }
+      }
+      return { kind: 'connected' }
     }
-    if (loginCache && Date.now() - loginCache.at < LOGIN_LINK_MS) return Promise.resolve({ kind: 'link', url: loginCache.url })
-    loginRun ??= (async (): Promise<LoginAnswer> => {
-      const cli = findLoomMemoryCli()
-      if (!cli) return { kind: 'error', message: NO_CLI }
-      const answer = await runLogin(cli, dataHome())
-      loginCache = answer.kind === 'link' ? { url: answer.url, at: Date.now() } : null
-      return answer
-    })().finally(() => (loginRun = null))
-    return loginRun
+    const home = realHome(dataHome())
+    const running = await liveLink(home)
+    if (running) return { kind: 'link', url: running }
+    const started = await startListener(home)
+    if (started.kind === 'connected') void status(true).catch(() => undefined)
+    if (started.kind !== 'link' || stopped) return started.kind === 'link' ? { kind: 'error', message: NO_LINK } : started
+    // The listener login.json names now: the one just started, or one that replaced it since.
+    const url = await liveLink(home)
+    return url ? { kind: 'link', url } : { kind: 'error', message: NO_LINK }
   }
   /** Until sign-in completes (or LOGIN_WAIT_MS passes), looks for it every LOGIN_CHECK_MS too, in
    * case the folder watcher misses config.json being written. */
@@ -524,31 +592,36 @@ export default function activate(orca: OrcaWorkerApi): void {
     loginTimer.unref?.()
   }
   /** Reads the status again (and posts it) when loom-memory's connection changed: a sign-in
-   * finished, or the credential was removed. */
-  let lastConnection: LoomStatus['connection'] | null = null
-  function connectionChanged(): void {
-    const now = readEnrollment(dataHome()).enrollment.connection
-    if (lastConnection === null || now === lastConnection) {
-      lastConnection = now
-      return
-    }
-    lastConnection = now
-    if (now === 'connected' || now === 'expired') {
-      loginCache = null
-      if (loginTimer) clearInterval(loginTimer)
-      loginTimer = null
-    }
-    void status(true).catch(() => undefined)
-  }
-  // Starts loom-memory's login listener ahead of a press, so the press can open the link before
-  // Orca's click allowance runs out. Answers without the link.
-  orca.panels.handle('loom.prepareLogin', async () => {
-    const answer = await prepareLogin()
-    return answer.kind === 'link' ? { kind: 'ready' as const } : answer
+   * finished, was removed, or needs renewing. While a press waits for a sign-in, a renewed token
+   * counts too (it can end a refusal). */
+  const signInWatch = changeWatch(
+    () => {
+      const { enrollment, credentials } = readEnrollment(dataHome())
+      return { connection: enrollment.connection, credential: createHash('sha256').update(credentials.join('\n')).digest('hex') }
+    },
+    async () => {
+      const posted = await status(true)
+      if (posted.connection === 'connected' || posted.connection === 'expired') {
+        if (loginTimer) clearInterval(loginTimer)
+        loginTimer = null
+      }
+    },
+    (a, b) => a.connection === b.connection && (loginTimer === null || a.credential === b.credential)
+  )
+  const connectionChanged = () => void signInWatch.check()
+  orca.panels.handle('loom.loginKey', (_input, { panel }) => {
+    const key = randomBytes(24).toString('base64url')
+    pressKeys.set(panel.id, key)
+    orca.panels.post('loom.loginKey', { key }, { panel: panel.id })
+    return { ok: true as const }
   })
-  // The link itself, for the panel to open right away (a press on Log in).
-  orca.panels.handle('loom.loginLink', async () => {
-    const answer = await prepareLogin()
+  // The link itself, for the panel to open right away: a press on Log in, with its panel's key.
+  orca.panels.handle('loom.loginLink', async (input, { panel }) => {
+    const expected = pressKeys.get(panel.id)
+    pressKeys.delete(panel.id)
+    const key = input && typeof input === 'object' && typeof (input as { key?: unknown }).key === 'string' ? (input as { key: string }).key : ''
+    if (!expected || !key || !sameKey(key, expected)) return { kind: 'error' as const, message: 'Press Log in again.' }
+    const answer = await loginLink()
     if (answer.kind === 'link') awaitSignIn()
     return answer
   })
@@ -791,6 +864,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     stopped = true
     clearInterval(timer)
     if (loginTimer) clearInterval(loginTimer)
+    loginRun?.run.stop()
+    pressKeys.clear()
     for (const w of watchers) w.close()
   }
 }
