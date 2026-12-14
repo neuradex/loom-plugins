@@ -965,3 +965,234 @@ test('an older pick request never removes a pick a newer request stored', async 
     Date.now = realNow
   }
 })
+
+// --- Review of 4ac4bb3 ---
+
+/** What Orca shows for the item: it keeps every field an update omits. */
+const effectiveBar = (host: { callsOf(m: string): unknown[] }) =>
+  Object.assign({}, ...(host.callsOf('statusBar.update') as object[])) as { text?: string; tooltip?: string; visible?: boolean }
+const waitFor = async (ok: () => boolean, ms = 2000) => {
+  for (let t = 0; t < ms && !ok(); t += 10) await new Promise((r) => setTimeout(r, 10))
+  return ok()
+}
+const shows = (bar: { text?: string; tooltip?: string }, ...secrets: string[]) =>
+  secrets.some((x) => `${bar.text ?? ''} ${bar.tooltip ?? ''}`.toLowerCase().includes(x.toLowerCase()))
+
+test('a token that changes after the bar was checked is still cleared from the bar', async () => {
+  const { home, host } = setup({ loomYml: 'graph: acme\n' })
+  worker = await mountWorker(main, { host })
+  await worker.request('loom.status', { refresh: true })
+  assert.equal(effectiveBar(host).text, 'Loom: acme ✓')
+  rotate(home, { token: 'acme' })
+  assert.ok(await waitFor(() => !shows(effectiveBar(host), 'acme')), `the bar still shows ${JSON.stringify(effectiveBar(host))}`)
+})
+
+test('an older status still clears the bar it showed while a newer one waits for focus', async () => {
+  let home = ''
+  let armed = false
+  let hold: Promise<void> | null = null
+  let release = () => {}
+  const env = setup({
+    loomYml: 'graph: acme\n',
+    results: (dirs) => ({
+      'statusBar.update': () => {
+        if (armed) {
+          armed = false
+          rotate(home, { token: 'acme' })
+          hold = new Promise<void>((r) => (release = r))
+          void worker!.request('loom.status', {})
+        }
+        return { ok: true }
+      },
+      'workspace.readContext': async () => {
+        if (hold) await hold
+        return { workspaceId: 'wt-1', branch: 'main', displayName: 'web', terminals: [] }
+      }
+    })
+  })
+  home = env.home
+  worker = await mountWorker(main, { host: env.host })
+  await worker.request('loom.status', { refresh: true })
+  armed = true
+  void worker.request('loom.status', {})
+  const cleared = await waitFor(() => hold !== null && !shows(effectiveBar(env.host), 'acme'), 1000)
+  release()
+  assert.ok(cleared, `the bar kept ${JSON.stringify(effectiveBar(env.host))} while the newer status waited`)
+})
+
+test('hiding the bar also replaces its text and tooltip', async () => {
+  // The token rotates during each of three updates; Orca keeps omitted fields.
+  const secrets = ['acme', 'someone@example.com', 'signed in']
+  let home = ''
+  let armed = false
+  let n = 0
+  const env = setup({
+    loomYml: 'graph: acme\n',
+    results: () => ({
+      'statusBar.update': () => {
+        if (armed && n < secrets.length) rotate(home, { token: secrets[n++]! })
+        return { ok: true }
+      }
+    })
+  })
+  home = env.home
+  worker = await mountWorker(main, { host: env.host })
+  await worker.request('loom.status', { refresh: true })
+  armed = true
+  await worker.request('loom.status', {})
+  assert.ok(await waitFor(() => !shows(effectiveBar(env.host), ...secrets)), `the item keeps ${JSON.stringify(effectiveBar(env.host))}`)
+  await worker.deactivate()
+  worker = undefined
+  // The token becomes "personal" while the update waits: the fixed word must go too.
+  let armed2 = false
+  const env2 = setup({
+    results: (dirs) => ({
+      'statusBar.update': () => {
+        if (armed2) {
+          armed2 = false
+          rotate(dirs.home, { token: 'personal' })
+        }
+        return { ok: true }
+      }
+    })
+  })
+  worker = await mountWorker(main, { host: env2.host })
+  await worker.request('loom.status', { refresh: true })
+  armed2 = true
+  await worker.request('loom.status', {})
+  assert.ok(await waitFor(() => !shows(effectiveBar(env2.host), 'personal')), `the item keeps ${JSON.stringify(effectiveBar(env2.host))}`)
+})
+
+/** Pauses the first graph-list fetch after `arm()`, past a stale cache (the mock host answers
+ * host calls in order, so a pause has to be outside them). */
+function pausedLoom() {
+  const realNow = Date.now
+  const answer = fakeLoom()
+  let armed = false
+  let release: (() => void) | null = null
+  globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+    if (armed) {
+      armed = false
+      await new Promise<void>((r) => (release = r))
+    }
+    return answer(...args)
+  }) as typeof fetch
+  return {
+    arm() {
+      Date.now = () => realNow() + 10 * 60_000
+      armed = true
+    },
+    async paused() {
+      for (let i = 0; i < 200 && !release; i++) await new Promise((r) => setTimeout(r, 5))
+      return release !== null
+    },
+    release() {
+      release?.()
+    },
+    restore() {
+      Date.now = realNow
+    }
+  }
+}
+
+function pickStorage(on: { set?: (value: unknown) => void } = {}) {
+  const store = new Map<string, unknown>()
+  return {
+    store,
+    results: {
+      'storage.get': ({ key }: { key: string }) => ({ value: store.get(key) ?? null }),
+      'storage.set': ({ key, value }: { key: string; value: unknown }) => {
+        on.set?.(value)
+        store.set(key, value)
+        return { ok: true }
+      },
+      'storage.delete': ({ key }: { key: string }) => (store.delete(key), { ok: true })
+    }
+  }
+}
+
+test('a newer write that fails is not a replacement: the secret pick is taken back', async () => {
+  let home = ''
+  // eslint-disable-next-line prefer-const
+  let loom: ReturnType<typeof pausedLoom>
+  const { store, results } = pickStorage({
+    set: (value) => {
+      const graph = (value as { graph?: string }).graph
+      if (graph === 'acme') loom.arm() // the older request pauses in its reply's status
+      if (graph === 'acme-research') {
+        rotate(home, { token: 'acme' })
+        throw new Error('storage unavailable')
+      }
+    }
+  })
+  const env = setup({ results: () => results })
+  home = env.home
+  loom = pausedLoom()
+  try {
+    worker = await mountWorker(main, { host: env.host })
+    await worker.request('loom.status', { refresh: true })
+    const older = worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
+    assert.ok(await loom.paused())
+    rotate(home, { token: 'rotated-access-token-0001' })
+    const newer = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme-research' })
+    assert.equal(newer.applied, 'none')
+    loom.release()
+    const old = await older
+    assert.equal(old.applied, 'none')
+    assert.ok(!old.message.includes('newer pick'), 'a failed write was reported as a replacement')
+    assert.ok(![...store.values()].some((v) => JSON.stringify(v).includes('"acme"')), 'the secret slug stayed stored')
+    loom.restore()
+    rotate(home, { token: 'rotated-access-token-0002' })
+    assert.deepEqual(await launchEnv(worker, 'wt-1'), {})
+  } finally {
+    loom.restore()
+  }
+})
+
+test('an older request never overwrites a pick a newer request stored', async () => {
+  const { store, results } = pickStorage()
+  const env = setup({ results: () => results })
+  const loom = pausedLoom()
+  try {
+    worker = await mountWorker(main, { host: env.host })
+    await worker.request('loom.status', { refresh: true })
+    loom.arm() // the older request pauses in its own graph-list check, before it writes
+    const older = worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
+    assert.ok(await loom.paused())
+    const newer = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme-research' })
+    assert.equal(newer.applied, 'env')
+    loom.release()
+    const old = await older
+    assert.equal(old.applied, 'none')
+    assert.equal((store.get('pick:wt-1') as { graph?: string }).graph, 'acme-research', 'the older request overwrote the newer pick')
+    loom.restore()
+    assert.deepEqual(await launchEnv(worker, 'wt-1'), { LOOM_MEMORY_GRAPH: 'acme-research' })
+  } finally {
+    loom.restore()
+  }
+})
+
+test('a take-back never deletes a pick the request no longer owns', async () => {
+  let home = ''
+  // The sign-in changes as the older request writes, so it would take its pick back.
+  const { store, results } = pickStorage({
+    set: (value) => void ((value as { graph?: string }).graph === 'acme' && rotate(home, { token: 'rotated-access-token-0001' }))
+  })
+  const env = setup({ results: () => results })
+  home = env.home
+  const loom = pausedLoom()
+  try {
+    worker = await mountWorker(main, { host: env.host })
+    await worker.request('loom.status', { refresh: true })
+    loom.arm()
+    const older = worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
+    assert.ok(await loom.paused())
+    const newer = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme-research' })
+    assert.equal(newer.applied, 'env')
+    loom.release()
+    await older
+    assert.equal((store.get('pick:wt-1') as { graph?: string } | undefined)?.graph, 'acme-research', 'the newer pick was deleted')
+  } finally {
+    loom.restore()
+  }
+})

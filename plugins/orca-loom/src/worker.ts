@@ -6,6 +6,7 @@
 // message below is a fixed sentence (at most with a file path or a slug in it).
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createHash } from 'node:crypto'
+import { watch, type FSWatcher } from 'node:fs'
 import {
   dataHome,
   exposes,
@@ -24,6 +25,8 @@ export const STATUS_ITEM = 'loom-status'
 export const GRAPH_ENV = 'LOOM_MEMORY_GRAPH'
 /** Orca's limit for a status bar item's text. */
 export const STATUS_TEXT_MAX = 64
+/** Fixed status bar texts that replace one revealing a token: the first that reveals none. */
+const SAFE_BAR = ['Loom', 'L', '·', '-', '?']
 const GRAPHS_TTL_MS = 5 * 60_000
 const POLL_MS = 60_000
 
@@ -172,10 +175,32 @@ export function statusText(graph: string, mark: string): string {
 export default function activate(orca: OrcaWorkerApi): void {
   let graphsCache: { credential: string; at: number; value: Graphs } | null = null
   let seq = 0
-  /** Per pick key, which pickGraph request wrote it last. A request only takes back a pick it
-   * wrote itself and that no newer request has written since. */
-  const lastWriter = new Map<string, number>()
-  let writes = 0
+  /** pickGraph requests are numbered as they start. Per pick key, `owner` is the request whose
+   * write last succeeded (a clear counts). Writes to one key run one at a time (withKey), so the
+   * owner check and the storage call cannot interleave with another request's: a request never
+   * overwrites or takes back a pick that a newer request stored, and a failed write changes
+   * nothing. */
+  let requests = 0
+  const owner = new Map<string, number>()
+  const keyLocks = new Map<string, Promise<unknown>>()
+  async function withKey<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = keyLocks.get(key) ?? Promise.resolve()
+    const run = prev.then(fn, fn)
+    const tail = run.catch(() => undefined)
+    keyLocks.set(key, tail)
+    try {
+      return await run
+    } finally {
+      if (keyLocks.get(key) === tail) keyLocks.delete(key)
+    }
+  }
+
+  /** What the status bar may be showing now: set before each update is sent, since Orca can
+   * apply it before the call returns. Every update runs through `barQueue`, one at a time. */
+  let barShown: { text: string; tooltip: string } | null = null
+  let barQueue: Promise<void> = Promise.resolve()
+  const barTask = (task: () => Promise<void>): Promise<void> => (barQueue = barQueue.then(task, task).catch(() => undefined))
+  const credentialsNow = () => readEnrollment(dataHome()).credentials
 
   async function setting<T>(key: string, fallback: T): Promise<T> {
     try {
@@ -324,32 +349,45 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (target) return out
     // A slower, older read must not replace a newer one on screen: checked again after the
     // status bar call, since a newer read can start and post while that call is pending.
-    if (mine === seq) await showInStatusBar(out, () => readEnrollment(home).credentials)
+    if (mine === seq) await showInStatusBar(out)
     out = scrub(out)
     if (mine === seq) orca.panels.post('loom.status', out)
     return out
   }
 
-  /** Shows `s` in the status bar. The tokens can change while Orca applies the update, so they
-   * are read again once it returns: if the text or tooltip now reveals one, the bar is set again
-   * from the status scrubbed with them, up to three times, then hidden. An older status never
-   * overwrites a newer one. */
-  async function showInStatusBar(s: LoomStatus, credentialsNow: () => string[]): Promise<void> {
-    let shown = s
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (s.seq !== seq) return
-      const bar = barOf(shown)
-      try {
-        await orca.host.call('statusBar.update', { id: STATUS_ITEM, ...bar, visible: true })
-      } catch {
-        return // Desktop only; a browser client or a test host without it has no status bar.
-      }
-      const now = credentialsNow()
-      if (!exposes(bar.text, now) && !exposes(bar.tooltip, now)) return
-      shown = scrubStatus(shown, now)
+  /** Shows `s` in the status bar (unless a newer status started), then makes sure what the bar
+   * shows reveals no token read after that update returned (ensureBarSafe). */
+  function showInStatusBar(s: LoomStatus): Promise<void> {
+    return barTask(async () => {
+      if (s.seq === seq) await sendBar({ ...barOf(scrubStatus(s, credentialsNow())), visible: true })
+      await ensureBarSafe()
+    })
+  }
+
+  /** Sends one status bar update; `barShown` holds it from the moment it is sent. Orca keeps the
+   * fields an update omits, so every update names text and tooltip. */
+  async function sendBar(fields: { text: string; tooltip: string; tone?: 'neutral' | 'warning' | 'danger'; visible: boolean }) {
+    const before = barShown
+    barShown = { text: fields.text, tooltip: fields.tooltip }
+    try {
+      await orca.host.call('statusBar.update', { id: STATUS_ITEM, ...fields })
+    } catch {
+      barShown = before // Desktop only; a browser client or a test host without it has no status bar.
     }
-    if (s.seq !== seq) return
-    await orca.host.call('statusBar.update', { id: STATUS_ITEM, visible: false }).catch(() => undefined)
+  }
+
+  /** Replaces what the bar shows while it reveals a token read now (the tokens can change while
+   * an update waits, or at any time after: the config watcher calls this too). It runs whatever
+   * status request is newest, so the bar an older call showed is still cleared. The replacement
+   * is fixed text with nothing from Loom or config.json in it; after two replacements the item
+   * is also hidden, text and tooltip included. */
+  async function ensureBarSafe(): Promise<void> {
+    for (let attempt = 0; attempt < SAFE_BAR.length + 2; attempt++) {
+      const now = credentialsNow()
+      if (!barShown || (!exposes(barShown.text, now) && !exposes(barShown.tooltip, now))) return
+      const text = SAFE_BAR.find((t) => !exposes(t, now)) ?? ''
+      await sendBar({ text, tooltip: text, tone: 'neutral', visible: attempt < 2 })
+    }
   }
 
   function barOf(s: LoomStatus): { text: string; tone: 'neutral' | 'warning' | 'danger'; tooltip: string } {
@@ -373,6 +411,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('loom.pickGraph', async ({ workspaceId, graph, clear, named: byName }): Promise<Picked> => {
+    const mine = ++requests
     // The panel picks for the focused workspace it showed. A dev request may pass `named` to
     // pick for any workspace Orca lists, so a launch there can be checked without focus.
     const workspace = byName === true ? await named(workspaceId) : await focused()
@@ -387,8 +426,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
     }
     if (clear) {
-      lastWriter.set(pickKey(workspace.id), ++writes) // a clear is a newer write too
-      await orca.storage.delete(pickKey(workspace.id))
+      const key = pickKey(workspace.id)
+      const cleared = await withKey(key, async () => {
+        if ((owner.get(key) ?? 0) > mine) return 'newer'
+        await orca.storage.delete(key)
+        owner.set(key, mine)
+        return 'cleared'
+      })
+      if (cleared === 'newer') return refuse('A newer pick for this workspace was saved meanwhile; nothing was changed.')
       return { applied: 'none', message: 'The pick for this workspace was cleared.', status: await after() }
     }
     // A pick is kept only under an id workspace.list returned: an unlisted id's launches cannot
@@ -422,26 +467,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     // Takes a stored pick back. A failed delete is overwritten with a value storedPick never
     // accepts (not null, which is personal memory); only if that fails too does the slug stay,
     // and the reply says so. storedPick still refuses a slug that reveals a credential.
-    const write = ++writes
     const takeBack = async (): Promise<Picked> => {
-      // A newer request stored its own pick for this workspace meanwhile: that one stays.
-      if (lastWriter.get(key) !== write) {
-        return refuse('The Loom sign-in changed while the pick was saved; a newer pick for this workspace replaced it.')
-      }
-      let gone = await orca.storage.delete(key).then(() => true, () => false)
-      if (!gone && lastWriter.get(key) !== write) {
-        return refuse('The Loom sign-in changed while the pick was saved; a newer pick for this workspace replaced it.')
-      }
-      if (!gone) gone = await orca.storage.set(key, { revoked: true }).then(() => true, () => false)
+      // Under the key's lock, and only while this request still owns the pick: a newer request
+      // that stored its own pick meanwhile keeps it.
+      const outcome = await withKey(key, async () => {
+        if (owner.get(key) !== mine) return 'newer'
+        if (await orca.storage.delete(key).then(() => true, () => false)) return 'gone'
+        return (await orca.storage.set(key, { revoked: true }).then(() => true, () => false)) ? 'gone' : 'stuck'
+      })
       return refuse(
-        gone
-          ? 'The Loom sign-in changed while the pick was saved; the pick was not kept.'
-          : 'The Loom sign-in changed while the pick was saved, and the pick could not be removed; it will not be used while it matches a credential.'
+        outcome === 'newer'
+          ? 'The Loom sign-in changed while the pick was saved; a newer pick for this workspace replaced it.'
+          : outcome === 'gone'
+            ? 'The Loom sign-in changed while the pick was saved; the pick was not kept.'
+            : 'The Loom sign-in changed while the pick was saved, and the pick could not be removed; it will not be used while it matches a credential.'
       )
     }
-    // Stored only once it is checked, so a refused pick never reaches a later launch.
-    lastWriter.set(key, write)
-    await orca.storage.set(key, { graph, account })
+    // Stored only once it is checked, so a refused pick never reaches a later launch; never over
+    // a pick a newer request stored, and a write that fails is no pick at all.
+    const stored = await withKey(key, async () => {
+      if ((owner.get(key) ?? 0) > mine) return 'newer'
+      if (!still()) return 'changed'
+      const ok = await orca.storage.set(key, { graph, account }).then(() => true, () => false)
+      if (ok) owner.set(key, mine)
+      return ok ? 'stored' : 'failed'
+    })
+    if (stored === 'newer') return refuse('A newer pick for this workspace was saved meanwhile; nothing was changed.')
+    if (stored === 'changed') return refuse('The Loom sign-in changed while the graph list loaded; nothing was changed.')
+    if (stored === 'failed') return refuse('The pick could not be saved; nothing was changed.')
     // The sign-in can change while storage writes or while the reply's status is read: checked
     // after each, with no await between the last check and the reply. The reply never names the
     // slug, so it cannot echo one that has just become a credential.
@@ -495,9 +548,26 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // A plugin with main and status bar items keeps its worker running while it is enabled.
   void status().catch(() => undefined)
-  const timer = setInterval(() => void status().catch(() => undefined), POLL_MS)
+  const timer = setInterval(() => {
+    void barTask(ensureBarSafe)
+    void status().catch(() => undefined)
+  }, POLL_MS)
   timer.unref?.()
-  stopTimer = () => clearInterval(timer)
+  // A token can change at any time after the bar was set (loom-memory rotates it, a sign-in
+  // writes it): when anything in loom-memory's folder changes, the bar is checked against the
+  // tokens read then. Without a watcher (the folder is missing), the poll above still checks.
+  let watcher: FSWatcher | null = null
+  try {
+    watcher = watch(dataHome(), () => void barTask(ensureBarSafe))
+    watcher.on('error', () => undefined)
+    watcher.unref?.()
+  } catch {
+    watcher = null
+  }
+  stopTimer = () => {
+    clearInterval(timer)
+    watcher?.close()
+  }
 }
 
 let stopTimer: (() => void) | null = null
