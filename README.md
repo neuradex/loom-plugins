@@ -1,6 +1,6 @@
 # Loom Plugins
 
-Automatic experience capture and memory recall for Claude Code and Codex. The client keeps the session records the host exposes, batches them durably to Loom, and brings relevant memories into later prompts. It does not ask the model to choose which experiences are worth storing.
+Automatic experience capture and memory recall for Claude Code, Codex and Grok. The client keeps the session records the host exposes, batches them durably to Loom, and brings relevant memories into later prompts. It does not ask the model to choose which experiences are worth storing.
 
 This repository contains the client source, ready-to-run bundles, and both hosts' marketplace catalogs. The Memory API and graph-processing services run separately.
 
@@ -296,6 +296,72 @@ codex plugin add loom-memory@loom-plugins
 
 **Compatibility:** Version 0.2.1 was verified through native marketplace installation in Codex 0.154.0: both MCP servers loaded, all eight hooks were enabled/trusted, and the existing browser login connected the collector to the production account without copying tokens. Version 0.2.0 used a Claude-only path variable that native Codex did not expand; upgrade to 0.2.1 or later. Start a new conversation to load the updated tools/hooks and check `memory_status`. Direct registration remains available for other hosts; choose one installation path to avoid duplicate hooks. See [the verification scope](docs/AUTH_TEST.md).
 
+## Grok
+
+Grok (verified with grok 2.0.21) loads Claude Code plugins that Claude has enabled: with
+`loom-memory@loom-plugins` installed in Claude Code, every Grok session already runs this plugin's
+`hooks/hooks.json` and both MCP servers from Claude's marketplace checkout
+(`~/.claude/plugins/marketplaces/loom-plugins/plugins/loom-memory`); `grok inspect` lists it under
+Plugins. Nothing else needs installing, and adding a hook file as well runs every hook twice.
+
+Without Claude Code, or with the plugin turned off for Grok (`[plugins] disabled = ["loom-memory"]`
+in `~/.grok/config.toml`), copy
+[`plugins/loom-memory/grok-hooks.example.json`](plugins/loom-memory/grok-hooks.example.json) to
+`~/.grok/hooks/loom-memory.json` and replace `/absolute/path/to/loom-memory` with a checkout of the
+plugin. Grok does not read Codex's TOML. The MCP tools (`memory_read`, `report_memory_use`, …) are
+then a separate `[mcp_servers]` entry; without them the model sees the cards but cannot read or
+report them. Either way the hook process shares `~/.loom/agent-memory` (credentials, queue, graph
+choice) with Claude Code and Codex on the same machine.
+
+Grok differs from Claude Code in ways the client handles itself:
+
+- **Recall arrives with the first tool that runs.** Grok discards an allowing `UserPromptSubmit`
+  hook's output, so neither `additionalContext` nor `systemMessage` there reaches the model or the
+  person (`SessionStart`'s context is dropped too). The hook still queries `/retrieve` when the
+  prompt is submitted, holds the cards and receipt (and, on a timeout, the one-line notice), and
+  hands them over as the `additionalContext` and `systemMessage` of the turn's first `PostToolUse`
+  or `PostToolUseFailure`, which Grok delivers with that tool's result. `PreToolUse` only notes
+  which turn owns the call (Grok drops a `PreToolUse` context when the call is rejected at approval
+  or denied by a later hook), and a completion gets only its own turn's cards, never a newer
+  prompt's. The call's owner is recorded with the capture, under the same lock as the prompts, and
+  a replayed `PreToolUse` never moves it; a call made before any turn, after its turn ended, or
+  stamped earlier than the current prompt belongs to no turn. Owners and stored results are kept
+  per call until `SessionEnd`, not in a capped list. Turns follow Grok's `promptId` and one ledger per session,
+  kept in the client's home store rather than per graph, so a `switch_graph` does not change which
+  turn is current (per-graph state left by an earlier version is merged into it on first use; its
+  millisecond prompt time counts as the end of that millisecond, and a turn with no usable time
+  yields to any timestamped prompt, including one the earlier version filled in with its own clock
+  because the prompt carried neither `promptId` nor a time; when the saved prompt was redacted or cut
+  at 4000 characters, a turn without `promptId` is taken as such). A prompt becomes the current turn only when its `timestamp` (nanosecond precision)
+  is strictly later than the current turn's; a prompt with the same timestamp, none or an unreadable
+  one, and a replayed `promptId`, neither queries `/retrieve`, closes a receipt nor drops cards. An
+  unstamped current turn is compared by the time it arrived. Only the delivery that started a turn
+  queries `/retrieve`. The receipt is written before its cards are held, so cards are never handed
+  over without an open receipt, and a turn that ends meanwhile leaves no receipt behind. A
+  late `/retrieve` answer for a turn that is no longer current, or was cancelled, is discarded and
+  leaves no open receipt on any graph. Grok's `Stop` does not end the turn (a peer hook can block
+  it, and a continuation looks the same), so it neither drops the cards nor closes the receipt.
+  `StopCancelled` and `StopFailure` end only the turn their `promptId` names, on whichever graph its
+  receipt is: its cards are dropped and its receipt is closed (aborted for a cancel; a reported pick
+  stays ready either way). A report that names no prompt changes nothing. Otherwise the receipt
+  closes at the next prompt or `SessionEnd`, keeping a reported pick. The next prompt, even a blank
+  one, also drops the previous turn's cards, so a turn that runs no tool gets no recall. Subagent
+  events (`subagentType`) neither start recall, take the parent's cards, nor close its receipt.
+- **Transcripts.** Grok writes `agent-transcripts/<id>/<id>.jsonl` with `role` outside `message`
+  and no `type`, `uuid` or `timestamp`, often several `tool_use` blocks in one line. The collector
+  reads those lines as conversation. Tool results are not in that file, so `PostToolUse` and
+  `PostToolUseFailure` are kept as hook observations, without Grok's duplicated camelCase keys,
+  one row per tool call even when two hook registrations submit it, the transcript file
+  appears between them or a graph switch falls between them, and even when the transcript has a
+  malformed unread line, however many results came in between, and even when the writer stopped
+  after queueing it and some of its parts were already sent. A row's tool metadata and record
+  type are capped (calls, then id, name and hints are cut),
+  so an oversized call id cannot make a queued row larger than one upload batch.
+  `SessionStart` and `UserPromptSubmit` carry no transcript path; the prompt is read from the
+  transcript at the next tool event or `Stop`, so it is not stored twice.
+- **Latency.** Grok waits for each hook. A prompt waits for `/retrieve` (deadline 6 s), and every
+  tool call waits for one local collector pass.
+
 ## Shared Loom CLI project settings
 
 The plugin reads the same **`.loom.yml`** as Loom CLI, searching from the hook's project directory toward the filesystem root and using the nearest file:
@@ -310,7 +376,7 @@ notifications:
 
 Each host session keeps its initial graph across directory changes, file edits and restarts. Start a new session to adopt a manual file edit, or use `switch_graph` to explicitly switch the running session. Sessions already captured before this update retain their original destination. Separate projects can use separate graphs concurrently; queued events and receipts remain isolated, and the uploader drains all registered graph queues.
 
-Automatic recall failures are quiet by default. `notifications.recall_errors: true` shows their hook warnings. Notification edits in the session's `.loom.yml` apply on the next prompt. The old 0.2.2 `~/.loom/agent-memory/settings.yaml` is only a compatibility fallback when no project file was found; new configuration belongs in `.loom.yml`. Loom CLI ignores the extra notification key and its `/graph` command preserves it.
+Automatic recall failures are quiet by default, with two exceptions. The model always gets one line naming the failure's kind (`timeout`, `HTTP 503`, `authentication`, …; never a message or response body), so it does not read a missing card list as "nothing relevant". A timeout also shows the person one short line, because a slow `/retrieve` otherwise disappears without trace. `notifications.recall_errors: true` shows the hook warning for the other kinds too. Notification edits in the session's `.loom.yml` apply on the next prompt. The old 0.2.2 `~/.loom/agent-memory/settings.yaml` is only a compatibility fallback when no project file was found; new configuration belongs in `.loom.yml`. Loom CLI ignores the extra notification key and its `/graph` command preserves it.
 
 Local MCP tools use the current turn's `receipt` to retain the same graph; this also works after a restart. Without a receipt, pass the absolute project `cwd`. If several session graphs exist for that directory, use a receipt rather than guessing. Remote-only MCP clients continue to use their explicit graph argument; they cannot read local project files.
 

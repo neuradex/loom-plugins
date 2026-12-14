@@ -92,7 +92,9 @@ it("runs the shipped hook command and stdio MCP bundle against a real HTTP batch
 		expect(await new Promise<number | null>(done => child.on("exit", done))).toBe(0);
 		return JSON.parse(Buffer.concat(chunks).toString());
 	};
-	expect(await failedHook()).toEqual({});
+	const quiet = await failedHook();
+	expect(quiet.systemMessage).toBeUndefined();
+	expect(quiet.hookSpecificOutput.additionalContext).toContain("Loom recall failed on this turn (HTTP 503)");
 	writeFileSync(join(dir, ".loom.yml"), "graph: acme/bundle\nnotifications:\n  recall_errors: true\n");
 	expect((await failedHook()).systemMessage).toContain("Loom recall is unavailable");
 	const failureStatus = await client.callTool({ name: "memory_status", arguments: { cwd: dir } });

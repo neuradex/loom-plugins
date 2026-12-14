@@ -443,7 +443,10 @@ describe("working board: hooks", () => {
 		const failing = (async () => { throw new TypeError("fetch failed"); }) as typeof fetch;
 		const turn = () => handleHook(store, { session_id: "host-session", transcript_path: join(home, "session.jsonl"), cwd: home, hook_event_name: "UserPromptSubmit", prompt: "hi" }, failing);
 		// Nothing open: the nudge to open would ask for a call that cannot be made.
-		expect((await turn()).hookSpecificOutput).toBeUndefined();
+		// (The failed recall still carries its one-line note for the model.)
+		const quiet = String(((await turn()).hookSpecificOutput as any)?.additionalContext ?? "");
+		expect(quiet).not.toContain("<loom.system.board>");
+		expect(quiet).toContain("Loom recall failed on this turn");
 		openInquiry(home, "host-session", "still shown");
 		const context = String(((await turn()).hookSpecificOutput as any).additionalContext);
 		expect(context).toContain("q1 still shown");

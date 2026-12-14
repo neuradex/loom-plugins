@@ -33586,16 +33586,16 @@ function writeProjectGraph(file2, graph) {
   }
 }
 var same = (info, id) => info.dev === id.dev && info.ino === id.ino;
-function holds(path, write) {
+function holds(path, write2) {
   let info;
   try {
     info = lstatSync(path, { bigint: true });
   } catch (error51) {
     return { error: error51 };
   }
-  if (!info.isFile() || !same(info, write) || Number(info.mode & 0o7777n) !== write.mode) return "no";
+  if (!info.isFile() || !same(info, write2) || Number(info.mode & 0o7777n) !== write2.mode) return "no";
   try {
-    return readFileSync2(path).equals(write.bytes) ? "yes" : "no";
+    return readFileSync2(path).equals(write2.bytes) ? "yes" : "no";
   } catch (error51) {
     return { error: error51 };
   }
@@ -33828,8 +33828,8 @@ function projectFileSnapshot(file2) {
   }
   let ours;
   return {
-    written(write) {
-      ours = write;
+    written(write2) {
+      ours = write2;
     },
     undo() {
       if (ours === void 0) return;
@@ -34531,7 +34531,7 @@ function actorOf(record2) {
   if (record2.type === "hook_observation") {
     if (record2.hook_event_name === "UserPromptSubmit") return "user";
     if (["Stop", "SubagentStop"].includes(String(record2.hook_event_name)) && record2.last_assistant_message) return "assistant";
-    if (record2.hook_event_name === "PostToolUse") return "tool";
+    if (["PostToolUse", "PostToolUseFailure"].includes(String(record2.hook_event_name))) return "tool";
     if (record2.hook_event_name === "PreToolUse") return "assistant";
   }
   const message2 = object2(record2.message);
@@ -34540,17 +34540,57 @@ function actorOf(record2) {
   const type = String(payload.type ?? "");
   if (["function_call_output", "custom_tool_call_output"].includes(type)) return "tool";
   if (["function_call", "custom_tool_call"].includes(type)) return "assistant";
-  const role = message2.role ?? (record2.type === "response_item" ? payload.role : void 0);
+  const role = message2.role ?? (record2.type === "response_item" ? payload.role : record2.type === void 0 && Object.keys(message2).length ? record2.role : void 0);
   if (role === "user" || role === "assistant" || role === "tool") return role;
   return "system";
 }
+var CALLS_BUDGET_BYTES = 2048;
+function callOf(id, toolName, input) {
+  if (typeof input === "string") {
+    const rawInput = input;
+    try {
+      input = JSON.parse(rawInput);
+    } catch {
+      input = { description: rawInput.slice(0, 200) };
+    }
+  }
+  const hints = Object.fromEntries(Object.entries(object2(input)).filter(([key, value2]) => ["description", "command", "path", "file_path", "url", "query", "pattern"].includes(key) && typeof value2 === "string").map(([key, value2]) => [key, value2.slice(0, 200)]));
+  return { id, toolName, input: hints };
+}
+var SHAPE_BUDGET_BYTES = 2048;
+var bytesOf = (value2) => Buffer.byteLength(JSON.stringify(value2));
+function clipStrings(value2, chars) {
+  if (typeof value2 === "string") return value2.length > chars ? value2.slice(0, chars) : value2;
+  if (Array.isArray(value2)) return value2.map((item) => clipStrings(item, chars));
+  if (value2 && typeof value2 === "object") return Object.fromEntries(Object.entries(value2).map(([key, item]) => [key, clipStrings(item, chars)]));
+  return value2;
+}
+function boundShape(metadata) {
+  if (bytesOf(metadata) <= SHAPE_BUDGET_BYTES) return metadata;
+  let bounded = { ...metadata, metadataClipped: true };
+  if (Array.isArray(bounded.calls)) {
+    const all = bounded.calls;
+    const omitted = Number(bounded.callsOmitted ?? 0);
+    const calls = [...all];
+    while (calls.length && bytesOf({ ...bounded, calls }) > SHAPE_BUDGET_BYTES) calls.pop();
+    bounded = { ...bounded, calls, ...calls.length < all.length || omitted ? { callsOmitted: omitted + all.length - calls.length } : {} };
+  }
+  for (const chars of [512, 128, 32]) {
+    if (bytesOf(bounded) <= SHAPE_BUDGET_BYTES) return bounded;
+    bounded = clipStrings(bounded, chars);
+  }
+  if (bytesOf(bounded) <= SHAPE_BUDGET_BYTES) return bounded;
+  return Object.fromEntries(Object.entries(bounded).filter(([, value2]) => typeof value2 === "number" || typeof value2 === "boolean"));
+}
 function shapeOf(record2) {
-  if (record2.type === "hook_observation" && ["PreToolUse", "PostToolUse"].includes(String(record2.hook_event_name))) {
+  if (record2.type === "hook_observation" && ["PreToolUse", "PostToolUse", "PostToolUseFailure"].includes(String(record2.hook_event_name))) {
     return { type: record2.hook_event_name === "PreToolUse" ? "tool_call" : "tool_result", metadata: {
       id: record2.tool_use_id,
       toolUseId: record2.tool_use_id,
       toolName: record2.tool_name,
-      ...record2.hook_event_name === "PostToolUse" ? outcome(record2.tool_response) : {}
+      ...record2.hook_event_name === "PostToolUse" ? outcome(record2.tool_response) : {},
+      // Grok は失敗したツール呼び出しで PostToolUse の代わりに PostToolUseFailure を送る。
+      ...record2.hook_event_name === "PostToolUseFailure" ? { isError: true } : {}
     } };
   }
   const message2 = object2(record2.message);
@@ -34559,19 +34599,16 @@ function shapeOf(record2) {
   const tool = blocks.length === 1 ? blocks[0] : void 0;
   const toolType = tool?.type ?? payload.type;
   if (toolType === "tool_use" || toolType === "function_call" || toolType === "custom_tool_call") {
-    const id = tool?.id ?? payload.call_id;
-    const name = tool?.name ?? payload.name;
-    let input = tool?.input ?? payload.arguments ?? payload.input;
-    if (typeof input === "string") {
-      const rawInput = input;
-      try {
-        input = JSON.parse(rawInput);
-      } catch {
-        input = { description: rawInput.slice(0, 200) };
-      }
+    return { type: "tool_call", metadata: callOf(tool?.id ?? payload.call_id, tool?.name ?? payload.name, tool?.input ?? payload.arguments ?? payload.input) };
+  }
+  if (blocks.length > 1 && blocks.every((block) => block.type === "tool_use")) {
+    const all = blocks.map((block) => callOf(block.id, block.name, block.input));
+    const calls = [];
+    for (const call of all) {
+      if (Buffer.byteLength(JSON.stringify([...calls, call])) > CALLS_BUDGET_BYTES) break;
+      calls.push(call);
     }
-    const hints = Object.fromEntries(Object.entries(object2(input)).filter(([key, value2]) => ["description", "command", "path", "file_path", "url", "query", "pattern"].includes(key) && typeof value2 === "string").map(([key, value2]) => [key, value2.slice(0, 200)]));
-    return { type: "tool_call", metadata: { id, toolName: name, input: hints } };
+    return { type: "tool_call", metadata: { ...all[0], calls, ...calls.length < all.length ? { callsOmitted: all.length - calls.length } : {} } };
   }
   if (toolType === "tool_result" || toolType === "function_call_output" || toolType === "custom_tool_call_output") {
     return { type: "tool_result", metadata: {
@@ -34584,7 +34621,11 @@ function shapeOf(record2) {
   }
   return { type: actorOf(record2) === "system" ? "capture_record" : "message", metadata: {} };
 }
-function appendRecord(store, source, original, offset, origin = "transcript") {
+function recordIdOf(source, origin, eventKey) {
+  return digest2(JSON.stringify([source.id, origin, eventKey]));
+}
+var RECORD_TYPE_CHARS = 128;
+function appendRecord(store, source, original, offset, origin = "transcript", eventKey) {
   let record2;
   try {
     record2 = object2(JSON.parse(original));
@@ -34592,10 +34633,11 @@ function appendRecord(store, source, original, offset, origin = "transcript") {
     throw new Error(`Invalid JSONL at byte ${offset}; cursor retained for recovery.`);
   }
   const sourceEvent = typeof record2.uuid === "string" ? record2.uuid : record2.ordinal ?? offset;
-  const id = digest2(JSON.stringify([source.id, origin, sourceEvent, original]));
+  const id = eventKey ? recordIdOf(source, origin, eventKey) : digest2(JSON.stringify([source.id, origin, sourceEvent, original]));
   const raw = store.redactor().json(original);
   if (raw !== original) record2 = object2(JSON.parse(raw));
   const shape = shapeOf(record2);
+  shape.metadata = boundShape(shape.metadata);
   const width = Math.max(128, Math.floor((store.config.batchBytes - 8192) / 12));
   const parts = [];
   for (let start = 0; start < raw.length; ) {
@@ -34619,7 +34661,7 @@ function appendRecord(store, source, original, offset, origin = "transcript") {
         source_id: source.id,
         source_offset: offset,
         record_id: id,
-        record_type: String(record2.type ?? "unknown"),
+        record_type: String(record2.type ?? "unknown").slice(0, RECORD_TYPE_CHARS),
         part: index + 1,
         parts: parts.length,
         ...source.client_context ? { client_context: source.client_context } : {},
@@ -34641,18 +34683,18 @@ function collect(store, sourceId) {
   }
 }
 async function collectWaiting(store, sourceId, waiting) {
-  let read = false;
+  let read2 = false;
   try {
     return await store.writeTransaction(() => {
       waiting();
-      read = true;
+      read2 = true;
       const count = collectWithin(store, sourceId);
-      read = false;
+      read2 = false;
       waiting();
       return count;
     }, waiting);
   } catch (error51) {
-    if (!read || error51 instanceof WriterBusy) throw error51;
+    if (!read2 || error51 instanceof WriterBusy) throw error51;
     const message2 = error51 instanceof Error ? error51.message : "Capture failed; cursor retained.";
     waiting();
     await store.writeTransaction(() => {
@@ -34686,8 +34728,8 @@ function collectWithin(store, sourceId) {
     let end;
     do {
       buffer = Buffer.alloc(bytes);
-      const read = readSync2(fd, buffer, 0, bytes, offset);
-      buffer = buffer.subarray(0, read);
+      const read2 = readSync2(fd, buffer, 0, bytes, offset);
+      buffer = buffer.subarray(0, read2);
       end = buffer.lastIndexOf(10);
       if (end >= 0 || bytes >= stat4.size - offset || bytes >= MAX_RECORD_BYTES) break;
       bytes = Math.min(bytes * 2, MAX_RECORD_BYTES, stat4.size - offset);
@@ -35001,6 +35043,233 @@ function clientContext(env, cwd, home = homedir2()) {
   return void 0;
 }
 
+// plugins/loom-memory/src/agent/grok.ts
+function isGrokHook(input) {
+  return typeof input.hookEventName === "string" && typeof input.sessionId === "string";
+}
+function isGrokSubagent(input) {
+  return typeof input.subagentType === "string" && input.subagentType !== "";
+}
+var grokStateKey = (session) => `grokRecall:${session}`;
+var DUPLICATES = /* @__PURE__ */ new Set([
+  "hookEventName",
+  "sessionId",
+  "transcriptPath",
+  "permissionMode",
+  "toolName",
+  "toolInput",
+  "toolResult",
+  "toolUseId",
+  "durationMs",
+  "errorDetails",
+  "isInterrupt"
+]);
+function grokToolObservation(input) {
+  return Object.fromEntries(Object.entries(input).filter(([key]) => !DUPLICATES.has(key)));
+}
+
+// plugins/loom-memory/src/agent/grok-turns.ts
+var PENDING_TTL_MS = 30 * 6e4;
+var KEEP_TURNS = 64;
+var ledgerKey = (session) => `grokTurns:${session}`;
+var resultPrefix = (session) => `grokResult:${session}:`;
+var resultKey = (session, key) => `${resultPrefix(session)}${digest2(key)}`;
+var toolPrefix = (session) => `grokTool:${session}:`;
+var toolKey = (session, id) => `${toolPrefix(session)}${digest2(id)}`;
+function msOrder(ms, last = false) {
+  const whole = Math.floor(ms);
+  return `${String(Math.floor(whole / 1e3)).padStart(12, "0")}.${String(whole % 1e3).padStart(3, "0")}${last ? "999999" : "000000"}`;
+}
+var arrival = () => msOrder(Date.now());
+var storesOf = (scope) => [.../* @__PURE__ */ new Set([scope.home, ...scope.stores])];
+function migrate(scope, session) {
+  const ledger = { v: 2, turns: {} };
+  let best;
+  for (const store of storesOf(scope)) {
+    const state = store.get(grokStateKey(session), null);
+    if (!state || typeof state !== "object") continue;
+    for (const [turn2, receipt2] of Object.entries(state.receipts ?? {})) {
+      ledger.turns[turn2] = { ...ledger.turns[turn2], order: ledger.turns[turn2]?.order ?? null, claimed: true, ...typeof receipt2 === "string" ? { receipt: receipt2 } : {} };
+    }
+    for (const [turn2, value2] of Object.entries(state.turns ?? {})) {
+      if (value2 && typeof value2 === "object") ledger.turns[turn2] = {
+        order: typeof value2.order === "string" ? value2.order : null,
+        claimed: true,
+        ...typeof value2.receipt === "string" ? { receipt: value2.receipt } : {},
+        ...value2.ended ? { ended: value2.ended } : {}
+      };
+    }
+    for (const [id, owner] of Object.entries(state.tools ?? {})) {
+      const turn2 = typeof owner === "string" ? owner : owner && typeof owner === "object" ? owner.turn : void 0;
+      if (typeof turn2 === "string" && !scope.home.get(toolKey(session, id), null)) {
+        scope.home.set(toolKey(session, id), { turn: turn2, ...owner.done === true ? { done: true } : {} });
+      }
+    }
+    for (const key of state.results ?? []) if (typeof key === "string") scope.home.set(resultKey(session, key), true);
+    const turn = typeof state.current === "string" ? state.current : state.current?.turn;
+    if (typeof turn !== "string") continue;
+    const receipt = typeof state.receipts?.[turn] === "string" ? state.receipts[turn] : void 0;
+    const saved = receipt ? store.db.prepare("SELECT context FROM receipts WHERE id=?").get(receipt) : void 0;
+    const context = typeof saved?.context === "string" ? saved.context : void 0;
+    const transformed = context !== void 0 && (context.length >= 4e3 || context.includes(REDACTED));
+    const fallback = context !== void 0 && (turn === digest2(JSON.stringify([session, null, context])) || transformed && /^[0-9a-f]{64}$/.test(turn));
+    const at = !fallback && typeof state.current === "object" && typeof state.current.promptAt === "number" && state.current.promptAt > 0 ? state.current.promptAt : void 0;
+    const order = at !== void 0 ? msOrder(at, true) : ledger.turns[turn]?.order ?? "";
+    ledger.turns[turn] = { ...ledger.turns[turn], order, claimed: true };
+    if (!best || order > best.order) best = { order, turn, state };
+  }
+  if (best) {
+    ledger.current = best.turn;
+    const pending = best.state.pending;
+    if (pending?.turn === best.turn && typeof pending.context === "string" && typeof pending.at === "number") {
+      ledger.pending = {
+        turn: best.turn,
+        at: pending.at,
+        context: pending.context,
+        ...typeof pending.systemMessage === "string" ? { systemMessage: pending.systemMessage } : {}
+      };
+    }
+  }
+  return ledger;
+}
+function read(scope, session) {
+  const value2 = scope.home.get(ledgerKey(session), null);
+  if (!value2 || value2.v !== 2) return migrate(scope, session);
+  const { tools, ...ledger } = value2;
+  for (const [id, owner] of Object.entries(tools && typeof tools === "object" ? tools : {})) {
+    const turn = owner && typeof owner === "object" ? owner.turn : void 0;
+    if (typeof turn === "string" && !scope.home.get(toolKey(session, id), null)) {
+      scope.home.set(toolKey(session, id), { turn, ...owner.done === true ? { done: true } : {} });
+    }
+  }
+  return { ...ledger, turns: ledger.turns ?? {} };
+}
+function write(home, session, ledger) {
+  const turns = Object.fromEntries(Object.entries(ledger.turns).slice(-KEEP_TURNS));
+  if (ledger.current && ledger.turns[ledger.current]) turns[ledger.current] = ledger.turns[ledger.current];
+  home.set(ledgerKey(session), { ...ledger, turns });
+}
+function change(scope, session, fn) {
+  const migrating = !scope.home.get(ledgerKey(session), null);
+  const result = scope.home.transaction(() => {
+    const ledger = read(scope, session);
+    const result2 = fn(ledger);
+    write(scope.home, session, ledger);
+    return result2;
+  });
+  if (migrating) for (const store of storesOf(scope)) store.db.prepare("DELETE FROM settings WHERE key=?").run(grokStateKey(session));
+  return result;
+}
+function turnOf(input) {
+  return typeof input.promptId === "string" && input.promptId ? input.promptId : digest2(JSON.stringify([input.session_id, input.timestamp, input.prompt]));
+}
+var named = (input) => typeof input.promptId === "string" && input.promptId ? input.promptId : void 0;
+function orderOf(timestamp) {
+  if (typeof timestamp !== "string") return null;
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/.exec(timestamp);
+  if (!m) return null;
+  const seconds = Date.parse(`${m[1]}${m[3]}`);
+  if (!Number.isFinite(seconds) || seconds < 0) return null;
+  return `${String(seconds / 1e3).padStart(12, "0")}.${(m[2] ?? "").padEnd(9, "0")}`;
+}
+var starters = /* @__PURE__ */ new WeakSet();
+function beginTurn(scope, session, input, receipt) {
+  const verdict = change(scope, session, (ledger) => {
+    const turn = turnOf(input);
+    if (ledger.turns[turn]) return "replay";
+    const order = orderOf(input.timestamp);
+    const current = ledger.current ? ledger.turns[ledger.current] : void 0;
+    if (current && !(order !== null && current.order !== null && order > current.order)) {
+      ledger.turns[turn] = { order, ended: "late" };
+      return "late";
+    }
+    ledger.turns[turn] = { order: order ?? arrival(), ...receipt ? { receipt } : {} };
+    ledger.current = turn;
+    if (ledger.pending && ledger.pending.turn !== turn) delete ledger.pending;
+    return "new";
+  });
+  if (verdict === "new") starters.add(input);
+  return verdict;
+}
+function claimRetrieval(scope, session, input) {
+  if (!starters.has(input)) return false;
+  starters.delete(input);
+  return change(scope, session, (ledger) => {
+    const turn = turnOf(input);
+    const state = ledger.turns[turn];
+    if (ledger.current !== turn || !state || state.ended || state.claimed) return false;
+    state.claimed = true;
+    return true;
+  });
+}
+function holdRecall(scope, session, input, context, systemMessage, receipt) {
+  return change(scope, session, (ledger) => {
+    const turn = turnOf(input);
+    const state = ledger.turns[turn];
+    if (ledger.current !== turn || !state || state.ended) return false;
+    if (receipt) state.receipt = receipt;
+    ledger.pending = { turn, at: Date.now(), context, ...systemMessage ? { systemMessage } : {} };
+    return true;
+  });
+}
+function noteTool(scope, session, input) {
+  const id = input.tool_use_id;
+  if (typeof id !== "string" || !id) return;
+  change(scope, session, (ledger) => {
+    const key = toolKey(session, id);
+    if (scope.home.get(key, null)) return;
+    const current = ledger.current ? ledger.turns[ledger.current] : void 0;
+    const at = orderOf(input.timestamp);
+    const stale = at !== null && current?.order != null && at < current.order;
+    scope.home.set(key, { turn: ledger.current && current && !current.ended && !stale ? ledger.current : "" });
+  });
+}
+function takeCard(scope, session, toolUseId) {
+  if (typeof toolUseId !== "string" || !toolUseId) return void 0;
+  return change(scope, session, (ledger) => {
+    const key = toolKey(session, toolUseId);
+    const owner = scope.home.get(key, null);
+    if (!owner || owner.done) return void 0;
+    scope.home.set(key, { ...owner, done: true });
+    const pending = ledger.pending;
+    if (!owner.turn || !pending || pending.turn !== owner.turn || ledger.current !== owner.turn || ledger.turns[owner.turn]?.ended) return void 0;
+    delete ledger.pending;
+    return Date.now() - pending.at < PENDING_TTL_MS ? pending : void 0;
+  });
+}
+function endTurn(scope, session, input, how) {
+  const turn = named(input);
+  if (!turn) return void 0;
+  return change(scope, session, (ledger) => {
+    const state = ledger.turns[turn] ?? (ledger.turns[turn] = { order: null });
+    state.ended = how;
+    if (ledger.pending?.turn === turn) delete ledger.pending;
+    return state.receipt;
+  });
+}
+function seenResult(scope, session, key) {
+  if (!scope.home.get(ledgerKey(session), null)) change(scope, session, () => void 0);
+  return scope.home.get(resultKey(session, key), null) === true;
+}
+function markResult(home, session, key) {
+  home.set(resultKey(session, key), true);
+}
+function forgetSession(scope, session) {
+  scope.home.transaction(() => {
+    scope.home.db.prepare("DELETE FROM settings WHERE key=?").run(ledgerKey(session));
+    for (const prefix of [resultPrefix(session), toolPrefix(session)]) {
+      scope.home.db.prepare("DELETE FROM settings WHERE substr(key,1,?)=?").run(prefix.length, prefix);
+    }
+  });
+  for (const store of storesOf(scope)) store.db.prepare("DELETE FROM settings WHERE key=?").run(grokStateKey(session));
+}
+function closedState(how) {
+  return how === "aborted" ? "CASE WHEN picked IS NULL THEN 'aborted' ELSE 'ready' END" : "CASE WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END";
+}
+function closeReceipt(stores, receipt, how) {
+  for (const store of stores) store.db.prepare(`UPDATE receipts SET state=${closedState(how)} WHERE id=? AND state='open'`).run(receipt);
+}
+
 // plugins/loom-memory/src/agent/board.ts
 import { mkdirSync as mkdirSync2, readdirSync, readFileSync as readFileSync4, renameSync as renameSync2, statSync as statSync5, unlinkSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join8 } from "node:path";
@@ -35230,6 +35499,9 @@ function hookLockWaitMs(event) {
 }
 var InvalidRecallResponse = class extends Error {
 };
+function classifyRecallError(error51) {
+  return error51 instanceof DeliveryError ? { kind: "http", httpStatus: error51.status } : error51 instanceof CredentialUnavailableError ? { kind: "authentication" } : error51 instanceof InvalidRecallResponse || error51 instanceof SyntaxError ? { kind: "invalid_response" } : error51 instanceof Error && ["TimeoutError", "AbortError"].includes(error51.name) ? { kind: "timeout" } : { kind: "unavailable" };
+}
 function recordRecall(store, error51) {
   store.transaction(() => {
     const previous = store.get("recall", {});
@@ -35237,9 +35509,17 @@ function recordRecall(store, error51) {
       store.set("recall", { ...previous, status: "ok", failures: 0, lastSuccessAt: Date.now() });
       return;
     }
-    const lastError = error51 instanceof DeliveryError ? { kind: "http", httpStatus: error51.status } : error51 instanceof CredentialUnavailableError ? { kind: "authentication" } : error51 instanceof InvalidRecallResponse || error51 instanceof SyntaxError ? { kind: "invalid_response" } : error51 instanceof Error && ["TimeoutError", "AbortError"].includes(error51.name) ? { kind: "timeout" } : { kind: "unavailable" };
-    store.set("recall", { ...previous, status: "unavailable", failures: (previous.failures ?? 0) + 1, lastFailureAt: Date.now(), lastError });
+    store.set("recall", { ...previous, status: "unavailable", failures: (previous.failures ?? 0) + 1, lastFailureAt: Date.now(), lastError: classifyRecallError(error51) });
   });
+}
+function recallFailureNote(failure) {
+  const label = failure.kind === "http" ? `HTTP ${failure.httpStatus ?? "error"}` : failure.kind;
+  return `Loom recall failed on this turn (${label}): no memories were offered and no receipt was issued, so report_memory_use is not needed. This does not mean Loom holds nothing relevant; use memory_search if prior work matters.`;
+}
+var RECALL_TIMEOUT_MESSAGE = "Loom recall timed out on this turn; no memories were offered.";
+var soleScope = (store) => ({ home: store, stores: [store] });
+function sealOpenReceipts(db, session, grok) {
+  db.prepare(`UPDATE receipts SET state=${grok ? closedState("sealed") : "'unknown'"} WHERE session=? AND state='open'`).run(session);
 }
 var turnKey = (session) => `turn:${session}`;
 function currentTurn(store, session) {
@@ -35253,11 +35533,12 @@ function endsTurn(input) {
   const event = String(input.hook_event_name ?? "");
   return event === "Stop" && input.stop_hook_active !== true || event === "Interrupt" || event === "SessionEnd";
 }
-function captureHook(store, input, receipt) {
+function captureHook(store, input, receipt, scope = soleScope(store)) {
   const event = String(input.hook_event_name ?? "");
   const session = String(input.session_id ?? "");
   if (!session) return void 0;
   const transcript2 = typeof input.transcript_path === "string" ? input.transcript_path : "";
+  const grok = isGrokHook(input);
   let captureError;
   if (store.config.capture) {
     if (["UserPromptSubmit", "PreToolUse", "PostToolUse"].includes(event)) {
@@ -35265,18 +35546,44 @@ function captureHook(store, input, receipt) {
     }
     const context = clientContext(process.env, typeof input.cwd === "string" ? input.cwd : void 0);
     const declared = redactIdentity(sessionIdentity(process.env), (text) => store.redactor().text(text));
-    const source = store.source(session, transcript2, context, encodeIdentity(declared));
-    try {
-      if (transcript2 && existsSync2(transcript2)) collect(store, source.id);
-      else {
-        store.transaction(() => appendRecord(store, source, JSON.stringify({
-          type: "hook_observation",
-          timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-          ...input
-        }), Date.now(), "hook"));
+    const source = grok && !transcript2 ? void 0 : store.source(session, transcript2, context, encodeIdentity(declared));
+    if (source) {
+      const transcriptExists = Boolean(transcript2 && existsSync2(transcript2));
+      const grokToolResult = grok && ["PostToolUse", "PostToolUseFailure"].includes(event);
+      try {
+        if (transcriptExists) collect(store, source.id);
+        else if (!grokToolResult) {
+          store.transaction(() => appendRecord(store, source, JSON.stringify({
+            type: "hook_observation",
+            timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+            ...input
+          }), Date.now(), "hook"));
+        }
+      } catch {
+        captureError = "Loom capture is waiting for recovery. Run memory_status for the source/queue state.";
       }
-    } catch {
-      captureError = "Loom capture is waiting for recovery. Run memory_status for the source/queue state.";
+      if (grokToolResult) {
+        const observation = grokToolObservation(input);
+        const eventKey = typeof input.tool_use_id === "string" && input.tool_use_id ? `${event}:${input.tool_use_id}` : `${event}:${digest2(JSON.stringify(observation))}`;
+        const parts = `agent:${recordIdOf(source, "hook", eventKey)}:`;
+        const queued = scope.stores.some((each) => each.db.prepare("SELECT 1 FROM outbox WHERE id>=? AND id<? LIMIT 1").get(parts, `${parts.slice(0, -1)};`));
+        if (!seenResult(scope, session, eventKey) && !queued) {
+          try {
+            const append = () => {
+              appendRecord(store, source, JSON.stringify({
+                type: "hook_observation",
+                ...typeof input.timestamp === "string" ? {} : { timestamp: (/* @__PURE__ */ new Date()).toISOString() },
+                ...observation
+              }), Date.now(), "hook", eventKey);
+              if (scope.home === store) markResult(scope.home, session, eventKey);
+            };
+            store.transaction(append);
+            if (scope.home !== store) markResult(scope.home, session, eventKey);
+          } catch {
+            captureError = "Loom capture is waiting for recovery. Run memory_status for the source/queue state.";
+          }
+        } else if (queued) markResult(scope.home, session, eventKey);
+      }
     }
     if (typeof input.agent_transcript_path === "string") {
       const child = store.source(
@@ -35295,30 +35602,71 @@ function captureHook(store, input, receipt) {
     if (event === "SessionEnd") store.markEnded(session);
     if (event === "Stop") store.db.prepare("UPDATE sources SET checkpoint=1 WHERE session=?").run(session);
   }
-  if (event === "Stop" && input.stop_hook_active !== true || event === "SessionEnd") {
-    store.db.prepare("UPDATE receipts SET state=CASE WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'").run(session);
+  if (!grok) {
+    if (event === "Stop" && input.stop_hook_active !== true || event === "SessionEnd") {
+      store.db.prepare("UPDATE receipts SET state=CASE WHEN picked IS NULL THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'").run(session);
+    }
+    if (event === "Interrupt") {
+      store.db.prepare("UPDATE receipts SET state='aborted' WHERE session=? AND state='open'").run(session);
+    }
+    if (event === "UserPromptSubmit") {
+      store.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(session);
+      setTurn(store, session, receipt);
+    } else if (endsTurn(input)) setTurn(store, session, void 0);
   }
-  if (event === "Interrupt") {
-    store.db.prepare("UPDATE receipts SET state='aborted' WHERE session=? AND state='open'").run(session);
+  if (grok && !isGrokSubagent(input)) {
+    if (event === "UserPromptSubmit" && beginTurn(scope, session, input, receipt) === "new") {
+      for (const each of scope.stores) {
+        sealOpenReceipts(each.db, session, true);
+        setTurn(each, session, void 0);
+      }
+      setTurn(store, session, receipt);
+    }
+    if (event === "PreToolUse") noteTool(scope, session, input);
+    if (event === "StopCancelled" || event === "StopFailure") {
+      const how = event === "StopCancelled" ? "aborted" : "sealed";
+      const ended = endTurn(scope, session, input, how);
+      if (ended) {
+        closeReceipt(scope.stores, ended, how);
+        for (const each of scope.stores) if (currentTurn(each, session) === ended) setTurn(each, session, void 0);
+      }
+    }
+    if (event === "SessionEnd") {
+      for (const each of scope.stores) {
+        sealOpenReceipts(each.db, session, true);
+        setTurn(each, session, void 0);
+      }
+      forgetSession(scope, session);
+    }
   }
-  if (event === "UserPromptSubmit") {
-    store.db.prepare("UPDATE receipts SET state='unknown' WHERE session=? AND state='open'").run(session);
-    setTurn(store, session, receipt);
-  } else if (endsTurn(input)) setTurn(store, session, void 0);
   return captureError;
 }
-async function recallHook(store, input, fetcher = fetch, projectFile, captureError, board, receiptId) {
+async function recallHook(store, input, fetcher = fetch, projectFile, captureError, board, receiptId, scope = soleScope(store)) {
   const turn = {};
-  const reply = await recallReply(store, input, fetcher, projectFile, captureError, turn, receiptId);
+  const reply = await recallReply(store, input, fetcher, projectFile, captureError, turn, receiptId, scope, board);
   return withBoard(reply, board, String(input.hook_event_name ?? ""), turn.receipt !== void 0);
 }
-async function recallReply(store, input, fetcher, projectFile, captureError, turn, receiptId) {
+function withHeldBoard(context, board, receipt) {
+  const output = withBoard({ hookSpecificOutput: { additionalContext: context } }, board, "UserPromptSubmit", receipt);
+  return String(output.hookSpecificOutput.additionalContext);
+}
+async function recallReply(store, input, fetcher, projectFile, captureError, turn, receiptId, scope, board) {
   const event = String(input.hook_event_name ?? "");
   const session = String(input.session_id ?? "");
   if (!session) return {};
-  if (event !== "UserPromptSubmit" || !store.config.recall || typeof input.prompt !== "string" || !input.prompt.trim()) {
+  const grok = isGrokHook(input);
+  if (grok && ["PostToolUse", "PostToolUseFailure"].includes(event) && !isGrokSubagent(input)) {
+    const pending = takeCard(scope, session, input.tool_use_id);
+    const systemMessage = [captureError, pending?.systemMessage].filter(Boolean).join("\n");
+    return {
+      ...systemMessage ? { systemMessage } : {},
+      ...pending ? { hookSpecificOutput: { hookEventName: event, additionalContext: pending.context } } : {}
+    };
+  }
+  if (event !== "UserPromptSubmit" || !store.config.recall || typeof input.prompt !== "string" || !input.prompt.trim() || grok && isGrokSubagent(input)) {
     return captureError ? { systemMessage: captureError } : {};
   }
+  if (grok && !claimRetrieval(scope, session, input)) return captureError ? { systemMessage: captureError } : {};
   const receipt = receiptId ?? randomUUID7();
   const prompt = store.redactor().text(input.prompt);
   const remoteSession = `agent-recall:${digest2(JSON.stringify([session, store.config.graph ?? ""]))}`;
@@ -35339,27 +35687,50 @@ async function recallReply(store, input, fetcher, projectFile, captureError, tur
     }, fetcher, RECALL_TIMEOUT_MS);
     if (!result || !Array.isArray(result.candidate_lines) || !Array.isArray(result.candidates)) throw new InvalidRecallResponse();
     const { lines, offered } = buildRecallBlock(result);
-    const open3 = await captureLock(store.home, () => store.transaction(() => {
-      const current = currentTurn(store, session) === receipt;
-      store.db.prepare("INSERT INTO receipts(id,session,context,offered,state) VALUES (?,?,?,?,?)").run(receipt, session, prompt.slice(0, 4e3), JSON.stringify(offered), current ? "open" : "unknown");
-      store.set(`recallSession:${receipt}`, remoteSession);
-      return current;
-    }), { waitMs: RECEIPT_LOCK_WAIT_MS });
     recordRecall(store);
-    if (open3) turn.receipt = receipt;
     const context = `${USAGE_GUIDANCE}
 Receipt: ${receipt}
 ${lines.length ? lines.join("\n") : "No memories were offered on this turn."}`;
+    if (grok) {
+      store.transaction(() => {
+        store.db.prepare("INSERT INTO receipts(id,session,context,offered) VALUES (?,?,?,?)").run(receipt, session, prompt.slice(0, 4e3), JSON.stringify(offered));
+        store.set(`recallSession:${receipt}`, remoteSession);
+      });
+      if (!holdRecall(scope, session, input, withHeldBoard(context, board, true), void 0, receipt)) {
+        store.transaction(() => {
+          store.db.prepare("DELETE FROM receipts WHERE id=?").run(receipt);
+          store.db.prepare("DELETE FROM settings WHERE key=?").run(`recallSession:${receipt}`);
+        });
+        return captureError ? { systemMessage: captureError } : {};
+      }
+      turn.receipt = receipt;
+    } else {
+      const open3 = await captureLock(store.home, () => store.transaction(() => {
+        const current = currentTurn(store, session) === receipt;
+        store.db.prepare("INSERT INTO receipts(id,session,context,offered,state) VALUES (?,?,?,?,?)").run(receipt, session, prompt.slice(0, 4e3), JSON.stringify(offered), current ? "open" : "unknown");
+        store.set(`recallSession:${receipt}`, remoteSession);
+        return current;
+      }), { waitMs: RECEIPT_LOCK_WAIT_MS });
+      if (open3) turn.receipt = receipt;
+    }
     return { ...captureError ? { systemMessage: captureError } : {}, hookSpecificOutput: { hookEventName: event, additionalContext: context } };
   } catch (error51) {
     recordRecall(store, error51 ?? new Error());
-    const messages = [captureError];
-    if (readSettings(store.home, projectFile).notifications.recall_errors) {
-      messages.push("Loom recall is unavailable on this turn. No memory-use feedback was inferred. Check memory_status for details.");
-    }
-    const systemMessage = messages.filter(Boolean).join("\n");
-    return systemMessage ? { systemMessage } : {};
+    const failure = classifyRecallError(error51 ?? new Error());
+    const recallMessage = failure.kind === "timeout" ? RECALL_TIMEOUT_MESSAGE : readSettings(store.home, projectFile).notifications.recall_errors ? "Loom recall is unavailable on this turn. No memory-use feedback was inferred. Check memory_status for details." : void 0;
+    const systemMessage = [captureError, recallMessage].filter(Boolean).join("\n");
+    const note = recallFailureNote(failure);
+    if (grok) holdRecall(scope, session, input, withHeldBoard(note, board, false), recallMessage);
+    return { ...systemMessage ? { systemMessage } : {}, hookSpecificOutput: { hookEventName: event, additionalContext: note } };
   }
+}
+function hookBoard(store, input, receipt) {
+  if (isGrokHook(input)) {
+    const event = String(input.hook_event_name ?? "");
+    if (event === "Stop") return void 0;
+    if (event === "UserPromptSubmit" && currentTurn(store, String(input.session_id ?? "")) !== receipt) return void 0;
+  }
+  return boardHook(store.home, input, receipt);
 }
 function startFinalDrain(cliPath) {
   const child = spawn(process.execPath, [cliPath, "flush"], { detached: true, stdio: "ignore", env: process.env });
@@ -35534,7 +35905,7 @@ var REASONS = {
 var MAYBE_SAVED = "The save may still complete on the server. Do not save it again now: search for it in a few minutes, and save again only if it is still missing.";
 var NOT_SAVED = "Nothing was sent, so nothing was saved; retry the save later.";
 var READ_RETRY = "Retry later; memory_status shows whether recall is failing too.";
-function memoryFailureMessage(error51, write = false, sent = true) {
+function memoryFailureMessage(error51, write2 = false, sent = true) {
   let message2;
   let delivered = sent;
   if (error51 instanceof ToolDeadlineError) {
@@ -35553,7 +35924,7 @@ function memoryFailureMessage(error51, write = false, sent = true) {
     message2 = `The Loom memory service returned an error (HTTP ${error51.status}).`;
   }
   if (!message2) return void 0;
-  if (!write) return `${message2} ${READ_RETRY}`;
+  if (!write2) return `${message2} ${READ_RETRY}`;
   return `${message2} ${delivered ? MAYBE_SAVED : NOT_SAVED}`;
 }
 
@@ -35696,11 +36067,11 @@ var RoutingError = class extends Error {
   detail;
   name = "RoutingError";
 };
-function caughtUp(store, source, read) {
+function caughtUp(store, source, read2) {
   Object.assign(source, store.db.prepare("SELECT * FROM sources WHERE id=?").get(source.id));
   if (!source.path || !existsSync3(source.path) || source.offset === statSync6(source.path).size) return true;
   if (source.error !== "Catching up with transcript.") throw new Error("Complete or repair the current transcript before switching; its cursor is retained.");
-  if (read >= 99) throw new Error("Transcript is still catching up. What was read so far is kept, so retrying the graph switch continues from there.");
+  if (read2 >= 99) throw new Error("Transcript is still catching up. What was read so far is kept, so retrying the graph switch continues from there.");
   return false;
 }
 function ambiguity(project, graphs2) {
@@ -35838,19 +36209,19 @@ var Routing = class {
   }) {
     const base = await this.base(waiting);
     for (const row of base.db.prepare("SELECT value FROM graph_switches").all()) {
-      const change = JSON.parse(row.value);
-      const old = await this.opening({ ...base.config, graph: change.from ?? void 0 }, waiting);
-      const next = await this.opening({ ...base.config, graph: change.graph ?? void 0 }, waiting);
-      if (change.phase === "prepared") {
+      const change2 = JSON.parse(row.value);
+      const old = await this.opening({ ...base.config, graph: change2.from ?? void 0 }, waiting);
+      const next = await this.opening({ ...base.config, graph: change2.graph ?? void 0 }, waiting);
+      if (change2.phase === "prepared") {
         await old.writeTransaction(() => {
-          for (const source of change.sources) {
+          for (const source of change2.sources) {
             old.db.prepare("UPDATE sources SET sealed=1,ended=1,error=NULL,path='' WHERE id=?").run(source.id);
             old.db.prepare("UPDATE segments SET closed=1 WHERE source=?").run(source.id);
           }
         }, waiting);
         await next.writeTransaction(() => {
-          if (next.get(`switch:${change.id}`, false)) return;
-          for (const source of change.sources) {
+          if (next.get(`switch:${change2.id}`, false)) return;
+          for (const source of change2.sources) {
             const segment = `agent:${randomUUID8()}`;
             next.db.prepare("INSERT INTO segments(id,source) VALUES (?,?)").run(segment, source.id);
             next.db.prepare(`INSERT INTO sources(id,session,path,offset,identity,tail_hash,segment,last_seen,ended,error,sealed,client_context,session_identity)
@@ -35859,19 +36230,19 @@ var Routing = class {
 						 client_context=COALESCE(excluded.client_context,sources.client_context),
 						 session_identity=COALESCE(excluded.session_identity,sources.session_identity)`).run(source.id, source.session, source.path, source.offset, source.identity, source.tail_hash, segment, Date.now(), source.client_context ?? null, source.session_identity ?? null);
           }
-          next.set(`switch:${change.id}`, true);
+          next.set(`switch:${change2.id}`, true);
         }, waiting);
-        writeProjectGraph(change.file, change.graph);
+        writeProjectGraph(change2.file, change2.graph);
         await base.writeTransaction(() => {
-          base.db.prepare("INSERT OR REPLACE INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(change.session, change.cwd, change.file, change.graph);
-          change.phase = "applied";
-          base.db.prepare("UPDATE graph_switches SET value=? WHERE session=?").run(JSON.stringify(change), change.session);
+          base.db.prepare("INSERT OR REPLACE INTO project_sessions(session,cwd,file,graph) VALUES (?,?,?,?)").run(change2.session, change2.cwd, change2.file, change2.graph);
+          change2.phase = "applied";
+          base.db.prepare("UPDATE graph_switches SET value=? WHERE session=?").run(JSON.stringify(change2), change2.session);
         }, waiting);
       }
       await next.writeTransaction(() => {
-        for (const source of change.sources) next.db.prepare("UPDATE sources SET sealed=0 WHERE id=?").run(source.id);
+        for (const source of change2.sources) next.db.prepare("UPDATE sources SET sealed=0 WHERE id=?").run(source.id);
       }, waiting);
-      await base.writeTransaction(() => base.db.prepare("DELETE FROM graph_switches WHERE session=?").run(change.session), waiting);
+      await base.writeTransaction(() => base.db.prepare("DELETE FROM graph_switches WHERE session=?").run(change2.session), waiting);
     }
   }
   /** `proceed` throws once the caller's answer has gone out (a tool deadline). It is
@@ -35945,9 +36316,9 @@ var Routing = class {
       await base.writeTransaction(() => {
         const accepted = unchanged() || bound;
         if (!accepted) bind(base, binding);
-        const change = { id: randomUUID8(), session, from: binding.graph, graph, file: file2, cwd: binding.cwd, sources, phase: "prepared" };
-        for (const destination of [change.from, graph]) base.db.prepare("INSERT OR IGNORE INTO project_graphs VALUES (?)").run(destination ?? "");
-        base.db.prepare("INSERT INTO graph_switches VALUES (?,?)").run(session, JSON.stringify(change));
+        const change2 = { id: randomUUID8(), session, from: binding.graph, graph, file: file2, cwd: binding.cwd, sources, phase: "prepared" };
+        for (const destination of [change2.from, graph]) base.db.prepare("INSERT OR IGNORE INTO project_graphs VALUES (?)").run(destination ?? "");
+        base.db.prepare("INSERT INTO graph_switches VALUES (?,?)").run(session, JSON.stringify(change2));
       }, proceed);
       await this.recover(proceed);
       return { switched: true, graph: graph ?? "personal", file: file2, effective: "subsequent_capture", feedback: "existing_receipts_keep_original_graph" };
@@ -43934,13 +44305,13 @@ async function transcript(store, session) {
     const size = (await file2.stat()).size;
     const start = Math.max(0, size - MAX_TRANSCRIPT_BYTES);
     const buffer = Buffer.alloc(Math.min(size, MAX_TRANSCRIPT_BYTES));
-    let read = 0;
-    while (read < buffer.length) {
-      const result = await file2.read(buffer, read, buffer.length - read, start + read);
+    let read2 = 0;
+    while (read2 < buffer.length) {
+      const result = await file2.read(buffer, read2, buffer.length - read2, start + read2);
       if (!result.bytesRead) break;
-      read += result.bytesRead;
+      read2 += result.bytesRead;
     }
-    const bytes = buffer.subarray(0, read);
+    const bytes = buffer.subarray(0, read2);
     const first = start ? bytes.indexOf(10) + 1 : 0;
     const last = bytes.lastIndexOf(10);
     const lines = (last >= first && (!start || first) ? bytes.subarray(first, last).toString("utf8") : "").split("\n").filter(Boolean);
@@ -43966,7 +44337,7 @@ async function transcript(store, session) {
       lines: kept.length,
       bytes: used,
       redactions,
-      truncated: start > 0 || last !== read - 1 || read !== size || kept.length !== lines.length
+      truncated: start > 0 || last !== read2 - 1 || read2 !== size || kept.length !== lines.length
     };
   } finally {
     await file2.close();
@@ -44284,7 +44655,7 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
     }
   };
   const json2 = (value2) => ({ content: [{ type: "text", text: JSON.stringify(value2) }] });
-  const run = async (fn, scope = {}, write = false) => {
+  const run = async (fn, scope = {}, write2 = false) => {
     const controller = new AbortController();
     const httpMs = deadlineMs - httpMarginMs(deadlineMs);
     const call = {
@@ -44316,7 +44687,7 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
           error51 = late2;
         }
       }
-      const failure = memoryFailureMessage(error51, write, call.sent);
+      const failure = memoryFailureMessage(error51, write2, call.sent);
       if (failure) return { ...json2({ error: failure }), isError: true };
       return { ...json2({ error: error51 instanceof Error && !["ZodError", "SyntaxError"].includes(error51.name) ? error51.message : "Invalid Loom configuration or response." }), isError: true };
     } finally {
@@ -46334,25 +46705,27 @@ async function main() {
   try {
     if (input) {
       const event = String(input.hook_event_name ?? "");
-      const { store, project, captureError, board, receipt } = await captureLock(dataHome(), async () => {
+      const { store, project, captureError, board, receipt, scope } = await captureLock(dataHome(), async () => {
         await runtime.routing.recover();
         const selected = await runtime.routing.select({
           session: typeof input.session_id === "string" ? input.session_id : void 0,
           cwd: typeof input.cwd === "string" ? input.cwd : void 0
         });
         const session = String(input.session_id ?? "");
-        if (event === "UserPromptSubmit" || endsTurn(input)) {
+        const grok = isGrokHook(input);
+        if (!grok && (event === "UserPromptSubmit" || endsTurn(input))) {
           for (const prior of await runtime.routing.all()) {
             prior.db.prepare("UPDATE receipts SET state=CASE WHEN ? THEN 'aborted' WHEN picked IS NULL OR ? THEN 'unknown' ELSE 'ready' END WHERE session=? AND state='open'").run(event === "Interrupt" ? 1 : 0, event === "UserPromptSubmit" ? 1 : 0, session);
             setTurn(prior, session, void 0);
           }
         }
+        const scope2 = grok ? { home: await runtime.routing.base(), stores: await runtime.routing.all() } : void 0;
         const receipt2 = randomUUID10();
-        const captureError2 = captureHook(selected.store, input, receipt2);
-        const board2 = boardHook(selected.store.home, input, receipt2);
-        return { ...selected, captureError: captureError2, board: board2, receipt: receipt2 };
+        const captureError2 = captureHook(selected.store, input, receipt2, scope2);
+        const board2 = hookBoard(selected.store, input, receipt2);
+        return { ...selected, captureError: captureError2, board: board2, receipt: receipt2, scope: scope2 };
       }, { waitMs: hookLockWaitMs(event) });
-      let output = await recallHook(store, input, fetch, project?.file, captureError, board, receipt);
+      let output = await recallHook(store, input, fetch, project?.file, captureError, board, receipt, scope);
       if (event === "SessionStart") {
         const orientation = sessionOrientation(store, project, readSettings(dataHome(), project?.file));
         const systemMessage = [output.systemMessage, orientation.systemMessage].filter(Boolean).join("\n");
