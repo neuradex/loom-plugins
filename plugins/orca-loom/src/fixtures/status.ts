@@ -14,6 +14,7 @@ export const SIGNED_OUT: LoomStatus = {
   graphMode: 'env',
   graphs: null,
   graphsError: null,
+  devCli: false,
   queue: { events: null, allEvents: null, lastUpload: null, lastUploadAny: null }
 }
 

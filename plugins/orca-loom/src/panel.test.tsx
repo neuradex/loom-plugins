@@ -1,9 +1,10 @@
-import { afterEach, assert, mockHost, mount, mountWorker, test, type TestPanel, type TestWorker } from 'orca/testing'
+import type { PluginRequests } from 'orca'
+import { afterEach, assert, hostError, mockHost, mount, mountWorker, test, type TestPanel, type TestWorker } from 'orca/testing'
 import { realpathSync } from 'node:fs'
 import { fakeLoom, makeHome } from './fixtures/home.ts'
 import { EXPIRED, REMOTE, SIGNED_IN, SIGNED_OUT } from './fixtures/status.ts'
 import * as panel from './panel.tsx'
-import { PERSONAL } from './panel.tsx'
+import { CONFIG_HELP, PERSONAL, REJECTED_HELP } from './panel.tsx'
 import * as main from './worker.ts'
 
 let view: TestPanel | undefined
@@ -21,15 +22,122 @@ afterEach(async () => {
 /** Whether `text` is drawn anywhere, KeyValue values and Callout titles included. */
 const shows = (v: TestPanel, text: string) => JSON.stringify(v.tree()).includes(JSON.stringify(text))
 
-test('signed out: offers the login page, opened only by a press', async () => {
-  const host = mockHost({ requests: { 'loom.status': () => SIGNED_OUT } })
+const LINK = 'http://127.0.0.1:47123/login/FAKE-LOGIN-KEY-0123456789abcdefghijklmnop'
+/** A worker stand-in for sign-in: posts a fresh key to the panel when asked for one, and answers
+ * loom.loginLink with `answer` only for the key it posted last. */
+type LinkAnswer = PluginRequests['loom.loginLink']['output']
+function signInHost(status: () => LoomStatus, answer: () => LinkAnswer, asked: string[] = [], results?: Record<string, unknown>) {
+  let key = 0
+  const host = mockHost({
+    results,
+    requests: {
+      'loom.status': status,
+      'loom.loginKey': () => {
+        asked.push('key')
+        key++
+        return { ok: true }
+      },
+      'loom.loginLink': (input: { key: string }): LinkAnswer => {
+        asked.push(`link:${input?.key}`)
+        return input?.key === `key-${key}` ? answer() : { kind: 'error', message: 'Press Log in again.' }
+      }
+    }
+  })
+  /** As the worker does: posts the key it made last to the panel. */
+  const deliver = async () => view!.post('loom.loginKey', { key: `key-${key}` })
+  return Object.assign(host, { deliver })
+}
+
+test('signed out: Log in opens loom-memory’s login link, only on a press, with the key the worker posted, and never draws it', async () => {
+  const asked: string[] = []
+  const host = signInHost(() => SIGNED_OUT, () => ({ kind: 'link', url: LINK }), asked)
   view = await mount(panel, { host })
+  await view.settled()
+  await host.deliver()
   assert.ok(shows(view, 'Not signed in'))
+  // Nothing asks for the link before the press.
+  assert.ok(!asked.some((a) => a.startsWith('link')), JSON.stringify(asked))
   assert.equal(host.callsOf('shell.openExternal').length, 0)
   await view.press({ role: 'button', text: 'Log in' })
-  assert.deepEqual(host.callsOf('shell.openExternal'), [{ url: 'https://withloom.ai/login' }])
+  assert.deepEqual(host.callsOf('shell.openExternal'), [{ url: LINK }])
+  assert.ok(asked.includes('link:key-1'), JSON.stringify(asked))
+  assert.ok(shows(view, 'Finish signing in in the browser. This panel shows Signed in by itself when it is done.'))
+  assert.ok(!JSON.stringify(view.tree()).includes('FAKE-LOGIN-KEY'), 'the login link was drawn')
+  assert.ok(!JSON.stringify(view.persisted).includes('key-1'), 'the press key was persisted')
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
+  // A second press uses a new key.
+  await host.deliver()
+  await view.press({ role: 'button', text: 'Log in' })
+  assert.equal(host.callsOf('shell.openExternal').length, 2)
+})
+
+test('Log in says why when loom-memory cannot sign in, and opens nothing', async () => {
+  const message = 'This loom-memory cannot sign in from Orca. Update the loom-memory plugin to 0.4.6 or later.'
+  const host = signInHost(() => SIGNED_OUT, () => ({ kind: 'error', message }))
+  view = await mount(panel, { host })
+  await view.settled()
+  await host.deliver()
+  await view.press({ role: 'button', text: 'Log in' })
+  assert.equal(host.callsOf('shell.openExternal').length, 0)
+  assert.ok(shows(view, message))
+})
+
+test('when the browser could not be opened in time, Log in asks for another press', async () => {
+  const host = signInHost(() => SIGNED_OUT, () => ({ kind: 'link', url: LINK }), [], {
+    'shell.openExternal': () => {
+      throw hostError('not_permitted', 'Needs a click or key press')
+    }
+  })
+  view = await mount(panel, { host })
+  await view.settled()
+  await host.deliver()
+  await view.press({ role: 'button', text: 'Log in' })
+  assert.ok(shows(view, 'The sign-in is ready. Press Log in again to open it.'))
+})
+
+test('Log in when loom-memory turns out to be signed in already reads the status again', async () => {
+  let reads = 0
+  const host = signInHost(() => (reads++ === 0 ? SIGNED_OUT : SIGNED_IN), () => ({ kind: 'connected' }))
+  view = await mount(panel, { host })
+  await view.settled()
+  await host.deliver()
+  await view.press({ role: 'button', text: 'Log in' })
+  assert.equal(host.callsOf('shell.openExternal').length, 0)
+  assert.ok(shows(view, 'Signed in'))
+})
+
+test('a development loom-memory (LOOM_MEMORY_CLI) is labelled next to Log in', async () => {
+  const host = signInHost(() => ({ ...SIGNED_OUT, devCli: true }), () => ({ kind: 'link', url: LINK }))
+  view = await mount(panel, { host })
+  assert.ok(JSON.stringify(view.tree()).includes('LOOM_MEMORY_CLI'))
+  view = await mount(panel, { host: signInHost(() => SIGNED_OUT, () => ({ kind: 'link', url: LINK })) })
+  assert.ok(!JSON.stringify(view.tree()).includes('LOOM_MEMORY_CLI'))
+})
+
+test('a sign-in Loom refused offers no Log in that could not work, and says what repairs it', async () => {
+  const host = signInHost(() => ({ ...SIGNED_IN, connection: 'rejected', graphs: null }), () => ({ kind: 'link', url: LINK }))
+  view = await mount(panel, { host })
+  await view.settled()
+  assert.equal(view.find({ role: 'button', text: 'Log in' }), null)
+  assert.ok(shows(view, REJECTED_HELP))
+})
+
+test('an unreadable config.json offers no Log in, and says what repairs it', async () => {
+  const host = signInHost(() => ({ ...SIGNED_OUT, connection: 'config_error' }), () => ({ kind: 'link', url: LINK }))
+  view = await mount(panel, { host })
+  await view.settled()
+  assert.equal(view.find({ role: 'button', text: 'Log in' }), null)
+  assert.ok(shows(view, CONFIG_HELP))
+})
+
+test('a sign-in loom-memory marked for renewal offers Log in, which opens the link', async () => {
+  const host = signInHost(() => ({ ...SIGNED_IN, connection: 'reconnect_needed', graphs: null }), () => ({ kind: 'link', url: LINK }))
+  view = await mount(panel, { host })
+  await view.settled()
+  await host.deliver()
+  await view.press({ role: 'button', text: 'Log in' })
+  assert.deepEqual(host.callsOf('shell.openExternal'), [{ url: LINK }])
 })
 
 test('expired: says so even though graphs were listed before, and offers no login', async () => {

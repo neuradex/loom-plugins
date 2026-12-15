@@ -1,8 +1,10 @@
 // A throwaway loom-memory home and workspace for tests: never the real ~/.loom.
 // Queue directories are named with loom.ts's accountKey; tests/orca-loom-parity.test.ts (root
 // CI) checks that it equals loom-memory's own accountKey, so these fixtures cannot drift alone.
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { accountKey, readEnrollment } from '../loom.ts'
@@ -92,4 +94,97 @@ export function fakeLoom(seen: Seen = { calls: [] }, answer?: { text?: string; r
       headers: { 'content-type': 'application/json' }
     })
   }) as typeof fetch
+}
+
+/** A fake login key, of the shape loom-memory's keys have (a fake secret). */
+export const fakeKey = (tag = 'A') => `FAKE-LOGIN-KEY-${tag}-0123456789abcdefghijklmnop`.slice(0, 48)
+
+export type FakeListener = {
+  port: number
+  key: string
+  url: string
+  /** What loom-memory writes to login.json for this listener. */
+  login: Record<string, unknown>
+  /** Writes that login.json into `home`. */
+  publish(home: string): void
+  /** How many /status?touch=1 it answered. */
+  touches(): number
+  close(): Promise<void>
+}
+
+/** A stand-in for loom-memory's login listener (in this test process): a loopback server that
+ * answers /status as loom-memory's does. */
+export async function fakeListener(options: { tag?: string; acceptsUntil?: number; expiresAt?: number; id?: string; answerId?: string; delayMs?: number } = {}): Promise<FakeListener> {
+  const id = options.id ?? `listener-${options.tag ?? 'A'}-0123456789abcdef`
+  const key = fakeKey(options.tag)
+  const expiresAt = options.expiresAt ?? Date.now() + 30 * 60_000
+  let touched = 0
+  const server = createServer((request, response) => {
+    if (request.url?.startsWith('/status')) {
+      if (request.url.includes('touch=1')) touched++
+      if (options.delayMs) {
+        setTimeout(() => {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ id: options.answerId ?? id, expiresAt, acceptsUntil: options.acceptsUntil ?? Date.now() + 100 * 60_000 }))
+        }, options.delayMs)
+        return
+      }
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ id: options.answerId ?? id, expiresAt, acceptsUntil: options.acceptsUntil ?? Date.now() + 100 * 60_000 }))
+      return
+    }
+    response.writeHead(404).end()
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+  const login = { pid: process.pid, port, id, key, cliKey: fakeKey('CLI'), expiresAt }
+  return {
+    port,
+    key,
+    url: `http://127.0.0.1:${port}/login/${key}`,
+    login,
+    publish: (home) => writeFileSync(join(home, 'login.json'), JSON.stringify(login)),
+    touches: () => touched,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+}
+
+/** A stand-in for loom-memory's `cli.js`, run as `node <cli> login`. `body` is CommonJS run for
+ * that command; `runs` has one entry per run: its arguments, the LOOM_MEMORY_HOME it was given,
+ * the names of the environment variables it saw, and its pid. */
+export function fakeCli(body: string): { cli: string; runs: () => { args: string[]; home: string | undefined; api: string | null; env: string[]; pid: number }[] } {
+  const dir = mkdtempSync(join(tmpdir(), 'loom-orca-cli-'))
+  const cli = join(dir, 'cli.js')
+  const log = join(dir, 'runs.log')
+  writeFileSync(
+    cli,
+    `const fs = require('node:fs');\nfs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.slice(2), home: process.env.LOOM_MEMORY_HOME, api: process.env.LOOM_MEMORY_API_URL ?? null, env: Object.keys(process.env).sort(), pid: process.pid }) + '\\n');\n${body}\n`
+  )
+  return {
+    cli,
+    runs: () => {
+      try {
+        return readFileSync(log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
+      } catch {
+        return []
+      }
+    }
+  }
+}
+
+/** What loom-memory 0.4.6's `login` prints first, then a long wait (as if asking Loom for the
+ * direct link). With `login`, it first writes that login.json, as its new listener does. */
+export function printsLink(url: string, login?: Record<string, unknown>): string {
+  const publish = login ? `fs.writeFileSync(require('node:path').join(process.env.LOOM_MEMORY_HOME, 'login.json'), ${JSON.stringify(JSON.stringify(login))});` : ''
+  return `${publish} console.log(['Sign in to Loom with a browser on this machine:', '  ${url}', '', 'Browser on another machine? Either forward the port and open the link above there:', '  ssh -L 1:127.0.0.1:1 <this host>'].join('\\n')); setTimeout(() => {}, 30000);`
+}
+
+/** Whether a process is still running. */
+export function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
 }

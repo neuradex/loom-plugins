@@ -11,7 +11,8 @@ declare global {
     /** loom-memory's data folder (LOOM_MEMORY_HOME or ~/.loom/agent-memory). */
     home: string
     /** `expired`: the access token ran out; loom-memory renews it the next time an agent uses
-     * Loom. `rejected`: Loom refused the saved sign-in (sign in again). */
+     * Loom. `rejected`: Loom refused a sign-in that looks valid here; loom-memory renews it, or
+     * marks it for a new sign-in (`reconnect_needed`), the next time an agent uses Loom. */
     connection: 'connected' | 'expired' | 'rejected' | 'not_connected' | 'reconnect_needed' | 'config_error'
     /** The personal graph's name from list_graphs (the account e-mail), when safe to show. */
     accountName: string | null
@@ -42,6 +43,9 @@ declare global {
     graphs: { slug: string | null; label: string; isOrgDefault: boolean }[] | null
     /** Why `graphs` is missing: a fixed sentence, never server text. */
     graphsError: string | null
+    /** LOOM_MEMORY_CLI is set: Log in runs that development loom-memory, not the one Claude Code
+     * enabled. The panel says so. */
+    devCli: boolean
     /** `lastUpload`: this workspace's graph; `lastUploadAny`: the newest across this account's
      * graphs. null = none recorded, or not read (then `error` says why, or the graph is unknown). */
     queue: { events: number | null; allEvents: number | null; lastUpload: number | null; lastUploadAny: number | null; error?: string }
@@ -61,9 +65,17 @@ declare module 'orca' {
       input: { workspaceId: string; graph: string | null; clear?: boolean; named?: boolean }
       output: { applied: 'none' | 'env'; message: string; status: LoomStatus }
     }
+    /** Has the worker post a fresh one-use key to this panel only ('loom.loginKey'). */
+    'loom.loginKey': { input: Record<string, never> | undefined; output: { ok: true } }
+    /** A press on Log in, with the key last posted to this panel: loom-memory's loopback login
+     * link (http://127.0.0.1:<port>/login/<key>) for the panel to open at once and forget. It
+     * holds a secret key: never shown, stored or logged. Without the key, an error. */
+    'loom.loginLink': { input: { key: string }; output: { kind: 'link'; url: string } | { kind: 'connected' } | { kind: 'error'; message: string } }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel whenever the worker reads a new status. */
     'loom.status': LoomStatus
+    /** To one panel: the key its next loom.loginLink must carry. Never stored. */
+    'loom.loginKey': { key: string }
   }
 }

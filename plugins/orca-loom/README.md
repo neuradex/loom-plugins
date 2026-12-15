@@ -20,8 +20,41 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
 - **Last upload, any graph** is the newest upload across the graphs loom-memory drains for
   this account, the same whichever workspace is shown, and "unknown" if any of those stores
   could not be read.
-  A **Log in** button opens `https://withloom.ai/login`, only when pressed. The URL is fixed
-  in the panel: the worker sends the panel no URL from settings or config.
+- **Log in** signs loom-memory itself in (loom-memory 0.4.6 or later). Nothing runs before the
+  press. A press asks the worker for the link of loom-memory's loopback login listener
+  (`http://127.0.0.1:<port>/login/<key>`) and opens it with `shell.openExternal`; in the browser,
+  loom-memory's listener sends the person to Loom and saves the sign-in to `config.json`.
+  - The link is read at each press from the `login.json` loom-memory keeps in its data folder,
+    and handed out only while that listener answers its own `/status` with the same id and still
+    takes a new sign-in. Nothing is cached, so a link never outlives its listener, and a listener
+    another session started in its place is the one used.
+  - Only when no listener is running does the press run loom-memory's `cli.js login` (one at a
+    time) to start one, with a minimal environment (`PATH`, `HOME` and the like,
+    `ELECTRON_RUN_AS_NODE=1`, `LOOM_MEMORY_HOME` with symlinks resolved, and
+    and `LOOM_MEMORY_API_URL` exactly as Orca has it, empty included, or not at all when unset;
+    loom-memory alone decides which issuer applies and whether the value is valid). The command is
+    stopped once its link line is read (SIGTERM, then SIGKILL after 2 seconds), and on
+    deactivate. If starting it took longer than Orca allows after a press, the panel asks for
+    another press, which finds the listener running.
+  - `cli.js` is the loom-memory Claude Code has enabled for this user (exactly one
+    `loom-memory@<marketplace>` set to true in `enabledPlugins` of its `settings.json`, under
+    `CLAUDE_CONFIG_DIR` or `~/.claude`), at that name's user-scope install in
+    `installed_plugins.json`, and only when its `dist/cli.js`, symlinks resolved, is inside
+    Claude Code's `plugins/cache`. `LOOM_MEMORY_CLI` (an absolute path) overrides that for
+    development, and the panel says so next to Log in. With two user-scope install records for
+    the enabled name, none is run.
+  - The worker hands the link only to a request carrying the one-use key it posted to that panel,
+    so a request with no panel open (`orca plugin dev request`) never gets it. The link holds a
+    secret key: it is never drawn, posted, stored or logged.
+  - The worker sees the sign-in through the folder watcher plus a check every 2 seconds for up to
+    15 minutes after the press, and posts a signed-in status, so the panel shows **Signed in** by
+    itself.
+  - Log in is offered only when signed out or when loom-memory marked the sign-in for renewal
+    (`reconnect_needed`, which its login signs in again for). While Loom refuses a sign-in that
+    looks valid here (`rejected`), loom-memory 0.4.6 still counts it as signed in and would not
+    start a new one, so the panel shows no Log in and says what repairs it: loom-memory renews the
+    token, or marks the sign-in for renewal, the next time an agent uses Loom, and the panel
+    follows by itself. An unreadable `config.json` (`config_error`) shows no Log in either.
 - **Status bar** item `Loom: <graph> ✓/✗`; pressing it toggles the right sidebar.
 - **Worker** (`src/worker.ts`, `src/loom.ts`): reads `LOOM_MEMORY_HOME` or
   `~/.loom/agent-memory` (`config.json`, and this account's `accounts/*/capture.sqlite`
