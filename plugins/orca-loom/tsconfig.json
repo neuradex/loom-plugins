@@ -1,0 +1,19 @@
+{
+  "//": "The options `orca plugin types` writes to .orca/types/tsconfig.json (Orca 1.4.302), inlined so tools that read this file work before .orca exists (CI's vitest).",
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "jsxImportSource": "orca",
+    "lib": ["ES2022", "DOM"],
+    "preserveSymlinks": true,
+    "typeRoots": ["./.orca/types", "../../node_modules/@types"],
+    "types": ["orca", "orca-host", "orca-frame", "orca-worker", "orca-services", "orca-testing", "node"]
+  },
+  "include": ["src"]
+}

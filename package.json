@@ -7,7 +7,7 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "build": "node scripts/build-memory-plugin.mjs",
+    "build": "node scripts/build-memory-plugin.mjs && node scripts/build-orca-loom-vendor.mjs",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "validate": "node scripts/validate.mjs",

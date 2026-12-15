@@ -1,0 +1,69 @@
+// The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
+// Nothing here carries a credential, a full API URL or raw text from Loom's answers.
+export {}
+
+declare global {
+  /** What the panel and the status bar show. */
+  interface LoomStatus {
+    /** Rises with every status the worker starts; the panel keeps only the newest. */
+    seq: number
+    checkedAt: number
+    /** loom-memory's data folder (LOOM_MEMORY_HOME or ~/.loom/agent-memory). */
+    home: string
+    /** `expired`: the access token ran out; loom-memory renews it the next time an agent uses
+     * Loom. `rejected`: Loom refused the saved sign-in (sign in again). */
+    connection: 'connected' | 'expired' | 'rejected' | 'not_connected' | 'reconnect_needed' | 'config_error'
+    /** The personal graph's name from list_graphs (the account e-mail), when safe to show. */
+    accountName: string | null
+    userId: string | null
+    /** Origin of the API URL loom-memory uses; null when config.json has none it accepts. */
+    apiOrigin: string | null
+    workspace: {
+      /** The id `workspace.list` gives (what `pick` storage is keyed by). */
+      id: string
+      name: string
+      path: string | null
+      hostId: string | null
+      /** False when the workspace is on another host (SSH, WSL, runtime:) or not listed. */
+      local: boolean
+      /** Whether workspace.list returned this id; a pick is kept only for a listed one. */
+      listed: boolean
+    } | null
+    /** Nearest .loom.yml at or above the workspace, as loom-memory finds it. Shown only; the
+     * plugin never writes it. */
+    loomYml: { file: string | null; graph: string | null; error?: string } | null
+    /** Where new sessions in this workspace capture, when it can be known from here. */
+    destination:
+      | { known: true; graph: string | null; source: 'loom-yml' | 'installation' }
+      | { known: false; reason: string }
+    /** The graph picked in this panel for this workspace (null graph = personal memory). */
+    picked: { graph: string | null } | null
+    graphMode: 'off' | 'env'
+    graphs: { slug: string | null; label: string; isOrgDefault: boolean }[] | null
+    /** Why `graphs` is missing: a fixed sentence, never server text. */
+    graphsError: string | null
+    /** `lastUpload`: this workspace's graph; `lastUploadAny`: the newest across this account's
+     * graphs. null = none recorded, or not read (then `error` says why, or the graph is unknown). */
+    queue: { events: number | null; allEvents: number | null; lastUpload: number | null; lastUploadAny: number | null; error?: string }
+  }
+}
+
+declare module 'orca' {
+  interface PluginRequests {
+    /** Reads loom-memory's state; `refresh` asks Loom for the graph list again. `workspaceId`
+     * (dev requests; the panel never sends it) reads that workspace instead of the focused one,
+     * without posting to the panel or the status bar. */
+    'loom.status': { input: { refresh?: boolean; workspaceId?: string }; output: LoomStatus }
+    /** Picks a graph (null = personal memory) for the workspace the panel showed; refused when
+     * focus has moved since. `clear` forgets the pick. `named` (dev requests; the panel never
+     * sends it) picks for the workspace `workspaceId` names, focused or not, if Orca lists it. */
+    'loom.pickGraph': {
+      input: { workspaceId: string; graph: string | null; clear?: boolean; named?: boolean }
+      output: { applied: 'none' | 'env'; message: string; status: LoomStatus }
+    }
+  }
+  interface PluginPanelEvents {
+    /** Posted to every open panel whenever the worker reads a new status. */
+    'loom.status': LoomStatus
+  }
+}
