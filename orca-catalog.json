@@ -10,7 +10,7 @@
       "source": {
         "kind": "git",
         "url": "https://github.com/neuradex/loom-plugins.git",
-        "ref": "laptise/orca-loom-1.0.0",
+        "ref": "main",
         "path": "plugins/orca-loom"
       },
       "releases": [
