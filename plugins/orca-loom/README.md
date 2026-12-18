@@ -136,10 +136,22 @@ directory and not `plugins/loom-memory`. The release is the commit named in the 
 no `vX.Y.Z` tag for it, so the repository's newest version tag (loom-memory's) stays as it is.
 
 `source.ref` is this release branch, `laptise/orca-loom-1.0.0`, because the pinned commit is on
-that branch and not yet on `main`.
+that branch and not yet on `main`. `catalog add --ref` chooses the branch whose tip holds
+`orca-catalog.json`. Changing `source.ref` does not change that. `source.ref` is the branch Orca
+fetches when it checks out the pinned commit.
+
+Until this commit is on `main`:
 
 ```sh
 orca plugin catalog add neuradex/loom-plugins --ref laptise/orca-loom-1.0.0
+orca plugin install neuradex.loom-orca
+```
+
+After this is merged, change `source.ref` to `main` before deleting `laptise/orca-loom-1.0.0`.
+Adding the catalog is then:
+
+```sh
+orca plugin catalog add neuradex/loom-plugins
 orca plugin install neuradex.loom-orca
 ```
 
