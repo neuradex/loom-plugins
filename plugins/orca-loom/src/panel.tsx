@@ -83,6 +83,8 @@ const canSignIn = (s: LoomStatus) => s.connection === 'not_connected' || s.conne
 export const REJECTED_HELP =
   'Loom refused the saved sign-in. loom-memory renews it, or asks for a new sign-in, the next time an agent uses Loom (start any agent session); this panel follows by itself, and Log in appears here if a new sign-in is needed.'
 export const CONFIG_HELP = "loom-memory's config.json cannot be read. Fix it, or move it aside to sign in again; this panel follows by itself."
+/** Shown with Log in. A sign-in on this machine can retire the token family another computer still uses, so that computer has to sign in again. Deferred from the login work until this release. Not re-checked with a live sign-in here. */
+export const OTHER_COMPUTER_NOTE = 'Signing in here can make an existing sign-in on another computer need to sign in again.'
 
 /** The one-use key the worker posted to this panel for its next press; kept in memory only. */
 let pressKey: string | null = null
@@ -218,6 +220,7 @@ export default function Panel() {
                 <Text muted size="xs">
                   Signs loom-memory in on this machine: opens Loom's sign-in in the browser.
                 </Text>
+                <Text size="xs">{OTHER_COMPUTER_NOTE}</Text>
                 {s.devCli ? (
                   <Text size="xs" tone="warning">
                     Development: Log in runs the loom-memory LOOM_MEMORY_CLI names, not the one Claude Code enabled.

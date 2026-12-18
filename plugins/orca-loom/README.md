@@ -1,7 +1,7 @@
-# Loom for Orca (spike)
+# Loom for Orca
 
-An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent plugin
-(`plugins/loom-memory`) inside Orca. Research quality: it is not released.
+An Orca plugin (`loom-orca`, version 1.0.0) that shows the state of the **loom-memory** agent plugin
+(`plugins/loom-memory`) inside Orca.
 
 - **Panel** (`src/panel.tsx`, components UI, right sidebar "Loom"): whether loom-memory is
   signed in and as whom, which graph this workspace captures to (nearest `.loom.yml`, as
@@ -49,6 +49,10 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
   - The worker sees the sign-in through the folder watcher plus a check every 2 seconds for up to
     15 minutes after the press, and posts a signed-in status, so the panel shows **Signed in** by
     itself.
+  - While Log in is offered, including on the line that asks you to finish in the browser, the panel
+    says that signing in here can make an existing sign-in on another computer need to sign in
+    again. That sentence was held until this release. It was not re-checked with a live sign-in
+    while preparing 1.0.0.
   - Log in is offered only when signed out or when loom-memory marked the sign-in for renewal
     (`reconnect_needed`, which its login signs in again for). While Loom refuses a sign-in that
     looks valid here (`rejected`), loom-memory 0.4.6 still counts it as signed in and would not
@@ -123,6 +127,28 @@ An Orca plugin (`loom-orca`) that shows the state of the **loom-memory** agent p
 - `tests/orca-loom-parity.test.ts` (repository root, run by CI) checks the rules copied from
   loom-memory (`config.json` rules, API URL, queue key, `.loom.yml` reading) against
   loom-memory's own functions.
+
+## Install
+
+Orca installs this plugin from `orca-catalog.json` at the repository root. That file lists only
+`neuradex.loom-orca`. Its `source.path` is `plugins/orca-loom`, so the pinned commit installs this
+directory and not `plugins/loom-memory`. The release is the commit named in the catalog. There is
+no `vX.Y.Z` tag for it, so the repository's newest version tag (loom-memory's) stays as it is.
+
+`source.ref` is this release branch, `laptise/orca-loom-1.0.0`, because the pinned commit is on
+that branch and not yet on `main`.
+
+```sh
+orca plugin catalog add neuradex/loom-plugins --ref laptise/orca-loom-1.0.0
+orca plugin install neuradex.loom-orca
+```
+
+A plugin that runs code stops at `approval_required` and prints the `--approve` command for that
+version, those files and that access. This release was not installed on a host: the machine that
+prepared it has no plugin service.
+
+Picking a graph still only sets `LOOM_MEMORY_GRAPH` and `LOOM_MEMORY_GRAPH_ROOT` for the next
+agent in that workspace. Tests cover that hook. It has not been checked on a real Orca launch.
 
 ## Check the graph env without moving focus
 
