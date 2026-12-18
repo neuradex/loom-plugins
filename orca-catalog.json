@@ -16,8 +16,8 @@
       "releases": [
         {
           "version": "1.0.0",
-          "commit": "30b0ac88a08f50d754e75d22d3990ca12a827929",
-          "contentHash": "489dfd57f856560425a305c5a0566a9b04ec9560af0958ebc42a0f33f882f7fa",
+          "commit": "c7d3a9e1c64466f8a8623876f95cb329ff97ee83",
+          "contentHash": "e858178b77940c62bba4bcf9fbe9b20990fdc8e418019b4e5a8ec9c66692f205",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.259",
           "name": "Loom",
