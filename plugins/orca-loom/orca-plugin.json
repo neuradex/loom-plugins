@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "loom-orca",
   "name": "Loom",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Shows Loom memory's sign-in, graph and upload queue in Orca, and picks a graph per workspace. Needs the loom-memory agent plugin.",
   "author": { "name": "Neuradex" },
   "repository": "https://github.com/neuradex/loom-plugins",
@@ -52,6 +52,15 @@
         "default": "env",
         "enum": ["env", "off"],
         "enumLabels": ["Agent environment (LOOM_MEMORY_GRAPH)", "Off"]
+      },
+      {
+        "key": "language",
+        "title": "Language",
+        "description": "Language of the Loom panel. Automatic follows Orca, or this computer when Orca does not say. English, Korean, or Japanese.",
+        "type": "string",
+        "default": "auto",
+        "enum": ["auto", "en", "ko", "ja"],
+        "enumLabels": ["Automatic", "English", "한국어", "日本語"]
       }
     ]
   }

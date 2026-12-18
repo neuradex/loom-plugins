@@ -1,9 +1,11 @@
 // The Loom sidebar panel. It has no network and no files: every fact comes from the worker
 // (src/worker.ts) through plugin.request, and the worker posts a fresh status when it reads one.
+// Visible sentences come from src/i18n.ts. The worker's own text is a stable code, drawn here.
 import {
   atom,
   Button,
   Callout,
+  env,
   Heading,
   IconButton,
   KeyValue,
@@ -12,6 +14,7 @@ import {
   Row,
   Select,
   set,
+  settings,
   shell,
   Skeleton,
   Stack,
@@ -19,6 +22,19 @@ import {
   type PanelContext,
   type PluginRequests
 } from 'orca'
+import {
+  CONFIG_HELP,
+  LAUNCH_OBSERVED,
+  OTHER_COMPUTER_NOTE,
+  REJECTED_HELP,
+  relativeTime,
+  resolveLang,
+  runtimeLocale,
+  say,
+  type Lang
+} from './i18n.ts'
+
+export { CONFIG_HELP, LAUNCH_OBSERVED, OTHER_COMPUTER_NOTE, REJECTED_HELP }
 
 /** The Select value for personal memory. Graph slugs never contain ':', so none can be it. */
 export const PERSONAL = ':personal'
@@ -28,6 +44,23 @@ const error = atom<string | null>(null)
 const message = atom<string | null>(null)
 /** The graph chosen in the Select, before "Use" is pressed, for the workspace it was chosen in. */
 const choice = atom<{ workspaceId: string; value: string } | null>(null)
+/** Plugin setting `language`: auto, or en, ko, ja. auto until the setting has been read. */
+const languageSetting = atom('auto')
+
+/** Orca's UI language, when this build of the panel API exposes it. */
+function orcaLocale(): string {
+  try {
+    const value = env.locale
+    return typeof value === 'string' ? value : ''
+  } catch {
+    return ''
+  }
+}
+
+/** Language of this render: the setting, else Orca's UI language, else where the panel runs. */
+function panelLang(): Lang {
+  return resolveLang({ setting: read(languageSetting), orca: orcaLocale(), runtime: runtimeLocale() })
+}
 
 /** Keeps the newest status: an older read that finishes late is dropped. */
 function accept(next: LoomStatus): void {
@@ -39,11 +72,25 @@ function accept(next: LoomStatus): void {
 
 async function load(refresh = false): Promise<void> {
   try {
-    accept(await plugin.request('loom.status', { refresh }))
+    accept(await plugin.request('loom.status', { refresh, language: panelLang() }))
     set(error, null)
   } catch {
-    set(error, 'The Loom worker did not answer.')
+    set(error, 'panel.noAnswer')
   }
+}
+
+/** Reads the language setting and, when it changes the language, asks the worker to follow. */
+async function syncLanguage(): Promise<void> {
+  let value = 'auto'
+  try {
+    const got = await settings.get('language')
+    if (typeof got === 'string' && got) value = got
+  } catch {
+    return
+  }
+  const before = panelLang()
+  if (read(languageSetting) !== value) set(languageSetting, value)
+  if (panelLang() !== before) await load()
 }
 
 const toValue = (graph: string | null) => graph ?? PERSONAL
@@ -66,24 +113,16 @@ async function pick(clear = false): Promise<void> {
     set(message, answer.message)
     set(choice, null)
   } catch {
-    set(message, 'The graph could not be picked.')
+    set(message, 'panel.pickFailed')
   }
 }
 
-/** What the sign-in says under Log in: a fixed sentence, never the link. */
+/** What the sign-in says under Log in: a code or an unknown sentence, never the link. */
 const loginNote = atom<string | null>(null)
 /** Log in is offered only where loom-memory's login can sign in: signed out, or a sign-in it
  * marked for renewal. Not for a sign-in Loom refuses (loom-memory 0.4.6 still counts it as signed
  * in and would not start a new one) or an unreadable config.json: those show what repairs them. */
 const canSignIn = (s: LoomStatus) => s.connection === 'not_connected' || s.connection === 'reconnect_needed'
-
-/** What repairs a refused sign-in: loom-memory renews the token, or marks the sign-in for renewal
- * (then Log in appears), the next time an agent uses Loom. The panel follows by itself. */
-export const REJECTED_HELP =
-  'Loom refused the saved sign-in. loom-memory renews it, or asks for a new sign-in, the next time an agent uses Loom (start any agent session); this panel follows by itself, and Log in appears here if a new sign-in is needed.'
-export const CONFIG_HELP = "loom-memory's config.json cannot be read. Fix it, or move it aside to sign in again; this panel follows by itself."
-/** Shown with Log in. A sign-in on this machine can retire the token family another computer still uses, so that computer has to sign in again. Deferred from the login work until this release. Not re-checked with a live sign-in here. */
-export const OTHER_COMPUTER_NOTE = 'Signing in here can make an existing sign-in on another computer need to sign in again.'
 
 /** The one-use key the worker posted to this panel for its next press; kept in memory only. */
 let pressKey: string | null = null
@@ -100,9 +139,9 @@ async function logIn(): Promise<void> {
   pressKey = null
   let answer: PluginRequests['loom.loginLink']['output']
   try {
-    answer = key ? await plugin.request('loom.loginLink', { key }) : { kind: 'error', message: 'Press Log in again.' }
+    answer = key ? await plugin.request('loom.loginLink', { key }) : { kind: 'error', message: 'login.pressAgain' }
   } catch {
-    answer = { kind: 'error', message: 'The Loom worker did not answer. Press Log in again.' }
+    answer = { kind: 'error', message: 'login.workerSilent' }
   } finally {
     armLogin()
   }
@@ -123,79 +162,48 @@ async function logIn(): Promise<void> {
     // listener is running now, so the next press opens at once.
     opened = null
   }
-  set(
-    loginNote,
-    opened === null
-      ? 'The sign-in is ready. Press Log in again to open it.'
-      : opened.opened
-        ? 'Finish signing in in the browser. This panel shows Signed in by itself when it is done.'
-        : 'The login page was not opened.'
-  )
+  set(loginNote, opened === null ? 'login.ready' : opened.opened ? 'login.browser' : 'login.notOpened')
 }
 
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('loom.status', accept))
   ctx.subscriptions.push(plugin.on('loom.loginKey', ({ key }) => (pressKey = key)))
+  try {
+    const sub = settings.onDidChange(() => {
+      void syncLanguage()
+    })
+    if (sub) ctx.subscriptions.push(sub)
+  } catch {
+    // A host without settings keeps Orca's language, or the locale where the panel runs.
+  }
+  void syncLanguage()
   armLogin()
   void load()
 }
 
-function connectionText(s: LoomStatus): { text: string; tone: 'success' | 'warning' | 'danger' } {
+function connectionText(lang: Lang, s: LoomStatus): { text: string; tone: 'success' | 'warning' | 'danger' } {
   switch (s.connection) {
     case 'connected':
-      return { text: 'Signed in', tone: 'success' }
+      return { text: say(lang, 'connection.connected'), tone: 'success' }
     case 'expired':
-      return { text: 'Access token expired', tone: 'warning' }
+      return { text: say(lang, 'connection.expired'), tone: 'warning' }
     case 'rejected':
-      return { text: 'Loom refused the sign-in', tone: 'danger' }
+      return { text: say(lang, 'connection.rejected'), tone: 'danger' }
     case 'reconnect_needed':
-      return { text: 'Sign-in needs renewing', tone: 'danger' }
+      return { text: say(lang, 'connection.reconnect'), tone: 'danger' }
     case 'config_error':
-      return { text: 'config.json is not usable', tone: 'danger' }
+      return { text: say(lang, 'connection.config'), tone: 'danger' }
     default:
-      return { text: 'Not signed in', tone: 'warning' }
+      return { text: say(lang, 'connection.signedOut'), tone: 'warning' }
   }
 }
 
-/** What a real Orca launch of commit c7d3a9e1 showed: Personal, and no pick. */
-export const LAUNCH_OBSERVED =
-  'On a real launch of commit c7d3a9e1, Personal set LOOM_MEMORY_GRAPH to an empty string and LOOM_MEMORY_GRAPH_ROOT to the workspace path, and loom-memory read those variables and chose Personal. With no pick, both variables were absent.'
-
-function modeText(s: LoomStatus): string {
-  if (s.graphMode === 'env') return `Should start new agents here with LOOM_MEMORY_GRAPH set, and LOOM_MEMORY_GRAPH_ROOT to this workspace’s real path. loom-memory 0.6.0 uses the graph inside that folder. ${LAUNCH_OBSERVED}`
-  return 'Graph selection is off in Settings.'
-}
-
-const RELATIVE_UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
-  ['year', 365 * 24 * 60 * 60 * 1000],
-  ['month', 30 * 24 * 60 * 60 * 1000],
-  ['week', 7 * 24 * 60 * 60 * 1000],
-  ['day', 24 * 60 * 60 * 1000],
-  ['hour', 60 * 60 * 1000],
-  ['minute', 60 * 1000],
-  ['second', 1000]
-]
-
-/** English relative time. This panel's sentences are English. The host RelativeTime follows the
- * operating-system locale, which drew those sentences with "0秒前". */
-export function englishRelativeTime(at: number, now = Date.now()): string {
-  const delta = at - now
-  let unit: Intl.RelativeTimeFormatUnit = 'second'
-  let size = 1000
-  for (const [name, ms] of RELATIVE_UNITS) {
-    if (Math.abs(delta) >= ms) {
-      unit = name
-      size = ms
-      break
-    }
-  }
-  let value = Math.round(delta / size)
-  // A negative zero is "0 seconds ago". A positive zero is "in 0 seconds".
-  if (value === 0 && delta <= 0) value = -0
-  return new Intl.RelativeTimeFormat('en', { numeric: 'always', style: 'long' }).format(value, unit)
+function modeText(lang: Lang, s: LoomStatus): string {
+  return say(lang, s.graphMode === 'env' ? 'mode.env' : 'mode.off')
 }
 
 export default function Panel() {
+  const lang = panelLang()
   const s = read(status)
   const failed = read(error)
   const note = read(message)
@@ -204,30 +212,31 @@ export default function Panel() {
       <Stack gap="md">
         <Heading>Loom</Heading>
         {failed ? (
-          <Callout tone="danger" title="No status">
-            {failed}
+          <Callout tone="danger" title={say(lang, 'noStatus')}>
+            {say(lang, failed)}
           </Callout>
         ) : (
-          <Skeleton lines={4} label="Reading Loom status" />
+          <Skeleton lines={4} label={say(lang, 'loading')} />
         )}
       </Stack>
     )
   }
-  const connection = connectionText(s)
+  const connection = connectionText(lang, s)
   const signedIn = s.connection === 'connected'
   const canLogIn = canSignIn(s)
   const loginText = read(loginNote)
   const options = (s.graphs ?? []).map((g) => ({
     value: toValue(g.slug),
-    label: g.slug ? `${g.label}${g.isOrgDefault ? '' : ` · ${g.slug}`}` : 'Personal'
+    label: g.slug ? `${g.label}${g.isOrgDefault ? '' : ` · ${g.slug}`}` : say(lang, 'word.personal')
   }))
-  const where = s.destination.known ? (s.destination.graph ?? 'personal') : 'unknown'
+  const where = s.destination.known ? (s.destination.graph ?? say(lang, 'word.personalLower')) : say(lang, 'word.unknown')
   const blocked = !s.workspace || s.graphMode === 'off' || !options.length
+  const when = (at: number) => relativeTime(at, Date.now(), lang)
   return (
     <Stack gap="md">
       <Row justify="between">
         <Heading>Loom</Heading>
-        <IconButton icon="refresh" label="Refresh" variant="ghost" onPress={() => load(true)} />
+        <IconButton icon="refresh" label={say(lang, 'refresh')} variant="ghost" onPress={() => load(true)} />
       </Row>
 
       {!signedIn ? (
@@ -235,30 +244,32 @@ export default function Panel() {
           <Stack gap="sm">
             <Text>
               {s.connection === 'expired'
-                ? 'loom-memory renews it the next time an agent uses Loom; capture is queued meanwhile.'
+                ? say(lang, 'body.expired')
                 : s.connection === 'rejected'
-                  ? REJECTED_HELP
+                  ? say(lang, 'body.rejected')
                   : s.connection === 'config_error'
-                    ? CONFIG_HELP
-                    : 'Capture and recall are off until you sign in.'}
+                    ? say(lang, 'body.config')
+                    : say(lang, 'body.captureOff')}
             </Text>
             {canLogIn ? (
               <Stack gap="xs">
                 <Row>
                   <Button icon="open-external" onPress={logIn}>
-                    Log in
+                    {say(lang, 'login.button')}
                   </Button>
                 </Row>
                 <Text muted size="xs">
-                  Signs loom-memory in on this machine: opens Loom's sign-in in the browser.
+                  {say(lang, 'login.hint')}
                 </Text>
-                <Text size="xs">{OTHER_COMPUTER_NOTE}</Text>
+                <Text size="xs">{say(lang, 'login.other')}</Text>
                 {s.devCli ? (
                   <Text size="xs" tone="warning">
-                    Development: Log in runs the loom-memory LOOM_MEMORY_CLI names, not the one Claude Code enabled.
+                    {say(lang, 'login.dev')}
                   </Text>
                 ) : null}
-                {loginText ? <Text size="xs">{loginText}</Text> : null}
+                {loginText ? (
+                  <Text size="xs">{say(lang, loginText)}</Text>
+                ) : null}
               </Stack>
             ) : null}
           </Stack>
@@ -266,76 +277,76 @@ export default function Panel() {
       ) : null}
 
       <KeyValue
-        label="Account"
+        label={say(lang, 'section.account')}
         items={[
-          { label: 'Status', value: connection.text, tone: connection.tone },
-          { label: 'Account', value: s.accountName ?? s.userId ?? '-' },
-          { label: 'Server', value: s.apiOrigin ?? 'not set', code: Boolean(s.apiOrigin) }
+          { label: say(lang, 'field.status'), value: connection.text, tone: connection.tone },
+          { label: say(lang, 'field.account'), value: s.accountName ?? s.userId ?? '-' },
+          { label: say(lang, 'field.server'), value: s.apiOrigin ?? say(lang, 'word.notSet'), code: Boolean(s.apiOrigin) }
         ]}
       />
 
       <KeyValue
-        label="This workspace"
+        label={say(lang, 'section.workspace')}
         items={[
-          { label: 'Workspace', value: s.workspace?.name ?? 'none focused' },
-          { label: 'New sessions capture to', value: where, tone: s.destination.known ? 'accent' : 'warning' },
+          { label: say(lang, 'field.workspace'), value: s.workspace?.name ?? say(lang, 'word.noneFocused') },
+          { label: say(lang, 'field.capture'), value: where, tone: s.destination.known ? 'accent' : 'warning' },
           {
             label: '.loom.yml',
-            value: s.loomYml === null ? 'not readable from here' : (s.loomYml.file ?? 'none'),
+            value: s.loomYml === null ? say(lang, 'word.notReadable') : (s.loomYml.file ?? say(lang, 'word.none')),
             code: Boolean(s.loomYml?.file)
           },
-          { label: 'Queued here', value: s.queue.events ?? '-' },
-          { label: 'Queued in all graphs', value: s.queue.allEvents ?? '-' }
+          { label: say(lang, 'field.queuedHere'), value: s.queue.events ?? '-' },
+          { label: say(lang, 'field.queuedAll'), value: s.queue.allEvents ?? '-' }
         ]}
       />
       {!s.destination.known ? (
         <Text tone="warning" size="sm">
-          {s.destination.reason}
+          {say(lang, s.destination.reason)}
         </Text>
       ) : null}
       <Row gap="xs">
         <Text muted size="sm">
-          Last upload here
+          {say(lang, 'field.lastHere')}
         </Text>
         {s.queue.events === null ? (
-          <Text size="sm">unknown</Text>
+          <Text size="sm">{say(lang, 'word.unknown')}</Text>
         ) : s.queue.lastUpload ? (
           <Text size="sm" muted>
-            {englishRelativeTime(s.queue.lastUpload)}
+            {when(s.queue.lastUpload)}
           </Text>
         ) : (
-          <Text size="sm">none yet</Text>
+          <Text size="sm">{say(lang, 'word.noneYet')}</Text>
         )}
       </Row>
       <Row gap="xs">
         <Text muted size="sm">
-          Last upload, any graph
+          {say(lang, 'field.lastAny')}
         </Text>
         {s.queue.allEvents === null ? (
-          <Text size="sm">unknown</Text>
+          <Text size="sm">{say(lang, 'word.unknown')}</Text>
         ) : s.queue.lastUploadAny ? (
           <Text size="sm" muted>
-            {englishRelativeTime(s.queue.lastUploadAny)}
+            {when(s.queue.lastUploadAny)}
           </Text>
         ) : (
-          <Text size="sm">none yet</Text>
+          <Text size="sm">{say(lang, 'word.noneYet')}</Text>
         )}
       </Row>
       {s.queue.error ? (
         <Text tone="warning" size="sm">
-          {s.queue.error}
+          {say(lang, s.queue.error)}
         </Text>
       ) : null}
       <Text muted size="xs">
-        Sessions already running keep the graph they started with.
+        {say(lang, 'note.running')}
       </Text>
 
       {signedIn ? (
         <Stack gap="sm">
-          <Heading level={3}>Graph for this workspace</Heading>
+          <Heading level={3}>{say(lang, 'section.graph')}</Heading>
           {options.length ? (
             <Select
-              label="Graph"
+              label={say(lang, 'field.graph')}
               value={selectedValue(s)}
               options={options}
               disabled={!s.workspace || s.graphMode === 'off'}
@@ -344,32 +355,32 @@ export default function Panel() {
           ) : null}
           {s.graphsError ? (
             <Text tone="warning" size="sm">
-              {s.graphsError}
+              {say(lang, s.graphsError)}
             </Text>
           ) : null}
           <Row gap="xs">
             <Button disabled={blocked} onPress={() => pick()}>
-              Use for this workspace
+              {say(lang, 'button.use')}
             </Button>
             {s.picked ? (
               <Button variant="ghost" onPress={() => pick(true)}>
-                Clear pick
+                {say(lang, 'button.clear')}
               </Button>
             ) : null}
           </Row>
           <Text muted size="xs">
-            {modeText(s)}
+            {modeText(lang, s)}
           </Text>
         </Stack>
       ) : s.graphsError ? (
         <Text tone="warning" size="sm">
-          {s.graphsError}
+          {say(lang, s.graphsError)}
         </Text>
       ) : null}
 
-      {note ? <Text size="sm">{note}</Text> : null}
+      {note ? <Text size="sm">{say(lang, note)}</Text> : null}
       <Text muted size="xs">
-        Read from {s.home}
+        {say(lang, 'note.readFrom', { home: s.home })}
       </Text>
     </Stack>
   )
