@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url'
 import { fakeLoom, makeHome } from './fixtures/home.ts'
 import { EXPIRED, REMOTE, SIGNED_IN, SIGNED_OUT } from './fixtures/status.ts'
 import * as panel from './panel.tsx'
-import { CONFIG_HELP, englishRelativeTime, LAUNCH_OBSERVED, OTHER_COMPUTER_NOTE, PERSONAL, REJECTED_HELP } from './panel.tsx'
+import { say, relativeTime, type Lang } from './i18n.ts'
+import { CONFIG_HELP, LAUNCH_OBSERVED, OTHER_COMPUTER_NOTE, PERSONAL, REJECTED_HELP } from './panel.tsx'
 import * as main from './worker.ts'
 
 let view: TestPanel | undefined
@@ -148,7 +149,8 @@ test('expired: says so even though graphs were listed before, and offers no logi
   const host = mockHost({ requests: { 'loom.status': () => EXPIRED } })
   view = await mount(panel, { host })
   assert.ok(shows(view, 'Access token expired'))
-  assert.ok(shows(view, EXPIRED.graphsError!))
+  assert.ok(shows(view, say('en', 'graphs.expired')))
+  assert.ok(!shows(view, 'graphs.expired'))
   assert.equal(view.find({ role: 'button', text: 'Log in' }), null)
 })
 
@@ -248,22 +250,55 @@ test('the panel states the two checked launches and no longer says a launch is u
   assert.ok(readme.includes('empty string'))
   assert.ok(readme.includes('read those variables and chose Personal'))
   assert.ok(readme.includes('both variables were absent'))
-  assert.equal(JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8')).version, '1.0.1')
+  assert.equal(JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8')).version, '1.0.2')
 })
 
-test('relative upload times stay English when the default locale is Japanese', async () => {
+/** Whole labels from the other two languages. A label that is also inside this language's own line is skipped. */
+function otherLanguageSentences(lang: Lang): string[] {
+  const keys = [
+    'connection.signedOut',
+    'connection.connected',
+    'login.button',
+    'login.hint',
+    'login.other',
+    'body.captureOff',
+    'button.use',
+    'section.graph',
+    'field.lastHere',
+    'word.notReadable',
+    'mode.off'
+  ] as const
+  const foreign: string[] = []
+  for (const other of ['en', 'ko', 'ja'] as const) {
+    if (other === lang) continue
+    for (const key of keys) {
+      const sentence = say(other, key)
+      if (sentence.length < 4 || say(lang, key).includes(sentence)) continue
+      foreign.push(sentence)
+    }
+  }
+  return foreign
+}
+
+test('relative upload times follow the panel language when the default locale is Japanese', async () => {
   const now = 1_700_000_000_000
-  const japanese = new Intl.RelativeTimeFormat('ja-JP', { numeric: 'always', style: 'narrow' }).format(-0, 'second')
-  assert.equal(japanese, '0秒前')
+  const japaneseNarrow = new Intl.RelativeTimeFormat('ja-JP', { numeric: 'always', style: 'narrow' }).format(-0, 'second')
+  assert.equal(japaneseNarrow, '0秒前')
   const restoreLocale = japaneseDefaultLocale()
   const clock = Date.now
   Date.now = () => now
   try {
-    assert.equal(englishRelativeTime(now, now), '0 seconds ago')
-    assert.equal(englishRelativeTime(now - 1, now), '0 seconds ago')
-    assert.equal(englishRelativeTime(now - 5 * 60_000, now), '5 minutes ago')
-    assert.equal(englishRelativeTime(now + 3_600_000, now), 'in 1 hour')
-    assert.notEqual(englishRelativeTime(now - 1, now), japanese)
+    assert.equal(relativeTime(now, now, 'en'), '0 seconds ago')
+    assert.equal(relativeTime(now - 1, now, 'en'), '0 seconds ago')
+    assert.equal(relativeTime(now - 5 * 60_000, now, 'en'), '5 minutes ago')
+    assert.equal(relativeTime(now + 3_600_000, now, 'en'), 'in 1 hour')
+    assert.notEqual(relativeTime(now - 1, now, 'en'), japaneseNarrow)
+    assert.equal(relativeTime(now - 1, now, 'ja'), '0 秒前')
+    assert.equal(relativeTime(now - 5 * 60_000, now, 'ja'), '5 分前')
+    assert.equal(relativeTime(now + 3_600_000, now, 'ja'), '1 時間後')
+    assert.equal(relativeTime(now - 1, now, 'ko'), '0초 전')
+    assert.equal(relativeTime(now - 5 * 60_000, now, 'ko'), '5분 전')
+    assert.equal(relativeTime(now + 3_600_000, now, 'ko'), '1시간 후')
     const status: LoomStatus = {
       ...SIGNED_IN,
       queue: { events: 4, allEvents: 7, lastUpload: now - 1, lastUploadAny: now - 5 * 60_000 }
@@ -271,15 +306,144 @@ test('relative upload times stay English when the default locale is Japanese', a
     view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => status } }) })
     assert.ok(shows(view, '0 seconds ago'))
     assert.ok(shows(view, '5 minutes ago'))
-    const tree = JSON.stringify(view.tree())
+    assert.ok(shows(view, 'Signed in'))
+    assert.ok(shows(view, 'Use for this workspace'))
+    let tree = JSON.stringify(view.tree())
     assert.ok(!tree.includes('秒'), tree)
     assert.ok(!tree.includes('分'), tree)
+    assert.ok(!tree.includes('초'), tree)
     assert.ok(!tree.includes('RelativeTime'), tree)
-    assert.ok(!tree.includes(japanese), tree)
+    assert.ok(!tree.includes(japaneseNarrow), tree)
+    for (const sentence of otherLanguageSentences('en')) assert.ok(!tree.includes(sentence), sentence)
+
+    await view.unmount()
+    view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => status } }), locale: 'ja' })
+    assert.ok(shows(view, '0 秒前'))
+    assert.ok(shows(view, '5 分前'))
+    assert.ok(shows(view, 'ログイン中'))
+    assert.ok(shows(view, 'このワークスペースで使う'))
+    tree = JSON.stringify(view.tree())
+    assert.ok(!tree.includes('0 seconds ago'), tree)
+    assert.ok(!tree.includes('5 minutes ago'), tree)
+    assert.ok(!tree.includes('in 1 hour'), tree)
+    assert.ok(!tree.includes('0초 전'), tree)
+    assert.ok(!tree.includes('5분 전'), tree)
+    assert.ok(!tree.includes('RelativeTime'), tree)
+    assert.ok(!tree.includes(japaneseNarrow), tree)
+    for (const sentence of otherLanguageSentences('ja')) assert.ok(!tree.includes(sentence), sentence)
+
+    await view.unmount()
+    view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => status } }), locale: 'ko' })
+    assert.ok(shows(view, '0초 전'))
+    assert.ok(shows(view, '5분 전'))
+    assert.ok(shows(view, '로그인됨'))
+    assert.ok(shows(view, '이 작업 공간에 쓰기'))
+    tree = JSON.stringify(view.tree())
+    assert.ok(!tree.includes('0 seconds ago'), tree)
+    assert.ok(!tree.includes('5 minutes ago'), tree)
+    assert.ok(!tree.includes('0 秒前'), tree)
+    assert.ok(!tree.includes('5 分前'), tree)
+    assert.ok(!tree.includes('RelativeTime'), tree)
+    for (const sentence of otherLanguageSentences('ko')) assert.ok(!tree.includes(sentence), sentence)
   } finally {
     Date.now = clock
     restoreLocale()
+    await view?.unmount()
+    view = undefined
   }
+})
+
+test('Korean and Japanese show sign-in state, Log in, and Use in that language only', async () => {
+  view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => SIGNED_OUT } }), locale: 'ko' })
+  assert.ok(shows(view, '로그인 안 됨'))
+  assert.ok(view.find({ role: 'button', text: '로그인' }))
+  let tree = JSON.stringify(view.tree())
+  assert.ok(!tree.includes('Not signed in'), tree)
+  assert.ok(!tree.includes('Log in'), tree)
+  assert.ok(!tree.includes('未ログイン'), tree)
+  assert.ok(!tree.includes('ログイン'), tree)
+  assert.ok(!tree.includes('Use for this workspace'), tree)
+  for (const sentence of otherLanguageSentences('ko')) assert.ok(!tree.includes(sentence), sentence)
+
+  await view.unmount()
+  view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => SIGNED_IN } }), locale: 'ko' })
+  assert.ok(view.find({ role: 'button', text: '이 작업 공간에 쓰기' }))
+  tree = JSON.stringify(view.tree())
+  assert.ok(!tree.includes('Use for this workspace'), tree)
+  assert.ok(!tree.includes('このワークスペースで使う'), tree)
+  assert.ok(!tree.includes('Signed in'), tree)
+  for (const sentence of otherLanguageSentences('ko')) assert.ok(!tree.includes(sentence), sentence)
+
+  await view.unmount()
+  view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => SIGNED_OUT } }), locale: 'ja' })
+  assert.ok(shows(view, '未ログイン'))
+  assert.ok(view.find({ role: 'button', text: 'ログイン' }))
+  tree = JSON.stringify(view.tree())
+  assert.ok(!tree.includes('Not signed in'), tree)
+  assert.ok(!tree.includes('Log in'), tree)
+  assert.ok(!tree.includes('로그인 안 됨'), tree)
+  assert.ok(!tree.includes('로그인'), tree)
+  assert.ok(!tree.includes('Use for this workspace'), tree)
+  for (const sentence of otherLanguageSentences('ja')) assert.ok(!tree.includes(sentence), sentence)
+
+  await view.unmount()
+  view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => SIGNED_IN } }), locale: 'ja' })
+  assert.ok(view.find({ role: 'button', text: 'このワークスペースで使う' }))
+  tree = JSON.stringify(view.tree())
+  assert.ok(!tree.includes('Use for this workspace'), tree)
+  assert.ok(!tree.includes('이 작업 공간에 쓰기'), tree)
+  assert.ok(!tree.includes('Signed in'), tree)
+  for (const sentence of otherLanguageSentences('ja')) assert.ok(!tree.includes(sentence), sentence)
+})
+
+test('a worker message code is drawn in the panel language, and an unknown English sentence is not translated', async () => {
+  const host = signInHost(() => SIGNED_OUT, () => ({ kind: 'error', message: 'login.devCli' }))
+  view = await mount(panel, { host })
+  await view.settled()
+  await host.deliver()
+  await view.press({ role: 'button', text: 'Log in' })
+  assert.ok(shows(view, say('en', 'login.devCli')))
+  assert.ok(!JSON.stringify(view.tree()).includes('login.devCli'))
+
+  const raw = 'This loom-memory cannot sign in from Orca. Update the loom-memory plugin to 0.4.6 or later.'
+  await view.unmount()
+  const english = signInHost(() => SIGNED_OUT, () => ({ kind: 'error', message: raw }))
+  view = await mount(panel, { host: english, locale: 'ko' })
+  await view.settled()
+  await english.deliver()
+  await view.press({ role: 'button', text: '로그인' })
+  assert.ok(shows(view, raw))
+  assert.ok(shows(view, '로그인 안 됨'))
+})
+
+test('an Orca language outside en, ko and ja stays English even when the machine locale is Japanese', async () => {
+  const Real = Intl.DateTimeFormat
+  const original = Real.prototype.resolvedOptions
+  Real.prototype.resolvedOptions = function resolvedOptions(this: Intl.DateTimeFormat) {
+    return { ...original.call(this), locale: 'ja-JP' }
+  }
+  const restoreLocale = japaneseDefaultLocale()
+  try {
+    view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => SIGNED_OUT } }), locale: 'fr' })
+    assert.ok(shows(view, 'Not signed in'))
+    assert.ok(view.find({ role: 'button', text: 'Log in' }))
+    const tree = JSON.stringify(view.tree())
+    assert.ok(!tree.includes('未ログイン'), tree)
+    assert.ok(!tree.includes('로그인 안 됨'), tree)
+    assert.ok(!tree.includes('秒'), tree)
+  } finally {
+    Real.prototype.resolvedOptions = original
+    restoreLocale()
+  }
+})
+
+test('the language setting overrides Orca without opening the settings screen', async () => {
+  const host = mockHost({ settings: { language: 'ja' }, requests: { 'loom.status': () => SIGNED_OUT } })
+  view = await mount(panel, { host, locale: 'en' })
+  await view.settled()
+  assert.ok(shows(view, '未ログイン'), JSON.stringify(view.tree()))
+  assert.ok(view.find({ role: 'button', text: 'ログイン' }))
+  assert.ok(!JSON.stringify(view.tree()).includes('Not signed in'))
 })
 
 test('against the real worker: signed in, picks a graph, the launch gets it', async () => {

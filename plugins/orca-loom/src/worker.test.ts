@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSyn
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { addStore, alive, FAKE_REFRESH, FAKE_TOKEN, fakeCli, fakeKey, fakeListener, type FakeListener, fakeLoom, makeHome, printsLink, type Seen, USER_ID, writeConfig } from './fixtures/home.ts'
 import fc from 'fast-check'
+import { say } from './i18n.ts'
 import { exposes } from './loom.ts'
 import * as main from './worker.ts'
 import { pickKey, PressKeys, STATUS_TEXT_MAX, statusText } from './worker.ts'
@@ -568,7 +569,7 @@ test('one key per workspace: a bare folder id is refused, and a focused clear re
   await worker.request('loom.pickGraph', { workspaceId: 'folder:f-123', graph: 'acme', named: true })
   assert.deepEqual(graphOnly(await launchEnv(worker, 'folder:f-123')), { LOOM_MEMORY_GRAPH: 'acme' })
   const cleared = await worker.request('loom.pickGraph', { workspaceId: 'folder:f-123', graph: null, clear: true })
-  assert.equal(cleared.message, 'The pick for this workspace was cleared.')
+  assert.equal(say('en', cleared.message), 'The pick for this workspace was cleared.')
   assert.deepEqual(host.data().storage, {})
   assert.deepEqual(await launchEnv(worker, 'folder:f-123'), {})
 })
@@ -892,7 +893,7 @@ test('a delete that fails after the token rotates leaves no secret slug and no f
   failing.set2 = true
   const again = await worker.request('loom.pickGraph', { workspaceId: 'wt-1', graph: 'acme' })
   assert.equal(again.applied, 'none')
-  assert.ok(!again.message.includes('not kept'), 'a failed removal was reported as done')
+  assert.ok(!say('en', again.message).includes('not kept'), 'a failed removal was reported as done')
 })
 
 // --- Review of 749ef07 ---
@@ -1149,7 +1150,7 @@ test('a newer write that fails is not a replacement: the secret pick is taken ba
     loom.release()
     const old = await older
     assert.equal(old.applied, 'none')
-    assert.ok(!old.message.includes('newer pick'), 'a failed write was reported as a replacement')
+    assert.ok(!say('en', old.message).includes('newer pick'), 'a failed write was reported as a replacement')
     assert.ok(![...store.values()].some((v) => JSON.stringify(v).includes('"acme"')), 'the secret slug stayed stored')
     loom.restore()
     rotate(home, { token: 'rotated-access-token-0002' })
@@ -2081,7 +2082,7 @@ test('a sign-in Loom refuses is not taken for signed in: the press checks with L
   assert.equal((await worker.request('loom.status', {})).connection, 'rejected')
   const answer = await press(worker)
   assert.equal(answer.kind, 'error')
-  assert.match((answer as { message: string }).message, /refuses the saved sign-in/)
+  assert.match(say('en', (answer as { message: string }).message), /refuses the saved sign-in/)
   assert.deepEqual(runs(), [])
   // Loom accepts it again (loom-memory renewed the token): the next press says signed in.
   globalThis.fetch = fakeLoom()
@@ -2094,7 +2095,7 @@ test('without loom-memory, the press says so', async () => {
   worker = await mountWorker(main, { host })
   const answer = await press(worker)
   assert.equal(answer.kind, 'error')
-  assert.match((answer as { message: string }).message, /LOOM_MEMORY_CLI/)
+  assert.match(say('en', (answer as { message: string }).message), /LOOM_MEMORY_CLI/)
 })
 
 test('the status says when LOOM_MEMORY_CLI overrides the installed loom-memory', async () => {
@@ -2118,6 +2119,76 @@ test('when the sign-in finishes, the panel is sent a signed-in status by itself'
   const signedIn = () => worker!.posts.slice(before).some((p) => p.event === 'loom.status' && (p.payload as LoomStatus).connection === 'connected')
   assert.ok(await waitFor(signedIn, 5000), 'no signed-in status was posted')
   assert.ok(!leaks(worker), 'a token reached the panel, storage or logs')
+})
+
+/** Runs `body` while `Intl` reports `locale` as the machine locale. */
+async function withMachineLocale<T>(locale: string, body: () => Promise<T>): Promise<T> {
+  const Real = Intl.DateTimeFormat
+  const original = Real.prototype.resolvedOptions
+  Real.prototype.resolvedOptions = function resolvedOptions(this: Intl.DateTimeFormat) {
+    return { ...original.call(this), locale }
+  }
+  try {
+    return await body()
+  } finally {
+    Real.prototype.resolvedOptions = original
+  }
+}
+
+async function putSetting(host: { worker: { call: (method: string, params: object) => Promise<unknown> }; idle: () => Promise<void> }, key: string, value: string): Promise<void> {
+  await host.worker.call('settings.set', { key, value })
+  await host.idle()
+}
+
+test('a Japanese machine locale does not pull the status bar or loom.status off an English panel', async () => {
+  await withMachineLocale('ja-JP', async () => {
+    const { host } = setup({ connected: false })
+    worker = await mountWorker(main, { host })
+    const before = host.callsOf('statusBar.update').at(-1) as { tooltip: string }
+    assert.equal(before.tooltip, say('en', 'bar.signedOut'))
+    assert.equal(await worker.command('loom.status'), say('en', 'cmd.not_connected'))
+    assert.ok(!before.tooltip.includes('未ログイン') && !before.tooltip.includes('ログイン'))
+    // What the English panel sends. A later graphMode change must not drop this.
+    await worker.request('loom.status', { language: 'en', orcaLocale: 'en' })
+    await putSetting(host, 'graphMode', 'off')
+    assert.equal(await worker.command('loom.status'), say('en', 'cmd.not_connected'))
+    const after = host.callsOf('statusBar.update').at(-1) as { tooltip: string }
+    assert.equal(after.tooltip, say('en', 'bar.signedOut'))
+    assert.ok(!after.tooltip.includes('未ログイン') && !after.tooltip.includes('ログイン'))
+    // A named dev read carries no panel language and must not retarget the bar.
+    await worker.request('loom.status', { workspaceId: 'wt-1', language: 'ja', orcaLocale: 'ja-JP' })
+    assert.equal(await worker.command('loom.status'), say('en', 'cmd.not_connected'))
+    // Orca in a language this plugin does not speak stays English, not the machine locale.
+    await worker.request('loom.status', { language: 'en', orcaLocale: 'fr' })
+    await putSetting(host, 'graphMode', 'env')
+    assert.equal(await worker.command('loom.status'), say('en', 'cmd.not_connected'))
+    const french = host.callsOf('statusBar.update').at(-1) as { tooltip: string }
+    assert.equal(french.tooltip, say('en', 'bar.signedOut'))
+  })
+})
+
+test('a Japanese panel stays Japanese across a settings change and a new worker', async () => {
+  await withMachineLocale('en-US', async () => {
+    const { host } = setup({ connected: false })
+    worker = await mountWorker(main, { host })
+    await worker.request('loom.status', { language: 'ja', orcaLocale: 'ja-JP' })
+    await putSetting(host, 'graphMode', 'off')
+    assert.equal(await worker.command('loom.status'), say('ja', 'cmd.not_connected'))
+    const bar = host.callsOf('statusBar.update').at(-1) as { tooltip: string; text: string }
+    assert.equal(bar.tooltip, say('ja', 'bar.signedOut'))
+    assert.equal(bar.text, 'Loom: 個人 ✗')
+    assert.ok(!bar.tooltip.includes('not signed in'))
+    await worker.deactivate()
+    worker = await mountWorker(main, { host })
+    assert.equal(await worker.command('loom.status'), say('ja', 'cmd.not_connected'))
+    // Back to automatic: Orca's UI language is still Japanese, so the machine locale (English) does not win.
+    await putSetting(host, 'language', 'en')
+    assert.equal(await worker.command('loom.status'), say('en', 'cmd.not_connected'))
+    await putSetting(host, 'language', 'auto')
+    assert.equal(await worker.command('loom.status'), say('ja', 'cmd.not_connected'))
+    const again = host.callsOf('statusBar.update').at(-1) as { tooltip: string }
+    assert.equal(again.tooltip, say('ja', 'bar.signedOut'))
+  })
 })
 
 test('random orders of presses, dev requests, listeners coming and going, and sign-ins and sign-outs', async () => {

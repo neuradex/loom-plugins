@@ -41,7 +41,7 @@ export const EXPIRED: LoomStatus = {
   connection: 'expired',
   accountName: null,
   graphs: null,
-  graphsError: 'The access token has expired; loom-memory renews it the next time an agent uses Loom.'
+  graphsError: 'graphs.expired'
 }
 
 export const REMOTE: LoomStatus = {
@@ -49,6 +49,6 @@ export const REMOTE: LoomStatus = {
   seq: 4,
   workspace: { id: 'identity:r-1', name: 'remote', path: '/home/me/src', hostId: 'runtime:bmax', local: false, listed: true },
   loomYml: null,
-  destination: { known: false, reason: 'This workspace is not on this machine, so its .loom.yml cannot be read from here.' },
+  destination: { known: false, reason: 'dest.remote' },
   queue: { events: null, allEvents: 7, lastUpload: null, lastUploadAny: 1_700_000_000_000 }
 }

@@ -36,12 +36,12 @@ declare global {
     /** Where new sessions in this workspace capture, when it can be known from here. */
     destination:
       | { known: true; graph: string | null; source: 'loom-yml' | 'installation' }
-      | { known: false; reason: string }
+      | { known: false; reason: string /* stable code from src/i18n.ts when the worker sets it */ }
     /** The graph picked in this panel for this workspace (null graph = personal memory). */
     picked: { graph: string | null } | null
     graphMode: 'off' | 'env'
     graphs: { slug: string | null; label: string; isOrgDefault: boolean }[] | null
-    /** Why `graphs` is missing: a fixed sentence, never server text. */
+    /** Why `graphs` is missing: a stable code from src/i18n.ts, never server text. */
     graphsError: string | null
     /** LOOM_MEMORY_CLI is set: Log in runs that development loom-memory, not the one Claude Code
      * enabled. The panel says so. */
@@ -56,8 +56,14 @@ declare module 'orca' {
   interface PluginRequests {
     /** Reads loom-memory's state; `refresh` asks Loom for the graph list again. `workspaceId`
      * (dev requests; the panel never sends it) reads that workspace instead of the focused one,
-     * without posting to the panel or the status bar. */
-    'loom.status': { input: { refresh?: boolean; workspaceId?: string }; output: LoomStatus }
+     * without posting to the panel or the status bar. `language` is the language the panel is
+     * drawing; `orcaLocale` is Orca's UI language as the panel read it (empty when Orca gave
+     * none). The worker uses both for the status bar and the loom.status command. A named dev
+     * read does not change that language. */
+    'loom.status': {
+      input: { refresh?: boolean; workspaceId?: string; language?: 'en' | 'ko' | 'ja'; orcaLocale?: string }
+      output: LoomStatus
+    }
     /** Picks a graph (null = personal memory) for the workspace the panel showed; refused when
      * focus has moved since. `clear` forgets the pick. `named` (dev requests; the panel never
      * sends it) picks for the workspace `workspaceId` names, focused or not, if Orca lists it. */

@@ -220,7 +220,7 @@ function exists(path: string): boolean {
 
 /** loom-memory's resolveProject(): nearest .loom.yml, `graph` a string (blank = personal). */
 export function resolveProject(cwd: string): ProjectFile {
-  if (!isAbsolute(cwd)) return { file: null, graph: null, error: 'not an absolute path' }
+  if (!isAbsolute(cwd)) return { file: null, graph: null, error: 'project.notAbsolute' }
   for (let dir = resolve(cwd); ; dir = dirname(dir)) {
     const file = join(dir, '.loom.yml')
     // existsSync, as loom-memory: a path it cannot stat counts as absent there too.
@@ -229,10 +229,10 @@ export function resolveProject(cwd: string): ProjectFile {
       try {
         doc = readProjectFile(file)
       } catch {
-        return { file, graph: null, error: '.loom.yml cannot be read; loom-memory pauses capture until it is repaired' }
+        return { file, graph: null, error: 'project.unreadable' }
       }
       if (doc.graph != null && typeof doc.graph !== 'string') {
-        return { file, graph: null, error: '.loom.yml graph is not a string; loom-memory pauses capture until it is repaired' }
+        return { file, graph: null, error: 'project.graphType' }
       }
       return { file, graph: typeof doc.graph === 'string' ? doc.graph.trim() || null : null }
     }
@@ -313,12 +313,12 @@ export async function readQueue(home: string, secret: Secret | null, base: strin
   const unknown: Queue = { events: null, allEvents: null, lastUpload: null, lastUploadAny: null }
   if (!secret) return unknown
   const lib = await sqlite()
-  if (!lib) return { ...unknown, error: 'node:sqlite is not available in this worker runtime' }
+  if (!lib) return { ...unknown, error: 'queue.noSqlite' }
   let graphs: (string | null)[]
   try {
     graphs = routedGraphs(lib, home, secret, base)
   } catch {
-    return { ...unknown, error: 'loom-memory’s queue could not be read' }
+    return { ...unknown, error: 'queue.unreadable' }
   }
   const queue: Queue = { events: graph === undefined ? null : 0, allEvents: 0, lastUpload: null, lastUploadAny: null }
   let failed = false
@@ -336,7 +336,7 @@ export async function readQueue(home: string, secret: Secret | null, base: strin
     } catch {
       // Only this workspace's numbers are unknown: the store is not one of the account's.
       queue.events = null
-      queue.error = 'This workspace’s queue could not be read'
+      queue.error = 'queue.workspace'
     }
   }
   for (const g of graphs) {
@@ -361,7 +361,7 @@ export async function readQueue(home: string, secret: Secret | null, base: strin
   if (failed) {
     queue.allEvents = null
     queue.lastUploadAny = null
-    queue.error = 'Part of loom-memory’s queue could not be read'
+    queue.error = 'queue.partial'
   }
   return queue
 }
@@ -379,7 +379,7 @@ export interface Graphs {
   accountName: string | null
 }
 
-/** Why the graph list is missing. Fixed sentences: no server text ever reaches them. */
+/** Why the graph list is missing. Stable codes: no server text ever reaches them. The panel draws the sentence. */
 export class GraphsError extends Error {
   constructor(readonly kind: 'unreachable' | 'rejected' | 'unavailable' | 'bad_answer', message: string) {
     super(message)
@@ -407,12 +407,15 @@ export async function fetchGraphs(
       signal: AbortSignal.timeout(8000)
     })
   } catch {
-    throw new GraphsError('unreachable', 'Loom could not be reached.')
+    throw new GraphsError('unreachable', 'graphs.unreachable')
   }
   if (response.status === 401 || response.status === 403) {
-    throw new GraphsError('rejected', 'Loom refused the saved sign-in. Sign in again.')
+    throw new GraphsError('rejected', 'graphs.rejected')
   }
-  if (!response.ok) throw new GraphsError('unavailable', `Loom answered HTTP ${response.status}.`)
+  if (!response.ok) {
+    const status = response.status
+    throw new GraphsError('unavailable', Number.isInteger(status) && status >= 100 && status <= 599 ? `graphs.http:${status}` : 'graphs.badAnswer')
+  }
   let listed: unknown[]
   try {
     const rpc = (await response.json()) as { result?: { isError?: boolean; content?: { type: string; text?: string }[] } }
@@ -422,7 +425,7 @@ export async function fetchGraphs(
     if (!Array.isArray(body.graphs)) throw new Error()
     listed = body.graphs
   } catch {
-    throw new GraphsError('bad_answer', 'Loom sent an answer this plugin cannot read.')
+    throw new GraphsError('bad_answer', 'graphs.badAnswer')
   }
   const graphs: Graph[] = []
   let accountName: string | null = null

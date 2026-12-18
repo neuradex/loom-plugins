@@ -2,8 +2,11 @@
 // list, answers the panel, keeps the status bar item current, and adds the picked graph to the
 // environment of agents Orca launches. The panel has no network or file access; this does.
 //
-// loom.ts keeps the credential in a Secret that nothing here returns, stores or logs; every
-// message below is a fixed sentence (at most with a file path or a slug in it).
+// loom.ts keeps the credential in a Secret that nothing here returns, stores or logs. Text the
+// panel shows is a stable code from src/i18n.ts; the panel draws it. The status bar and the
+// loom.status command use the panel's language: an en, ko or ja setting, else the Orca UI
+// language the panel reported, else the language that panel chose. This process's locale is
+// not an input. Orca does not give its UI language to the worker.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, lstatSync, readlinkSync, statSync, watch, type FSWatcher } from 'node:fs'
@@ -21,6 +24,7 @@ import {
   type Graphs,
   type Secret
 } from './loom.ts'
+import { isLang, resolveLang, say, type Lang } from './i18n.ts'
 import { findLoomMemoryCli, liveLink, NO_LINK, realHome, runLogin, type LoginAnswer, type LoginRun } from './login.ts'
 
 export const STATUS_ITEM = 'loom-status'
@@ -39,12 +43,12 @@ const POLL_MS = 60_000
  * folder watcher. */
 const LOGIN_CHECK_MS = 2_000
 const LOGIN_WAIT_MS = 15 * 60_000
-/** What a press on Log in says while Loom refuses a sign-in that looks valid here. loom-memory
- * 0.4.6 signs in again only once it has marked the sign-in for renewal, which it does itself. */
-export const REJECTED =
-  'Loom still refuses the saved sign-in. loom-memory renews it, or asks for a new sign-in, the next time an agent uses Loom; this panel follows by itself, and Log in works here once a new sign-in is needed.'
+/** What a press on Log in says while Loom refuses a sign-in that looks valid here. A stable code;
+ * the panel draws it. loom-memory 0.4.6 signs in again only once it has marked the sign-in for
+ * renewal, which it does itself. */
+export const REJECTED = 'login.rejected'
 /** What a press says while config.json is unusable: loom-memory's login cannot read it either. */
-export const CONFIG_ERROR = "loom-memory's config.json cannot be read, so Log in cannot sign in. Fix or remove config.json in the data folder, then sign in again."
+export const CONFIG_ERROR = 'login.configError'
 const sameKey = (a: string, b: string) => {
   const x = createHash('sha256').update(a).digest()
   const y = createHash('sha256').update(b).digest()
@@ -246,11 +250,11 @@ export function scrubStatus(s: LoomStatus, credentials: readonly string[]): Loom
     apiOrigin: hidden(s.apiOrigin) ? null : s.apiOrigin,
     loomYml:
       s.loomYml && hidden(s.loomYml.graph)
-        ? { file: s.loomYml.file, graph: null, error: 'The graph in .loom.yml looks like a credential, so it is not shown.' }
+        ? { file: s.loomYml.file, graph: null, error: 'cred.loomYml' }
         : s.loomYml,
     destination:
       s.destination.known && hidden(s.destination.graph)
-        ? { known: false, reason: 'The graph this workspace captures to looks like a credential, so it is not shown.' }
+        ? { known: false, reason: 'cred.destination' }
         : s.destination,
     picked: s.picked && hidden(s.picked.graph) ? null : s.picked,
     graphs
@@ -265,7 +269,7 @@ export function statusText(graph: string, mark: string): string {
   return `Loom: ${shown} ${mark}`
 }
 
-export default function activate(orca: OrcaWorkerApi): void {
+export default function activate(orca: OrcaWorkerApi): Promise<void> {
   let graphsCache: { credential: string; at: number; value: Graphs } | null = null
   let seq = 0
   /** pickGraph requests are numbered as they start. Per pick key, `owner` is the request whose
@@ -315,6 +319,76 @@ export default function activate(orca: OrcaWorkerApi): void {
     // value is read as off, so nothing changes behind the user's back.
     const value = await setting<string>('graphMode', 'env')
     return value === 'off' || value === 'loom-yml' ? 'off' : 'env'
+  }
+
+  /** Plugin setting `language`, read at startup and on change. auto until then. */
+  let languageSetting = 'auto'
+  /** Orca's UI language as the panel last read it. Null until a panel reports; '' when Orca gave none. */
+  let orcaTag: string | null = null
+  /** Language the panel resolved when it last spoke. Kept when Orca's language is not en, ko or ja. */
+  let panelChoice: Lang | null = null
+  /** A panel report arrived, so a storage read still in flight must not overwrite it. */
+  let languageReports = 0
+  let languageWrite = false
+  let languageDirty = false
+  const LANGUAGE_KEY = 'loom.language'
+  /** Same rule as the panel. This process's locale is never an input: it is not Orca's UI language,
+   * and before a panel has spoken the bar would otherwise diverge from an English Orca. */
+  const langNow = (): Lang =>
+    resolveLang({
+      setting: languageSetting,
+      orca: orcaTag === null ? undefined : orcaTag,
+      runtime: panelChoice ?? undefined
+    })
+  function acceptOrcaTag(value: string): string | null {
+    const tag = value.trim()
+    if (tag === '') return ''
+    return /^[A-Za-z]{1,8}(?:[_-][A-Za-z0-9]{1,8}){0,3}$/.test(tag) ? tag : null
+  }
+  function noteLanguage(language: unknown, orcaLocale: unknown): void {
+    const tag = typeof orcaLocale === 'string' ? acceptOrcaTag(orcaLocale) : null
+    if (!isLang(language) && tag === null) return
+    languageReports += 1
+    if (isLang(language)) panelChoice = language
+    if (tag !== null) orcaTag = tag
+    void persistLanguage()
+  }
+  function languageRecord(): { lang?: Lang; orca?: string } | null {
+    const value: { lang?: Lang; orca?: string } = {}
+    if (panelChoice) value.lang = panelChoice
+    if (orcaTag !== null) value.orca = orcaTag
+    return value.lang || value.orca !== undefined ? value : null
+  }
+  async function persistLanguage(): Promise<void> {
+    languageDirty = true
+    if (languageWrite) return
+    languageWrite = true
+    try {
+      while (languageDirty) {
+        languageDirty = false
+        const value = languageRecord()
+        if (!value) continue
+        await orca.storage.set(LANGUAGE_KEY, value).catch(() => undefined)
+      }
+    } finally {
+      languageWrite = false
+      if (languageDirty) void persistLanguage()
+    }
+  }
+  async function restoreLanguage(): Promise<void> {
+    const value = await orca.storage.get(LANGUAGE_KEY).catch(() => null)
+    if (languageReports > 0 || !value || typeof value !== 'object') return
+    const record = value as { lang?: unknown; orca?: unknown }
+    if (isLang(record.lang)) panelChoice = record.lang
+    if (typeof record.orca === 'string') {
+      const tag = acceptOrcaTag(record.orca)
+      if (tag !== null) orcaTag = tag
+    }
+  }
+  async function refreshLang(): Promise<void> {
+    const before = langNow()
+    languageSetting = await setting<string>('language', 'auto')
+    if (langNow() !== before) await status().catch(() => undefined)
   }
 
   async function list(): Promise<List> {
@@ -368,7 +442,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       graphsCache = null
       return {
         value: null,
-        error: error instanceof GraphsError ? error : new GraphsError('bad_answer', 'Loom sent an answer this plugin cannot read.')
+        error: error instanceof GraphsError ? error : new GraphsError('bad_answer', 'graphs.badAnswer')
       }
     }
   }
@@ -379,9 +453,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     installationGraph: string | null,
     isNamed: boolean
   ): LoomStatus['destination'] {
-    if (!workspace) return { known: false, reason: isNamed ? 'Orca does not list that workspace.' : 'No workspace is focused.' }
+    if (!workspace) return { known: false, reason: isNamed ? 'dest.notListed' : 'dest.noWorkspace' }
     if (!workspace.local || !workspace.path) {
-      return { known: false, reason: 'This workspace is not on this machine, so its .loom.yml cannot be read from here.' }
+      return { known: false, reason: 'dest.remote' }
     }
     if (loomYml?.error) return { known: false, reason: loomYml.error }
     if (loomYml?.file) return { known: true, graph: loomYml.graph, source: 'loom-yml' }
@@ -403,9 +477,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     const real = destinationOf(workspace, project, secret?.graph ?? null, target !== undefined)
     const hidden = (g: string | null) => g !== null && exposes(g, credentials)
     const loomYml: LoomStatus['loomYml'] =
-      project && hidden(project.graph) ? { file: project.file, graph: null, error: 'The graph in .loom.yml looks like a credential, so it is not shown.' } : project
+      project && hidden(project.graph) ? { file: project.file, graph: null, error: 'cred.loomYml' } : project
     const destination: LoomStatus['destination'] =
-      real.known && hidden(real.graph) ? { known: false, reason: 'The graph this workspace captures to looks like a credential, so it is not shown.' } : real
+      real.known && hidden(real.graph) ? { known: false, reason: 'cred.destination' } : real
     let connection: LoomStatus['connection'] = enrollment.connection
     let listed: Graphs | null = null
     let graphsError: string | null = null
@@ -417,7 +491,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (answer.error.kind === 'rejected') connection = 'rejected'
       }
     } else if (connection === 'expired') {
-      graphsError = 'The access token has expired; loom-memory renews it the next time an agent uses Loom.'
+      graphsError = 'graphs.expired'
     }
     let picked: LoomStatus['picked'] = null
     const account = enrollment.connection === 'connected' || enrollment.connection === 'expired' ? accountOf(secret) : null
@@ -516,14 +590,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   function barOf(s: LoomStatus): { text: string; tone: 'neutral' | 'warning' | 'danger'; tooltip: string } {
-    const where = s.destination.known ? (s.destination.graph ?? 'personal') : '?'
+    const lang = langNow()
+    const where = s.destination.known ? (s.destination.graph ?? say(lang, 'word.personalLower')) : '?'
     const ok = s.connection === 'connected'
     const tone = ok ? (s.graphsError ? 'warning' : 'neutral') : s.connection === 'expired' ? 'warning' : 'danger'
     const tooltip = ok
-      ? `Loom: ${s.accountName ?? 'signed in'} · ${where}`
+      ? say(lang, 'bar.ok', { account: s.accountName ?? say(lang, 'bar.signedIn'), where })
       : s.connection === 'expired'
-        ? 'Loom: the access token has expired; it renews the next time an agent uses Loom.'
-        : 'Loom is not signed in. Open the Loom panel to log in.'
+        ? say(lang, 'bar.expired')
+        : say(lang, 'bar.signedOut')
     return { text: statusText(where, ok ? '✓' : '✗'), tone, tooltip: tooltip.slice(0, 200) }
   }
 
@@ -531,7 +606,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   // moving focus. An id Orca does not list answers with workspace null.
   orca.panels.handle('loom.status', async (input) => {
     const refresh = input?.refresh === true
-    if (typeof input?.workspaceId !== 'string') return status(refresh)
+    // The panel's own read carries the language it resolved. A named dev read does not retarget the bar.
+    if (typeof input?.workspaceId !== 'string') {
+      noteLanguage(input?.language, input?.orcaLocale)
+      return status(refresh)
+    }
     return status(refresh, { workspace: await named(input.workspaceId) })
   })
 
@@ -642,7 +721,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   // The link itself, for the panel to open right away: a press on Log in, with its panel's key.
   orca.panels.handle('loom.loginLink', async (input, { panel }) => {
     const key = input && typeof input === 'object' ? (input as { key?: unknown }).key : undefined
-    if (!pressKeys.take(panel.id, key)) return { kind: 'error' as const, message: 'Press Log in again.' }
+    if (!pressKeys.take(panel.id, key)) return { kind: 'error' as const, message: 'login.pressAgain' }
     const answer = await loginLink()
     if (answer.kind === 'link') awaitSignIn()
     return answer
@@ -659,8 +738,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!workspace || (byName !== true && workspace.id !== workspaceId)) {
       return refuse(
         byName === true
-          ? 'Orca does not list that workspace; nothing was changed.'
-          : 'The focused workspace changed before the pick arrived; nothing was changed.'
+          ? 'pick.notListedNamed'
+          : 'pick.focusMoved'
       )
     }
     if (clear) {
@@ -671,25 +750,23 @@ export default function activate(orca: OrcaWorkerApi): void {
         owner.set(key, mine)
         return 'cleared'
       })
-      if (cleared === 'newer') return refuse('A newer pick for this workspace was saved meanwhile; nothing was changed.')
-      return { applied: 'none', message: 'The pick for this workspace was cleared.', status: await after() }
+      if (cleared === 'newer') return refuse('pick.newer')
+      return { applied: 'none', message: 'pick.cleared', status: await after() }
     }
     // A pick is kept only under an id workspace.list returned: an unlisted id's launches cannot
     // be told apart from another workspace's, so its pick could reach the wrong agents.
-    if (!workspace.listed) return refuse('Orca does not list this workspace, so a pick for it cannot be kept; nothing was changed.')
-    if ((await mode()) === 'off') return refuse("Graph selection is off in this plugin's settings; nothing was changed.")
-    if (graph !== null && !GRAPH_SLUG.test(graph)) return refuse('That is not a graph slug; nothing was changed.')
+    if (!workspace.listed) return refuse('pick.unlisted')
+    if ((await mode()) === 'off') return refuse('pick.off')
+    if (graph !== null && !GRAPH_SLUG.test(graph)) return refuse('pick.badSlug')
     // Only a graph Loom lists for the signed-in account, checked against a fresh-enough list.
     const { secret, enrollment, credentials } = readEnrollment(dataHome())
-    if (!secret || enrollment.connection !== 'connected') return refuse('Loom is not signed in; nothing was changed.')
+    if (!secret || enrollment.connection !== 'connected') return refuse('pick.signedOut')
     const account = accountOf(secret)
-    if (!account) {
-      return refuse('This sign-in has no Loom account id (an older token-only setup). Log in again to pick a graph; nothing was changed.')
-    }
-    if (graph !== null && exposes(graph, credentials)) return refuse('That graph looks like a credential; nothing was changed.')
+    if (!account) return refuse('pick.noAccount')
+    if (graph !== null && exposes(graph, credentials)) return refuse('pick.credential')
     const listed = (await graphs(secret, credentials, false)).value
-    if (!listed) return refuse('The graph list could not be loaded, so the pick cannot be checked; nothing was changed.')
-    if (!listed.graphs.some((g) => g.slug === graph)) return refuse('That graph is not in your Loom graph list; nothing was changed.')
+    if (!listed) return refuse('pick.listFailed')
+    if (!listed.graphs.some((g) => g.slug === graph)) return refuse('pick.notInList')
     // The list took a moment: the sign-in may have changed meanwhile (another account, a sign-out).
     const still = () => {
       const now = readEnrollment(dataHome())
@@ -700,7 +777,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         (graph === null || !exposes(graph, now.credentials))
       )
     }
-    if (!still()) return refuse('The Loom sign-in changed while the graph list loaded; nothing was changed.')
+    if (!still()) return refuse('pick.signinChanged')
     const key = pickKey(workspace.id)
     // Takes a stored pick back. A failed delete is overwritten with a value storedPick never
     // accepts (not null, which is personal memory); only if that fails too does the slug stay,
@@ -714,11 +791,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return (await orca.storage.set(key, { revoked: true }).then(() => true, () => false)) ? 'gone' : 'stuck'
       })
       return refuse(
-        outcome === 'newer'
-          ? 'The Loom sign-in changed while the pick was saved; a newer pick for this workspace replaced it.'
-          : outcome === 'gone'
-            ? 'The Loom sign-in changed while the pick was saved; the pick was not kept.'
-            : 'The Loom sign-in changed while the pick was saved, and the pick could not be removed; it will not be used while it matches a credential.'
+        outcome === 'newer' ? 'pick.replaced' : outcome === 'gone' ? 'pick.notKept' : 'pick.stuck'
       )
     }
     // Stored only once it is checked, so a refused pick never reaches a later launch; never over
@@ -736,9 +809,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       await removeIfSecret(key)
       return 'failed'
     })
-    if (stored === 'newer') return refuse('A newer pick for this workspace was saved meanwhile; nothing was changed.')
-    if (stored === 'changed') return refuse('The Loom sign-in changed while the graph list loaded; nothing was changed.')
-    if (stored === 'failed') return refuse('The pick could not be saved; nothing was changed.')
+    if (stored === 'newer') return refuse('pick.newer')
+    if (stored === 'changed') return refuse('pick.signinChanged')
+    if (stored === 'failed') return refuse('pick.failed')
     // The sign-in can change while storage writes or while the reply's status is read: checked
     // after each, with no await between the last check and the reply. The reply never names the
     // slug, so it cannot echo one that has just become a credential.
@@ -747,7 +820,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!still()) return takeBack()
     return {
       applied: 'env',
-      message: `New agents in this workspace should start with ${GRAPH_ENV} set to the picked graph and ${GRAPH_ROOT_ENV} to this workspace's real path. loom-memory 0.6.0 captures to that graph inside the workspace.`,
+      message: 'pick.saved',
       status: shown
     }
   })
@@ -796,14 +869,23 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.commands.register('loom.status', async () => {
     const s = await status(true)
-    if (s.connection !== 'connected') return `Loom: ${s.connection.replace('_', ' ')}.`
-    const where = s.destination.known ? (s.destination.graph ?? 'personal') : 'unknown'
-    return `Loom: ${s.accountName ?? s.userId ?? 'signed in'} · graph ${where} · ${s.queue.events ?? '?'} queued`
+    const lang = langNow()
+    if (s.connection !== 'connected') return say(lang, `cmd.${s.connection}`)
+    const where = s.destination.known ? (s.destination.graph ?? say(lang, 'word.personalLower')) : say(lang, 'word.unknown')
+    const account = s.accountName ?? s.userId ?? say(lang, 'bar.signedIn')
+    return say(lang, 'cmd.connected', { account, where, queued: s.queue.events ?? '?' })
   })
+
+  try {
+    orca.settings.onDidChange(() => {
+      void refreshLang()
+    })
+  } catch {
+    // A host without settings keeps the language a panel already reported.
+  }
 
   // A plugin with main and status bar items keeps its worker running while it is enabled.
   connectionChanged()
-  void status().catch(() => undefined)
   const timer = setInterval(() => {
     void barTask(ensureBarSafe)
     void status().catch(() => undefined)
@@ -890,6 +972,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     pressKeys.clear()
     for (const w of watchers) w.close()
   }
+  return (async () => {
+    await restoreLanguage()
+    languageSetting = await setting<string>('language', 'auto')
+    await status().catch(() => undefined)
+  })()
 }
 
 let stopTimer: (() => void) | null = null

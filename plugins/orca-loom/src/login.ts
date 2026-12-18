@@ -17,13 +17,14 @@ export const LOGIN_LINK = /^http:\/\/127\.0\.0\.1:\d{4,5}\/login\/[A-Za-z0-9_-]{
 
 export type LoginAnswer = { kind: 'link'; url: string } | { kind: 'connected' } | { kind: 'error'; message: string }
 
-export const NO_CLI = 'loom-memory is not enabled in Claude Code. Install and enable the loom-memory plugin there, then try again.'
-export const MANY_CLI = 'More than one loom-memory is enabled in Claude Code, so none is run. Leave one enabled, then try again.'
-export const OUTSIDE_CLI = "The enabled loom-memory is not inside Claude Code's plugin cache, so it is not run."
-export const DEV_CLI = 'LOOM_MEMORY_CLI does not name an existing cli.js by its full path.'
-export const MANY_INSTALLS = 'Claude Code lists more than one install of the enabled loom-memory, so none is run. Reinstall loom-memory in Claude Code, then try again.'
-export const OLD_CLI = 'This loom-memory cannot sign in from Orca. Update the loom-memory plugin to 0.4.6 or later.'
-export const NO_LINK = 'loom-memory could not prepare a login link. Check the network connection and press Log in again.'
+// Stable codes. The panel draws the sentence in its language (src/i18n.ts).
+export const NO_CLI = 'login.noCli'
+export const MANY_CLI = 'login.manyCli'
+export const OUTSIDE_CLI = 'login.outsideCli'
+export const DEV_CLI = 'login.devCli'
+export const MANY_INSTALLS = 'login.manyInstalls'
+export const OLD_CLI = 'login.oldCli'
+export const NO_LINK = 'login.noLink'
 
 export type CliChoice = { cli: string; dev: boolean } | { error: string }
 
