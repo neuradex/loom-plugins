@@ -1,6 +1,6 @@
 # Loom for Orca
 
-An Orca plugin (`loom-orca`, version 1.0.0) that shows the state of the **loom-memory** agent plugin
+An Orca plugin (`loom-orca`, version 1.0.1) that shows the state of the **loom-memory** agent plugin
 (`plugins/loom-memory`) inside Orca.
 
 - **Panel** (`src/panel.tsx`, components UI, right sidebar "Loom"): whether loom-memory is
@@ -149,7 +149,10 @@ version, those files and that access. This release was not installed on a host: 
 prepared it has no plugin service.
 
 Picking a graph still only sets `LOOM_MEMORY_GRAPH` and `LOOM_MEMORY_GRAPH_ROOT` for the next
-agent in that workspace. Tests cover that hook. It has not been checked on a real Orca launch.
+agent in that workspace. Tests cover that hook. On a real launch of commit c7d3a9e1, choosing
+Personal set `LOOM_MEMORY_GRAPH` to an empty string and `LOOM_MEMORY_GRAPH_ROOT` to that
+workspace's path, and loom-memory read those variables and chose Personal.
+With no pick, both variables were absent.
 
 ## Check the graph env without moving focus
 
