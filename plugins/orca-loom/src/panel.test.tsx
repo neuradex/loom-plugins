@@ -4,7 +4,7 @@ import { realpathSync } from 'node:fs'
 import { fakeLoom, makeHome } from './fixtures/home.ts'
 import { EXPIRED, REMOTE, SIGNED_IN, SIGNED_OUT } from './fixtures/status.ts'
 import * as panel from './panel.tsx'
-import { CONFIG_HELP, PERSONAL, REJECTED_HELP } from './panel.tsx'
+import { CONFIG_HELP, OTHER_COMPUTER_NOTE, PERSONAL, REJECTED_HELP } from './panel.tsx'
 import * as main from './worker.ts'
 
 let view: TestPanel | undefined
@@ -55,6 +55,7 @@ test('signed out: Log in opens loom-memory’s login link, only on a press, with
   await view.settled()
   await host.deliver()
   assert.ok(shows(view, 'Not signed in'))
+  assert.ok(shows(view, OTHER_COMPUTER_NOTE))
   // Nothing asks for the link before the press.
   assert.ok(!asked.some((a) => a.startsWith('link')), JSON.stringify(asked))
   assert.equal(host.callsOf('shell.openExternal').length, 0)
@@ -62,6 +63,7 @@ test('signed out: Log in opens loom-memory’s login link, only on a press, with
   assert.deepEqual(host.callsOf('shell.openExternal'), [{ url: LINK }])
   assert.ok(asked.includes('link:key-1'), JSON.stringify(asked))
   assert.ok(shows(view, 'Finish signing in in the browser. This panel shows Signed in by itself when it is done.'))
+  assert.ok(shows(view, OTHER_COMPUTER_NOTE))
   assert.ok(!JSON.stringify(view.tree()).includes('FAKE-LOGIN-KEY'), 'the login link was drawn')
   assert.ok(!JSON.stringify(view.persisted).includes('key-1'), 'the press key was persisted')
   assert.deepEqual(view.errors, [])

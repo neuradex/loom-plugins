@@ -1791,12 +1791,17 @@ test('root: another account\'s launch gets neither variable', async () => {
 })
 
 test('root: concurrent launches each get their own root', async () => {
-  // wt-1's pick read waits until wt-2's launch has read its own root and finished, so the two
-  // launches interleave: wt-1 reads its root, then wt-2 runs whole, then wt-1 goes on.
+  // wt-1 reads its root, then waits inside the pick read. wt-2 runs whole during that wait, then
+  // wt-1 goes on. The startup status also reads the focused workspace's pick, so that read is
+  // finished before the gate is armed. A launch's fire waits until every host call returns, so
+  // the gate is released by a timer check, not by awaiting either launch.
   let release!: () => void
   const gate = new Promise<void>((done) => (release = done))
+  let arm = false
+  let signaled = false
+  let wt2Read = false
+  const launchOrder: string[] = []
   const store = new Map<string, unknown>([['pick:wt-1', ACME()], ['pick:wt-2', ACME()]])
-  const order: string[] = []
   const { host, workspace } = setup({
     rows: (path) => {
       mkdirSync(join(dirname(path), 'other'))
@@ -1807,20 +1812,48 @@ test('root: concurrent launches each get their own root', async () => {
     },
     results: () => ({
       'storage.get': async ({ key }: { key: string }) => {
-        order.push(key)
-        if (key === 'pick:wt-1') await gate
+        if (arm && (key === 'pick:wt-1' || key === 'pick:wt-2')) launchOrder.push(key)
+        if (arm && key === 'pick:wt-1') {
+          signaled = true
+          await gate
+        }
+        if (key === 'pick:wt-2') wt2Read = true
         return { value: store.get(key) ?? null }
       }
     })
   })
-  worker = await mountWorker(main, { host })
-  const first = launchEnv(worker, 'wt-1')
-  const second = launchEnv(worker, 'wt-2')
-  setTimeout(release, 200)
-  await Promise.all([first, second])
-  assert.deepEqual(order.slice(-2), ['pick:wt-1', 'pick:wt-2'], 'the launches did not interleave')
-  assert.equal((await first).LOOM_MEMORY_GRAPH_ROOT, realpathSync(workspace))
-  assert.equal((await second).LOOM_MEMORY_GRAPH_ROOT, realpathSync(join(dirname(workspace), 'other')))
+  const until = (ready: () => boolean, ms: number) =>
+    new Promise<boolean>((done) => {
+      const start = Date.now()
+      const timer = setInterval(() => {
+        if (ready()) {
+          clearInterval(timer)
+          done(true)
+        } else if (Date.now() - start >= ms) {
+          clearInterval(timer)
+          done(false)
+        }
+      }, 10)
+    })
+  try {
+    worker = await mountWorker(main, { host })
+    await worker.request('loom.status', {})
+    arm = true
+    const first = launchEnv(worker, 'wt-1')
+    assert.equal(await until(() => signaled, 2000), true, 'wt-1 launch did not reach its pick read')
+    const second = launchEnv(worker, 'wt-2')
+    assert.equal(await until(() => wt2Read, 2000), true, 'wt-2 did not read its pick while wt-1 waited')
+    release()
+    const firstEnv = await first
+    const secondEnv = await second
+    assert.deepEqual(launchOrder, ['pick:wt-1', 'pick:wt-2'], 'the launches did not interleave')
+    assert.equal(firstEnv.LOOM_MEMORY_GRAPH, 'acme')
+    assert.equal(secondEnv.LOOM_MEMORY_GRAPH, 'acme')
+    assert.equal(firstEnv.LOOM_MEMORY_GRAPH_ROOT, realpathSync(workspace))
+    assert.equal(secondEnv.LOOM_MEMORY_GRAPH_ROOT, realpathSync(join(dirname(workspace), 'other')))
+  } finally {
+    release()
+  }
 })
 
 test('root: a token that rotates after the root is read keeps both variables out', async () => {
