@@ -57,9 +57,13 @@ declare module 'orca' {
     /** Reads loom-memory's state; `refresh` asks Loom for the graph list again. `workspaceId`
      * (dev requests; the panel never sends it) reads that workspace instead of the focused one,
      * without posting to the panel or the status bar. `language` is the language the panel is
-     * drawing; the worker uses it for the status bar and the loom.status command. A named dev
+     * drawing; `orcaLocale` is Orca's UI language as the panel read it (empty when Orca gave
+     * none). The worker uses both for the status bar and the loom.status command. A named dev
      * read does not change that language. */
-    'loom.status': { input: { refresh?: boolean; workspaceId?: string; language?: 'en' | 'ko' | 'ja' }; output: LoomStatus }
+    'loom.status': {
+      input: { refresh?: boolean; workspaceId?: string; language?: 'en' | 'ko' | 'ja'; orcaLocale?: string }
+      output: LoomStatus
+    }
     /** Picks a graph (null = personal memory) for the workspace the panel showed; refused when
      * focus has moved since. `clear` forgets the pick. `named` (dev requests; the panel never
      * sends it) picks for the workspace `workspaceId` names, focused or not, if Orca lists it. */

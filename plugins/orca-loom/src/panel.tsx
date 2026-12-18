@@ -72,7 +72,7 @@ function accept(next: LoomStatus): void {
 
 async function load(refresh = false): Promise<void> {
   try {
-    accept(await plugin.request('loom.status', { refresh, language: panelLang() }))
+    accept(await plugin.request('loom.status', { refresh, language: panelLang(), orcaLocale: orcaLocale() }))
     set(error, null)
   } catch {
     set(error, 'panel.noAnswer')

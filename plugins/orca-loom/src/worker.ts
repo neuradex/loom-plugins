@@ -4,7 +4,9 @@
 //
 // loom.ts keeps the credential in a Secret that nothing here returns, stores or logs. Text the
 // panel shows is a stable code from src/i18n.ts; the panel draws it. The status bar and the
-// loom.status command use the language the panel reported, or this process until then.
+// loom.status command use the panel's language: an en, ko or ja setting, else the Orca UI
+// language the panel reported, else the language that panel chose. This process's locale is
+// not an input. Orca does not give its UI language to the worker.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, lstatSync, readlinkSync, statSync, watch, type FSWatcher } from 'node:fs'
@@ -22,7 +24,7 @@ import {
   type Graphs,
   type Secret
 } from './loom.ts'
-import { isLang, resolveLang, runtimeLocale, say, type Lang } from './i18n.ts'
+import { isLang, resolveLang, say, type Lang } from './i18n.ts'
 import { findLoomMemoryCli, liveLink, NO_LINK, realHome, runLogin, type LoginAnswer, type LoginRun } from './login.ts'
 
 export const STATUS_ITEM = 'loom-status'
@@ -267,7 +269,7 @@ export function statusText(graph: string, mark: string): string {
   return `Loom: ${shown} ${mark}`
 }
 
-export default function activate(orca: OrcaWorkerApi): void {
+export default function activate(orca: OrcaWorkerApi): Promise<void> {
   let graphsCache: { credential: string; at: number; value: Graphs } | null = null
   let seq = 0
   /** pickGraph requests are numbered as they start. Per pick key, `owner` is the request whose
@@ -319,19 +321,74 @@ export default function activate(orca: OrcaWorkerApi): void {
     return value === 'off' || value === 'loom-yml' ? 'off' : 'env'
   }
 
-  /** Language the panel last reported. It already applied Orca's UI language and the setting. */
-  let reported: Lang | null = null
-  /** Language used until a panel reports one: the setting if it names en, ko or ja, else this process. */
-  let fallbackLang: Lang = resolveLang({ runtime: runtimeLocale() })
-  const langNow = () => reported ?? fallbackLang
-  function noteLanguage(language: unknown): void {
-    if (isLang(language)) reported = language
+  /** Plugin setting `language`, read at startup and on change. auto until then. */
+  let languageSetting = 'auto'
+  /** Orca's UI language as the panel last read it. Null until a panel reports; '' when Orca gave none. */
+  let orcaTag: string | null = null
+  /** Language the panel resolved when it last spoke. Kept when Orca's language is not en, ko or ja. */
+  let panelChoice: Lang | null = null
+  /** A panel report arrived, so a storage read still in flight must not overwrite it. */
+  let languageReports = 0
+  let languageWrite = false
+  let languageDirty = false
+  const LANGUAGE_KEY = 'loom.language'
+  /** Same rule as the panel. This process's locale is never an input: it is not Orca's UI language,
+   * and before a panel has spoken the bar would otherwise diverge from an English Orca. */
+  const langNow = (): Lang =>
+    resolveLang({
+      setting: languageSetting,
+      orca: orcaTag === null ? undefined : orcaTag,
+      runtime: panelChoice ?? undefined
+    })
+  function acceptOrcaTag(value: string): string | null {
+    const tag = value.trim()
+    if (tag === '') return ''
+    return /^[A-Za-z]{1,8}(?:[_-][A-Za-z0-9]{1,8}){0,3}$/.test(tag) ? tag : null
+  }
+  function noteLanguage(language: unknown, orcaLocale: unknown): void {
+    const tag = typeof orcaLocale === 'string' ? acceptOrcaTag(orcaLocale) : null
+    if (!isLang(language) && tag === null) return
+    languageReports += 1
+    if (isLang(language)) panelChoice = language
+    if (tag !== null) orcaTag = tag
+    void persistLanguage()
+  }
+  function languageRecord(): { lang?: Lang; orca?: string } | null {
+    const value: { lang?: Lang; orca?: string } = {}
+    if (panelChoice) value.lang = panelChoice
+    if (orcaTag !== null) value.orca = orcaTag
+    return value.lang || value.orca !== undefined ? value : null
+  }
+  async function persistLanguage(): Promise<void> {
+    languageDirty = true
+    if (languageWrite) return
+    languageWrite = true
+    try {
+      while (languageDirty) {
+        languageDirty = false
+        const value = languageRecord()
+        if (!value) continue
+        await orca.storage.set(LANGUAGE_KEY, value).catch(() => undefined)
+      }
+    } finally {
+      languageWrite = false
+      if (languageDirty) void persistLanguage()
+    }
+  }
+  async function restoreLanguage(): Promise<void> {
+    const value = await orca.storage.get(LANGUAGE_KEY).catch(() => null)
+    if (languageReports > 0 || !value || typeof value !== 'object') return
+    const record = value as { lang?: unknown; orca?: unknown }
+    if (isLang(record.lang)) panelChoice = record.lang
+    if (typeof record.orca === 'string') {
+      const tag = acceptOrcaTag(record.orca)
+      if (tag !== null) orcaTag = tag
+    }
   }
   async function refreshLang(): Promise<void> {
-    const next = resolveLang({ setting: await setting<string>('language', 'auto'), runtime: runtimeLocale() })
-    const changed = next !== fallbackLang
-    fallbackLang = next
-    if (changed && reported === null) await status().catch(() => undefined)
+    const before = langNow()
+    languageSetting = await setting<string>('language', 'auto')
+    if (langNow() !== before) await status().catch(() => undefined)
   }
 
   async function list(): Promise<List> {
@@ -551,7 +608,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const refresh = input?.refresh === true
     // The panel's own read carries the language it resolved. A named dev read does not retarget the bar.
     if (typeof input?.workspaceId !== 'string') {
-      noteLanguage(input?.language)
+      noteLanguage(input?.language, input?.orcaLocale)
       return status(refresh)
     }
     return status(refresh, { workspace: await named(input.workspaceId) })
@@ -821,17 +878,14 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   try {
     orca.settings.onDidChange(() => {
-      reported = null
       void refreshLang()
     })
   } catch {
-    // A host without settings keeps the runtime locale until a panel reports a language.
+    // A host without settings keeps the language a panel already reported.
   }
 
   // A plugin with main and status bar items keeps its worker running while it is enabled.
   connectionChanged()
-  void refreshLang()
-  void status().catch(() => undefined)
   const timer = setInterval(() => {
     void barTask(ensureBarSafe)
     void status().catch(() => undefined)
@@ -918,6 +972,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     pressKeys.clear()
     for (const w of watchers) w.close()
   }
+  return (async () => {
+    await restoreLanguage()
+    languageSetting = await setting<string>('language', 'auto')
+    await status().catch(() => undefined)
+  })()
 }
 
 let stopTimer: (() => void) | null = null

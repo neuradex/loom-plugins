@@ -2121,6 +2121,76 @@ test('when the sign-in finishes, the panel is sent a signed-in status by itself'
   assert.ok(!leaks(worker), 'a token reached the panel, storage or logs')
 })
 
+/** Runs `body` while `Intl` reports `locale` as the machine locale. */
+async function withMachineLocale<T>(locale: string, body: () => Promise<T>): Promise<T> {
+  const Real = Intl.DateTimeFormat
+  const original = Real.prototype.resolvedOptions
+  Real.prototype.resolvedOptions = function resolvedOptions(this: Intl.DateTimeFormat) {
+    return { ...original.call(this), locale }
+  }
+  try {
+    return await body()
+  } finally {
+    Real.prototype.resolvedOptions = original
+  }
+}
+
+async function putSetting(host: { worker: { call: (method: string, params: object) => Promise<unknown> }; idle: () => Promise<void> }, key: string, value: string): Promise<void> {
+  await host.worker.call('settings.set', { key, value })
+  await host.idle()
+}
+
+test('a Japanese machine locale does not pull the status bar or loom.status off an English panel', async () => {
+  await withMachineLocale('ja-JP', async () => {
+    const { host } = setup({ connected: false })
+    worker = await mountWorker(main, { host })
+    const before = host.callsOf('statusBar.update').at(-1) as { tooltip: string }
+    assert.equal(before.tooltip, say('en', 'bar.signedOut'))
+    assert.equal(await worker.command('loom.status'), say('en', 'cmd.not_connected'))
+    assert.ok(!before.tooltip.includes('未ログイン') && !before.tooltip.includes('ログイン'))
+    // What the English panel sends. A later graphMode change must not drop this.
+    await worker.request('loom.status', { language: 'en', orcaLocale: 'en' })
+    await putSetting(host, 'graphMode', 'off')
+    assert.equal(await worker.command('loom.status'), say('en', 'cmd.not_connected'))
+    const after = host.callsOf('statusBar.update').at(-1) as { tooltip: string }
+    assert.equal(after.tooltip, say('en', 'bar.signedOut'))
+    assert.ok(!after.tooltip.includes('未ログイン') && !after.tooltip.includes('ログイン'))
+    // A named dev read carries no panel language and must not retarget the bar.
+    await worker.request('loom.status', { workspaceId: 'wt-1', language: 'ja', orcaLocale: 'ja-JP' })
+    assert.equal(await worker.command('loom.status'), say('en', 'cmd.not_connected'))
+    // Orca in a language this plugin does not speak stays English, not the machine locale.
+    await worker.request('loom.status', { language: 'en', orcaLocale: 'fr' })
+    await putSetting(host, 'graphMode', 'env')
+    assert.equal(await worker.command('loom.status'), say('en', 'cmd.not_connected'))
+    const french = host.callsOf('statusBar.update').at(-1) as { tooltip: string }
+    assert.equal(french.tooltip, say('en', 'bar.signedOut'))
+  })
+})
+
+test('a Japanese panel stays Japanese across a settings change and a new worker', async () => {
+  await withMachineLocale('en-US', async () => {
+    const { host } = setup({ connected: false })
+    worker = await mountWorker(main, { host })
+    await worker.request('loom.status', { language: 'ja', orcaLocale: 'ja-JP' })
+    await putSetting(host, 'graphMode', 'off')
+    assert.equal(await worker.command('loom.status'), say('ja', 'cmd.not_connected'))
+    const bar = host.callsOf('statusBar.update').at(-1) as { tooltip: string; text: string }
+    assert.equal(bar.tooltip, say('ja', 'bar.signedOut'))
+    assert.equal(bar.text, 'Loom: 個人 ✗')
+    assert.ok(!bar.tooltip.includes('not signed in'))
+    await worker.deactivate()
+    worker = await mountWorker(main, { host })
+    assert.equal(await worker.command('loom.status'), say('ja', 'cmd.not_connected'))
+    // Back to automatic: Orca's UI language is still Japanese, so the machine locale (English) does not win.
+    await putSetting(host, 'language', 'en')
+    assert.equal(await worker.command('loom.status'), say('en', 'cmd.not_connected'))
+    await putSetting(host, 'language', 'auto')
+    assert.equal(await worker.command('loom.status'), say('ja', 'cmd.not_connected'))
+    const again = host.callsOf('statusBar.update').at(-1) as { tooltip: string }
+    assert.equal(again.tooltip, say('ja', 'bar.signedOut'))
+  })
+})
+
 test('random orders of presses, dev requests, listeners coming and going, and sign-ins and sign-outs', async () => {
   type Action = 'press' | 'bare' | 'up' | 'down' | 'signIn' | 'signOut'
   await fc.assert(
