@@ -747,7 +747,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!still()) return takeBack()
     return {
       applied: 'env',
-      message: `New agents in this workspace should start with ${GRAPH_ENV} set to the picked graph and ${GRAPH_ROOT_ENV} to this workspace's real path (not yet checked on a real Orca launch). loom-memory 0.6.0 captures to that graph inside the workspace.`,
+      message: `New agents in this workspace should start with ${GRAPH_ENV} set to the picked graph and ${GRAPH_ROOT_ENV} to this workspace's real path. loom-memory 0.6.0 captures to that graph inside the workspace.`,
       status: shown
     }
   })

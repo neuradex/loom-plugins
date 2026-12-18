@@ -1,10 +1,12 @@
 import type { PluginRequests } from 'orca'
 import { afterEach, assert, hostError, mockHost, mount, mountWorker, test, type TestPanel, type TestWorker } from 'orca/testing'
-import { realpathSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { fakeLoom, makeHome } from './fixtures/home.ts'
 import { EXPIRED, REMOTE, SIGNED_IN, SIGNED_OUT } from './fixtures/status.ts'
 import * as panel from './panel.tsx'
-import { CONFIG_HELP, OTHER_COMPUTER_NOTE, PERSONAL, REJECTED_HELP } from './panel.tsx'
+import { CONFIG_HELP, englishRelativeTime, LAUNCH_OBSERVED, OTHER_COMPUTER_NOTE, PERSONAL, REJECTED_HELP } from './panel.tsx'
 import * as main from './worker.ts'
 
 let view: TestPanel | undefined
@@ -211,6 +213,73 @@ test('an older status arriving late does not replace a newer one', async () => {
   view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => SIGNED_IN } }) })
   await view.post('loom.status', { ...SIGNED_OUT, seq: 1 })
   assert.ok(shows(view, 'someone@example.com'))
+})
+
+/** Calls that omit a locale get Japanese, so a formatter that follows the OS locale fails these tests. */
+function japaneseDefaultLocale(): () => void {
+  const Real = Intl.RelativeTimeFormat
+  function Patched(locales?: Intl.LocalesArgument, options?: Intl.RelativeTimeFormatOptions): Intl.RelativeTimeFormat {
+    const locale = locales == null || (Array.isArray(locales) && locales.length === 0) ? 'ja-JP' : locales
+    return Reflect.construct(Real, [locale, options], Real) as Intl.RelativeTimeFormat
+  }
+  Patched.prototype = Real.prototype
+  Object.setPrototypeOf(Patched, Real)
+  Patched.supportedLocalesOf = Real.supportedLocalesOf
+  Intl.RelativeTimeFormat = Patched as unknown as typeof Intl.RelativeTimeFormat
+  return () => {
+    Intl.RelativeTimeFormat = Real
+  }
+}
+
+test('the panel states the two checked launches and no longer says a launch is unchecked', async () => {
+  view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => SIGNED_IN } }) })
+  const tree = JSON.stringify(view.tree())
+  assert.ok(tree.includes(LAUNCH_OBSERVED), tree)
+  assert.ok(!tree.includes('not yet checked'), tree)
+  assert.ok(!tree.includes('has not been checked'), tree)
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+  for (const file of ['README.md', 'orca-plugin.json', 'src/panel.tsx', 'src/worker.ts']) {
+    const text = readFileSync(join(root, file), 'utf8')
+    assert.ok(!text.includes('not yet checked'), file)
+    assert.ok(!text.includes('has not been checked'), file)
+  }
+  const readme = readFileSync(join(root, 'README.md'), 'utf8').replace(/\s+/g, ' ')
+  assert.ok(readme.includes('c7d3a9e1'))
+  assert.ok(readme.includes('empty string'))
+  assert.ok(readme.includes('read those variables and chose Personal'))
+  assert.ok(readme.includes('both variables were absent'))
+  assert.equal(JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8')).version, '1.0.1')
+})
+
+test('relative upload times stay English when the default locale is Japanese', async () => {
+  const now = 1_700_000_000_000
+  const japanese = new Intl.RelativeTimeFormat('ja-JP', { numeric: 'always', style: 'narrow' }).format(-0, 'second')
+  assert.equal(japanese, '0秒前')
+  const restoreLocale = japaneseDefaultLocale()
+  const clock = Date.now
+  Date.now = () => now
+  try {
+    assert.equal(englishRelativeTime(now, now), '0 seconds ago')
+    assert.equal(englishRelativeTime(now - 1, now), '0 seconds ago')
+    assert.equal(englishRelativeTime(now - 5 * 60_000, now), '5 minutes ago')
+    assert.equal(englishRelativeTime(now + 3_600_000, now), 'in 1 hour')
+    assert.notEqual(englishRelativeTime(now - 1, now), japanese)
+    const status: LoomStatus = {
+      ...SIGNED_IN,
+      queue: { events: 4, allEvents: 7, lastUpload: now - 1, lastUploadAny: now - 5 * 60_000 }
+    }
+    view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => status } }) })
+    assert.ok(shows(view, '0 seconds ago'))
+    assert.ok(shows(view, '5 minutes ago'))
+    const tree = JSON.stringify(view.tree())
+    assert.ok(!tree.includes('秒'), tree)
+    assert.ok(!tree.includes('分'), tree)
+    assert.ok(!tree.includes('RelativeTime'), tree)
+    assert.ok(!tree.includes(japanese), tree)
+  } finally {
+    Date.now = clock
+    restoreLocale()
+  }
 })
 
 test('against the real worker: signed in, picks a graph, the launch gets it', async () => {

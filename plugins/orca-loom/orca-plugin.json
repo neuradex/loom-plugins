@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "loom-orca",
   "name": "Loom",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Shows Loom memory's sign-in, graph and upload queue in Orca, and picks a graph per workspace. Needs the loom-memory agent plugin.",
   "author": { "name": "Neuradex" },
   "repository": "https://github.com/neuradex/loom-plugins",
@@ -47,7 +47,7 @@
       {
         "key": "graphMode",
         "title": "Graph selection",
-        "description": "What picking a graph in the Loom panel does. env: new agents in the workspace should start with LOOM_MEMORY_GRAPH set, and LOOM_MEMORY_GRAPH_ROOT set to the workspace's real path, for the account that picked it (loom-memory 0.6.0 reads both; not yet checked on a real Orca launch). off: nothing. The plugin never writes .loom.yml; it only shows which one applies.",
+        "description": "What picking a graph in the Loom panel does. env: new agents in the workspace should start with LOOM_MEMORY_GRAPH set, and LOOM_MEMORY_GRAPH_ROOT set to the workspace's real path, for the account that picked it (loom-memory 0.6.0 reads both). off: nothing. The plugin never writes .loom.yml; it only shows which one applies.",
         "type": "string",
         "default": "env",
         "enum": ["env", "off"],

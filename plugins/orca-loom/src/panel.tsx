@@ -9,7 +9,6 @@ import {
   KeyValue,
   plugin,
   read,
-  RelativeTime,
   Row,
   Select,
   set,
@@ -158,9 +157,42 @@ function connectionText(s: LoomStatus): { text: string; tone: 'success' | 'warni
   }
 }
 
+/** What a real Orca launch of commit c7d3a9e1 showed: Personal, and no pick. */
+export const LAUNCH_OBSERVED =
+  'On a real launch of commit c7d3a9e1, Personal set LOOM_MEMORY_GRAPH to an empty string and LOOM_MEMORY_GRAPH_ROOT to the workspace path, and loom-memory read those variables and chose Personal. With no pick, both variables were absent.'
+
 function modeText(s: LoomStatus): string {
-  if (s.graphMode === 'env') return 'Should start new agents here with LOOM_MEMORY_GRAPH set, and LOOM_MEMORY_GRAPH_ROOT to this workspace’s real path (not yet checked on a real Orca launch). loom-memory 0.6.0 uses the graph inside that folder.'
+  if (s.graphMode === 'env') return `Should start new agents here with LOOM_MEMORY_GRAPH set, and LOOM_MEMORY_GRAPH_ROOT to this workspace’s real path. loom-memory 0.6.0 uses the graph inside that folder. ${LAUNCH_OBSERVED}`
   return 'Graph selection is off in Settings.'
+}
+
+const RELATIVE_UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
+  ['year', 365 * 24 * 60 * 60 * 1000],
+  ['month', 30 * 24 * 60 * 60 * 1000],
+  ['week', 7 * 24 * 60 * 60 * 1000],
+  ['day', 24 * 60 * 60 * 1000],
+  ['hour', 60 * 60 * 1000],
+  ['minute', 60 * 1000],
+  ['second', 1000]
+]
+
+/** English relative time. This panel's sentences are English. The host RelativeTime follows the
+ * operating-system locale, which drew those sentences with "0秒前". */
+export function englishRelativeTime(at: number, now = Date.now()): string {
+  const delta = at - now
+  let unit: Intl.RelativeTimeFormatUnit = 'second'
+  let size = 1000
+  for (const [name, ms] of RELATIVE_UNITS) {
+    if (Math.abs(delta) >= ms) {
+      unit = name
+      size = ms
+      break
+    }
+  }
+  let value = Math.round(delta / size)
+  // A negative zero is "0 seconds ago". A positive zero is "in 0 seconds".
+  if (value === 0 && delta <= 0) value = -0
+  return new Intl.RelativeTimeFormat('en', { numeric: 'always', style: 'long' }).format(value, unit)
 }
 
 export default function Panel() {
@@ -268,7 +300,9 @@ export default function Panel() {
         {s.queue.events === null ? (
           <Text size="sm">unknown</Text>
         ) : s.queue.lastUpload ? (
-          <RelativeTime at={s.queue.lastUpload} muted />
+          <Text size="sm" muted>
+            {englishRelativeTime(s.queue.lastUpload)}
+          </Text>
         ) : (
           <Text size="sm">none yet</Text>
         )}
@@ -280,7 +314,9 @@ export default function Panel() {
         {s.queue.allEvents === null ? (
           <Text size="sm">unknown</Text>
         ) : s.queue.lastUploadAny ? (
-          <RelativeTime at={s.queue.lastUploadAny} muted />
+          <Text size="sm" muted>
+            {englishRelativeTime(s.queue.lastUploadAny)}
+          </Text>
         ) : (
           <Text size="sm">none yet</Text>
         )}
