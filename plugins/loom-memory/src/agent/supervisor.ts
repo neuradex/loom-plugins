@@ -8,8 +8,11 @@ import { PLUGIN_VERSION } from "./version.js";
 
 const RECOVERY_MESSAGE = "The Loom worker stopped responding. Its connection is being recovered; saved experience is retained. This operation was not replayed. Before retrying a write, check whether it completed.";
 
-/** Per-call deadline; the worker's own (failure.ts TOOL_DEADLINE_MS) must end first. */
+/** 1 回の呼び出しの上限。ワーカー側 (failure.ts の TOOL_DEADLINE_MS) が先に終わること。 */
 export const SUPERVISOR_REQUEST_TIMEOUT_MS = 30_000;
+
+/** 最後の実際のツール呼び出しから、この時間ワーカーを使わなければプロセスを止める。 */
+export const WORKER_IDLE_MS = 5 * 60 * 1000;
 
 interface Worker {
 	client: Client;
@@ -22,15 +25,18 @@ interface Options {
 	requestTimeoutMs?: number;
 	healthTimeoutMs?: number;
 	heartbeatMs?: number;
+	idleMs?: number;
 }
 
-/** Keep the host's stdio connection outside the process that owns capture locks,
- * SQLite and network requests. A wedged worker must die before its replacement
- * can recover its lock. Never replay a request whose outcome is ambiguous.
+/** ホストとの stdio 接続は、キャプチャロック・SQLite・通信を持つプロセスの外に置く。
+ * 固まったワーカーは、置き換えがロックを取り戻す前に死ななければならない。
+ * 結果が曖昧な要求は再送しない。
+ * 実際の tools/list と tools/call だけがワーカーを起こし、心拍は既に動いているときだけ見る。
  */
 export function createSupervisedServer(workerPath: string, options: Options = {}) {
 	const timeout = options.requestTimeoutMs ?? SUPERVISOR_REQUEST_TIMEOUT_MS;
 	const healthTimeout = options.healthTimeoutMs ?? 15_000;
+	const idleMs = options.idleMs ?? WORKER_IDLE_MS;
 	const server = new Server({ name: "loom-memory", version: PLUGIN_VERSION }, {
 		capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS,
 	});
@@ -39,13 +45,17 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 	let retiring: Promise<void> = Promise.resolve();
 	let closed = false;
 	let checking = false;
+	let inFlight = 0;
+	let lastActivity = 0;
+	let idleTimer: ReturnType<typeof setTimeout> | undefined;
+	let spawned = 0;
 
 	async function stop(current: Worker): Promise<void> {
 		if (worker === current) worker = undefined;
 		if (!current.stopping) {
 			current.stopping = (async () => {
-				// The SDK closes stdin, then uses the owned ChildProcess handle for
-				// TERM/KILL. Its close() can return just after KILL; also await exit.
+				// SDK は stdin を閉じ、所有する ChildProcess で TERM/KILL する。
+				// close() は KILL の直後に戻ることがあるので、終了も待つ。
 				await current.transport.close();
 				let timer: ReturnType<typeof setTimeout> | undefined;
 				try {
@@ -55,7 +65,7 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 				} finally { clearTimeout(timer); }
 			})();
 			retiring = current.stopping.catch(error => { closed = true; throw error; });
-			// Callers observe the failure; avoid an unhandled rejection while idle.
+			// 呼び出し側が失敗を見る。待機中の未処理拒否は避ける。
 			void retiring.catch(() => {});
 		}
 		await current.stopping;
@@ -68,12 +78,12 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 		starting = (async () => {
 			await retiring;
 			if (closed) throw new Error("Loom supervisor is closed.");
+			spawned++;
 			const transport = new StdioClientTransport({ command: process.execPath,
 				args: [workerPath, "mcp-worker"], stderr: "pipe",
 				env: Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
 			});
-			// Drain diagnostics so a full stderr pipe cannot stall the worker. Do not
-			// relay raw exceptions, credentials or repeated recovery notices to users.
+			// 診断は捨てる。stderr が詰まるとワーカーが止まる。生の例外・資格情報・繰り返しの回復通知は利用者に出さない。
 			transport.stderr?.on("data", () => {});
 			let finish!: () => void;
 			const current: Worker = { client: new Client({ name: "loom-supervisor", version: PLUGIN_VERSION }),
@@ -92,11 +102,50 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 		try { return await starting; } finally { starting = undefined; }
 	}
 
-	async function request<T>(fn: (client: Client) => Promise<T>): Promise<T> {
-		const current = await ready();
-		try { return await fn(current.client); }
-		catch (error) { await stop(current); throw error; }
+	function clearIdleTimer(): void {
+		if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; }
 	}
+
+	function scheduleIdle(delay = idleMs): void {
+		clearIdleTimer();
+		if (closed) return;
+		idleTimer = setTimeout(() => { void considerIdle(); }, delay);
+	}
+
+	async function considerIdle(): Promise<void> {
+		idleTimer = undefined;
+		if (closed || !worker) return;
+		// 進行中の実呼び出しと心拍の最中は止めない。終わってから改めて判定する。
+		if (inFlight > 0 || checking || starting) { scheduleIdle(Math.min(50, idleMs)); return; }
+		const waited = Date.now() - lastActivity;
+		if (waited < idleMs) { scheduleIdle(idleMs - waited); return; }
+		const current = worker;
+		if (!current) return;
+		try { await stop(current); } catch { /* 停止の失敗は close 側でも見る */ }
+	}
+
+	async function request<T>(fn: (client: Client) => Promise<T>): Promise<T> {
+		inFlight++;
+		try {
+			const current = await ready();
+			try { return await fn(current.client); }
+			catch (error) { await stop(current); throw error; }
+		} finally {
+			inFlight--;
+			lastActivity = Date.now();
+			if (inFlight === 0) scheduleIdle();
+		}
+	}
+
+	async function probe(): Promise<void> {
+		const current = worker;
+		if (!current || current.ended || closed) return;
+		try {
+			await current.client.callTool({ name: "memory_status", arguments: {}, _meta: { [HEARTBEAT_META]: true } }, undefined,
+				{ timeout: healthTimeout, maxTotalTimeout: healthTimeout });
+		} catch { await stop(current); }
+	}
+
 	server.setRequestHandler(ListToolsRequestSchema, async (message, extra) => {
 		try { return await request(client => client.listTools(message.params, { timeout, maxTotalTimeout: timeout, signal: extra.signal })); }
 		catch { throw new McpError(ErrorCode.InternalError, RECOVERY_MESSAGE); }
@@ -107,19 +156,21 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 	});
 	const timer = setInterval(() => {
 		if (checking || closed) return;
+		// ワーカーが止まっているときは ready() を呼ばない。心拍は遊休時刻も更新しない。
+		if (!worker) return;
 		checking = true;
-		// Exercise the real config/SQLite status path, rather than a ping which
-		// would still succeed when the worker's async file operations are wedged.
-		void request(client => client.callTool({ name: "memory_status", arguments: {}, _meta: { [HEARTBEAT_META]: true } }, undefined,
-			{ timeout: healthTimeout, maxTotalTimeout: healthTimeout }))
-			.catch(() => {}).finally(() => { checking = false; });
+		// ping ではなく実際の設定/SQLite の status 経路を通す。非同期のファイル操作が固まっていても ping は成功しうる。
+		void probe().catch(() => {}).finally(() => {
+			checking = false;
+			void considerIdle();
+		});
 	}, options.heartbeatMs ?? 10_000);
 	async function close(): Promise<void> {
-		closed = true; clearInterval(timer);
+		closed = true; clearInterval(timer); clearIdleTimer();
 		if (starting) await starting.catch(() => {});
 		if (worker) await stop(worker);
 		await retiring;
 	}
 	server.onclose = () => { void close().catch(() => {}); };
-	return { server, close, get workerPid() { return worker?.transport.pid ?? null; } };
+	return { server, close, get workerPid() { return worker?.transport.pid ?? null; }, get workerStarts() { return spawned; } };
 }

@@ -44544,7 +44544,7 @@ import { arch, platform, release } from "node:os";
 // plugins/loom-memory/.claude-plugin/plugin.json
 var plugin_default = {
   name: "loom-memory",
-  version: "0.6.1",
+  version: "0.6.2",
   description: "Automatically capture coding experiences and recall Loom memory.",
   author: {
     name: "Neuradex"
@@ -46722,9 +46722,11 @@ var StdioClientTransport = class {
 // plugins/loom-memory/src/agent/supervisor.ts
 var RECOVERY_MESSAGE = "The Loom worker stopped responding. Its connection is being recovered; saved experience is retained. This operation was not replayed. Before retrying a write, check whether it completed.";
 var SUPERVISOR_REQUEST_TIMEOUT_MS = 3e4;
+var WORKER_IDLE_MS = 5 * 60 * 1e3;
 function createSupervisedServer(workerPath, options = {}) {
   const timeout = options.requestTimeoutMs ?? SUPERVISOR_REQUEST_TIMEOUT_MS;
   const healthTimeout = options.healthTimeoutMs ?? 15e3;
+  const idleMs = options.idleMs ?? WORKER_IDLE_MS;
   const server = new Server({ name: "loom-memory", version: PLUGIN_VERSION }, {
     capabilities: { tools: {} },
     instructions: SERVER_INSTRUCTIONS
@@ -46734,6 +46736,10 @@ function createSupervisedServer(workerPath, options = {}) {
   let retiring = Promise.resolve();
   let closed = false;
   let checking = false;
+  let inFlight = 0;
+  let lastActivity = 0;
+  let idleTimer;
+  let spawned = 0;
   async function stop(current) {
     if (worker === current) worker = void 0;
     if (!current.stopping) {
@@ -46764,6 +46770,7 @@ function createSupervisedServer(workerPath, options = {}) {
     starting = (async () => {
       await retiring;
       if (closed) throw new Error("Loom supervisor is closed.");
+      spawned++;
       const transport = new StdioClientTransport({
         command: process.execPath,
         args: [workerPath, "mcp-worker"],
@@ -46802,13 +46809,65 @@ function createSupervisedServer(workerPath, options = {}) {
       starting = void 0;
     }
   }
-  async function request2(fn) {
-    const current = await ready();
+  function clearIdleTimer() {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = void 0;
+    }
+  }
+  function scheduleIdle(delay = idleMs) {
+    clearIdleTimer();
+    if (closed) return;
+    idleTimer = setTimeout(() => {
+      void considerIdle();
+    }, delay);
+  }
+  async function considerIdle() {
+    idleTimer = void 0;
+    if (closed || !worker) return;
+    if (inFlight > 0 || checking || starting) {
+      scheduleIdle(Math.min(50, idleMs));
+      return;
+    }
+    const waited = Date.now() - lastActivity;
+    if (waited < idleMs) {
+      scheduleIdle(idleMs - waited);
+      return;
+    }
+    const current = worker;
+    if (!current) return;
     try {
-      return await fn(current.client);
-    } catch (error51) {
       await stop(current);
-      throw error51;
+    } catch {
+    }
+  }
+  async function request2(fn) {
+    inFlight++;
+    try {
+      const current = await ready();
+      try {
+        return await fn(current.client);
+      } catch (error51) {
+        await stop(current);
+        throw error51;
+      }
+    } finally {
+      inFlight--;
+      lastActivity = Date.now();
+      if (inFlight === 0) scheduleIdle();
+    }
+  }
+  async function probe2() {
+    const current = worker;
+    if (!current || current.ended || closed) return;
+    try {
+      await current.client.callTool(
+        { name: "memory_status", arguments: {}, _meta: { [HEARTBEAT_META]: true } },
+        void 0,
+        { timeout: healthTimeout, maxTotalTimeout: healthTimeout }
+      );
+    } catch {
+      await stop(current);
     }
   }
   server.setRequestHandler(ListToolsRequestSchema, async (message2, extra) => {
@@ -46827,19 +46886,18 @@ function createSupervisedServer(workerPath, options = {}) {
   });
   const timer = setInterval(() => {
     if (checking || closed) return;
+    if (!worker) return;
     checking = true;
-    void request2((client) => client.callTool(
-      { name: "memory_status", arguments: {}, _meta: { [HEARTBEAT_META]: true } },
-      void 0,
-      { timeout: healthTimeout, maxTotalTimeout: healthTimeout }
-    )).catch(() => {
+    void probe2().catch(() => {
     }).finally(() => {
       checking = false;
+      void considerIdle();
     });
   }, options.heartbeatMs ?? 1e4);
   async function close() {
     closed = true;
     clearInterval(timer);
+    clearIdleTimer();
     if (starting) await starting.catch(() => {
     });
     if (worker) await stop(worker);
@@ -46851,6 +46909,8 @@ function createSupervisedServer(workerPath, options = {}) {
   };
   return { server, close, get workerPid() {
     return worker?.transport.pid ?? null;
+  }, get workerStarts() {
+    return spawned;
   } };
 }
 
