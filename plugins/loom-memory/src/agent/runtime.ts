@@ -56,6 +56,7 @@ export function graphSource(project: { file: string | null; source?: RoutedSourc
 export function createRuntime(home = dataHome(), fetcher = fetch, options: RuntimeOptions = {}) {
 	const routing = new Routing(home, options.env ?? process.env);
 	let busy = false;
+	let flush = async () => {};
 	async function getStore(scope: Scope = {}): Promise<Store> { return (await routing.select(scope)).store; }
 	/** The host path's input. Only a lock held elsewhere (a refresh) is worth retrying soon;
 	 * a data directory that cannot be written, something else at connection.json or a key
@@ -132,7 +133,7 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 		return { ...readSettings(home, project?.file), ...common,
 			pendingSwitches: base.db.prepare("SELECT session FROM graph_switches").all(), connection: "connected" };
 	}
-	const server = createAgentServer(getStore, fetcher, status, notSignedIn, { toolDeadlineMs: options.toolDeadlineMs });
+	const server = createAgentServer(getStore, fetcher, status, notSignedIn, { toolDeadlineMs: options.toolDeadlineMs, flush: () => flush() });
 	registerGraphTools(server, routing, fetcher, notSignedIn, { toolDeadlineMs: options.toolDeadlineMs });
 	server.registerTool("complete_connection", {
 		description: "Finish Loom plugin sign-in when the login link cannot finish it by itself. Pass exactly one of: `encrypted`, the encrypted result of the remote `loom` server's connect_collector (called with memory_status's request); or `callback_url`, the full address of the page a browser on another machine ended on after signing in through a direct link from `cli.js login` (it starts with http://127.0.0.1:<login port>/callback?code= and failed to load; it works for 2 minutes after signing in). Credentials are verified against Loom and saved privately; capture and recall start automatically. Never pass a token, and never a URL or key from anywhere else.",
@@ -183,17 +184,22 @@ export function createRuntime(home = dataHome(), fetcher = fetch, options: Runti
 		}
 		return await done(released && `Signed in, but ${released.message}`);
 	});
-	return {
-		server, getStore, status, routing,
-		async pump(force = false) {
-			if (busy) return;
+	let chain: Promise<void> = Promise.resolve();
+	/** One drain at a time. An interval tick skips a pass already running; a forced
+	 * drain waits for that pass and then sends whatever is still waiting. */
+	function pump(force = false): Promise<void> {
+		if (!force && busy) return Promise.resolve();
+		const pass = chain.then(async () => {
 			busy = true;
 			try { await captureLock(home, () => routing.recover()); for (const current of await routing.all()) { await drain(current, fetcher, force); await deliverUsage(current, fetcher); } }
 			catch (error) { if (!(error instanceof NotConnectedError)) console.error("Loom collector is waiting for recovery; queued experience is retained."); }
 			finally { busy = false; }
-		},
-		close() { routing.close(); },
-	};
+		});
+		chain = pass.then(() => {}, () => {});
+		return pass;
+	}
+	flush = () => pump(true);
+	return { server, getStore, status, routing, pump, close() { routing.close(); } };
 }
 
 /** Setup belongs in agent context, once per session start/prompt, never as a

@@ -57,12 +57,14 @@ function expose(store: Store, id: string | undefined, refs: string[]): void {
 
 /** Marks the supervisor's liveness probe, which must not start a login listener. */
 export const HEARTBEAT_META = "loom-memory/heartbeat";
+/** Asks the worker to send every waiting capture before an idle stop. Not a host tool call. */
+export const FLUSH_META = "loom-memory/flush";
 
 interface Call { signal: AbortSignal; http: AbortSignal; httpDeadlineAt: number; sent: boolean }
 
 export function createAgentServer(source: Store | ((scope?: Scope) => Promise<Store>), fetcher = fetch,
 	status?: (scope?: Scope, options?: { startLogin?: boolean }) => Promise<unknown>, notSignedIn?: () => Promise<string>,
-	options: { toolDeadlineMs?: number | undefined } = {}): McpServer {
+	options: { toolDeadlineMs?: number | undefined; flush?: (() => Promise<void>) | undefined } = {}): McpServer {
 	const deadlineMs = options.toolDeadlineMs ?? TOOL_DEADLINE_MS;
 	const server = new McpServer({ name: "loom-memory", version: PLUGIN_VERSION }, { instructions: SERVER_INSTRUCTIONS });
 	const getStore = async (scope: Scope) => typeof source === "function" ? source(scope) : source;
@@ -237,8 +239,11 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 		description: "Show capture backlog, blocked sources and delivery state without exposing credentials or conversation content. When Loom is not signed in it returns login_url: a link for the person to open in a browser, after which capture starts by itself.",
 		inputSchema: { receipt: receiptArg, cwd: cwdArg }, annotations: { readOnlyHint: true },
 	}, async ({ receipt, cwd }, extra) => {
+		// An idle stop asks for one forced drain first. Failures stay in the queue and in the status below.
+		if (extra._meta?.[FLUSH_META] === true && options.flush) await options.flush().catch(() => {});
 		if (!status) return run((store) => store.status());
-		try { return json(await status({ receipt, cwd }, { startLogin: extra._meta?.[HEARTBEAT_META] !== true })); }
+		const background = extra._meta?.[HEARTBEAT_META] === true || extra._meta?.[FLUSH_META] === true;
+		try { return json(await status({ receipt, cwd }, { startLogin: !background })); }
 		catch (error) {
 			// A receipt from another account or a missing scope is the agent's to fix: say so.
 			if (error instanceof RoutingError) return { ...json({ error: error.message }), isError: true };

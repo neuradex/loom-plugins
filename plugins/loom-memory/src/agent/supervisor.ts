@@ -1,18 +1,61 @@
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
+import { dataHome } from "./config.js";
 import { SERVER_INSTRUCTIONS } from "./hooks.js";
-import { HEARTBEAT_META } from "./server.js";
+import { FLUSH_META, HEARTBEAT_META } from "./server.js";
 import { PLUGIN_VERSION } from "./version.js";
 
 const RECOVERY_MESSAGE = "The Loom worker stopped responding. Its connection is being recovered; saved experience is retained. This operation was not replayed. Before retrying a write, check whether it completed.";
 
-/** 1 回の呼び出しの上限。ワーカー側 (failure.ts の TOOL_DEADLINE_MS) が先に終わること。 */
+/** Per-call deadline; the worker's own (failure.ts TOOL_DEADLINE_MS) must end first. */
 export const SUPERVISOR_REQUEST_TIMEOUT_MS = 30_000;
 
-/** 最後の実際のツール呼び出しから、この時間ワーカーを使わなければプロセスを止める。 */
+/** Stop the worker this long after the last real tool call, once nothing is waiting. */
 export const WORKER_IDLE_MS = 5 * 60 * 1000;
+
+/** Monotonic milliseconds. Idle must not follow a wall clock that steps backward or forward. */
+const monotonic = () => performance.now();
+
+interface LocalWork { pending: boolean; hookAt: number; enabled: boolean }
+
+/** Captures and hook writes land in SQLite from other processes. Read them without
+ * migrating or taking the worker's write lock. A database that cannot be read counts
+ * as pending so the worker is not stopped while its queue is invisible. */
+function localWork(): LocalWork {
+	const idle = { pending: false, hookAt: 0, enabled: false };
+	let home: string;
+	try { home = dataHome(); } catch { return idle; }
+	let capture = true;
+	try {
+		const config = JSON.parse(readFileSync(join(home, "config.json"), "utf8")) as { capture?: boolean };
+		capture = config.capture !== false;
+	} catch { return idle; }
+	if (!capture) return idle;
+	let names: string[];
+	try { names = readdirSync(join(home, "accounts")); } catch { return { pending: false, hookAt: 0, enabled: true }; }
+	let pending = false;
+	let hookAt = 0;
+	for (const name of names) {
+		const path = join(home, "accounts", name, "capture.sqlite");
+		if (!existsSync(path)) continue;
+		let db: DatabaseSync | undefined;
+		try {
+			db = new DatabaseSync(path, { readOnly: true, timeout: 1_000 });
+			const queued = db.prepare("SELECT COUNT(*) AS n FROM outbox").get() as { n: number } | undefined;
+			const segments = db.prepare("SELECT COUNT(*) AS n FROM segments WHERE closed=1 AND finalized=0").get() as { n: number } | undefined;
+			const seen = db.prepare("SELECT MAX(last_seen) AS n FROM sources").get() as { n: number | null } | undefined;
+			if ((queued?.n ?? 0) > 0 || (segments?.n ?? 0) > 0) pending = true;
+			if (typeof seen?.n === "number" && seen.n > hookAt) hookAt = seen.n;
+		} catch { pending = true; }
+		finally { try { db?.close(); } catch { /* already closed */ } }
+	}
+	return { pending, hookAt, enabled: true };
+}
 
 interface Worker {
 	client: Client;
@@ -28,10 +71,12 @@ interface Options {
 	idleMs?: number;
 }
 
-/** ホストとの stdio 接続は、キャプチャロック・SQLite・通信を持つプロセスの外に置く。
- * 固まったワーカーは、置き換えがロックを取り戻す前に死ななければならない。
- * 結果が曖昧な要求は再送しない。
- * 実際の tools/list と tools/call だけがワーカーを起こし、心拍は既に動いているときだけ見る。
+/** Keep the host's stdio connection outside the process that owns capture locks,
+ * SQLite and network requests. A wedged worker must die before its replacement
+ * can recover its lock. Never replay a request whose outcome is ambiguous.
+ * A dead or stalled worker is replaced from the heartbeat. An idle stop is not:
+ * the next real tools/list or tools/call starts it, and so does a waiting capture
+ * or hook activity. The heartbeat does not refresh the idle clock.
  */
 export function createSupervisedServer(workerPath: string, options: Options = {}) {
 	const timeout = options.requestTimeoutMs ?? SUPERVISOR_REQUEST_TIMEOUT_MS;
@@ -46,16 +91,29 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 	let closed = false;
 	let checking = false;
 	let inFlight = 0;
-	let lastActivity = 0;
+	let lastActivity = monotonic();
+	/** True only after an intentional idle stop. A crash leaves this false so the heartbeat replaces the worker. */
+	let resting = false;
+	/** Highest sources.last_seen already counted. The first sample is a baseline, not a new hook. */
+	let notedHook = -1;
 	let idleTimer: ReturnType<typeof setTimeout> | undefined;
 	let spawned = 0;
+
+	function observe(): { pending: boolean; hook: boolean; enabled: boolean } {
+		const work = localWork();
+		if (!work.enabled) return { pending: false, hook: false, enabled: false };
+		const hook = notedHook >= 0 && work.hookAt > notedHook;
+		if (work.hookAt > notedHook) notedHook = work.hookAt;
+		if (hook) lastActivity = monotonic();
+		return { pending: work.pending, hook, enabled: true };
+	}
 
 	async function stop(current: Worker): Promise<void> {
 		if (worker === current) worker = undefined;
 		if (!current.stopping) {
 			current.stopping = (async () => {
-				// SDK は stdin を閉じ、所有する ChildProcess で TERM/KILL する。
-				// close() は KILL の直後に戻ることがあるので、終了も待つ。
+				// The SDK closes stdin, then uses the owned ChildProcess handle for
+				// TERM/KILL. Its close() can return just after KILL; also await exit.
 				await current.transport.close();
 				let timer: ReturnType<typeof setTimeout> | undefined;
 				try {
@@ -65,7 +123,7 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 				} finally { clearTimeout(timer); }
 			})();
 			retiring = current.stopping.catch(error => { closed = true; throw error; });
-			// 呼び出し側が失敗を見る。待機中の未処理拒否は避ける。
+			// Callers observe the failure; avoid an unhandled rejection while idle.
 			void retiring.catch(() => {});
 		}
 		await current.stopping;
@@ -83,7 +141,8 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 				args: [workerPath, "mcp-worker"], stderr: "pipe",
 				env: Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)),
 			});
-			// 診断は捨てる。stderr が詰まるとワーカーが止まる。生の例外・資格情報・繰り返しの回復通知は利用者に出さない。
+			// Drain diagnostics so a full stderr pipe cannot stall the worker. Do not
+			// relay raw exceptions, credentials or repeated recovery notices to users.
 			transport.stderr?.on("data", () => {});
 			let finish!: () => void;
 			const current: Worker = { client: new Client({ name: "loom-supervisor", version: PLUGIN_VERSION }),
@@ -114,25 +173,57 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 
 	async function considerIdle(): Promise<void> {
 		idleTimer = undefined;
-		if (closed || !worker) return;
-		// 進行中の実呼び出しと心拍の最中は止めない。終わってから改めて判定する。
+		if (closed) return;
+		// A real call or a health check still running waits; judge again when it finishes.
 		if (inFlight > 0 || checking || starting) { scheduleIdle(Math.min(50, idleMs)); return; }
-		const waited = Date.now() - lastActivity;
-		if (waited < idleMs) { scheduleIdle(idleMs - waited); return; }
+		const activity = observe();
+		if (!worker) {
+			// An idle stop stays down until a capture is waiting or a hook has written.
+			if (resting && (activity.pending || activity.hook)) {
+				resting = false;
+				try { await ready(); } catch { scheduleIdle(Math.min(50, idleMs)); return; }
+				scheduleIdle();
+				return;
+			}
+			if (resting) scheduleIdle(Math.min(1_000, idleMs));
+			return;
+		}
+		const waited = monotonic() - lastActivity;
+		if (activity.pending || waited < idleMs) {
+			// The pump runs once a second, so a waiting capture is noticed on that cadence.
+			scheduleIdle(activity.pending ? Math.min(1_000, idleMs) : idleMs - waited);
+			return;
+		}
 		const current = worker;
 		if (!current) return;
-		try { await stop(current); } catch { /* 停止の失敗は close 側でも見る */ }
+		// Send anything still held for a short batch wait, then stop only if nothing remains.
+		if (activity.enabled) {
+			try {
+				await current.client.callTool({ name: "memory_status", arguments: {}, _meta: { [FLUSH_META]: true } }, undefined,
+					{ timeout, maxTotalTimeout: timeout });
+			} catch {
+				if (worker === current) await stop(current).catch(() => {});
+				return;
+			}
+			if (closed || inFlight > 0 || !worker || worker !== current) { scheduleIdle(Math.min(50, idleMs)); return; }
+			const after = observe();
+			if (after.pending || after.hook || monotonic() - lastActivity < idleMs) { scheduleIdle(Math.min(50, idleMs)); return; }
+		}
+		// Set before stop() clears `worker`, so a heartbeat during shutdown does not spawn a replacement.
+		resting = true;
+		try { await stop(current); } catch { /* close observes a failed stop */ }
 	}
 
 	async function request<T>(fn: (client: Client) => Promise<T>): Promise<T> {
 		inFlight++;
+		resting = false;
 		try {
 			const current = await ready();
 			try { return await fn(current.client); }
 			catch (error) { await stop(current); throw error; }
 		} finally {
 			inFlight--;
-			lastActivity = Date.now();
+			lastActivity = monotonic();
 			if (inFlight === 0) scheduleIdle();
 		}
 	}
@@ -156,10 +247,17 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 	});
 	const timer = setInterval(() => {
 		if (checking || closed) return;
-		// ワーカーが止まっているときは ready() を呼ばない。心拍は遊休時刻も更新しない。
-		if (!worker) return;
+		// No worker means it died or was killed. An idle stop sets `resting` and stays down.
+		// The probe below does not refresh the idle clock.
+		if (!worker) {
+			if (resting) { void considerIdle(); return; }
+			checking = true;
+			void ready().catch(() => {}).finally(() => { checking = false; });
+			return;
+		}
 		checking = true;
-		// ping ではなく実際の設定/SQLite の status 経路を通す。非同期のファイル操作が固まっていても ping は成功しうる。
+		// Exercise the real config/SQLite status path, rather than a ping which
+		// would still succeed when the worker's async file operations are wedged.
 		void probe().catch(() => {}).finally(() => {
 			checking = false;
 			void considerIdle();
