@@ -7,7 +7,7 @@ All paths below are inside `plugins/loom-memory/`.
 ## Parts
 
 - **Hooks** (`hooks/hooks.json`) run `dist/cli.js hook` for each event of the agent. They record new transcript lines and look up memories.
-- **The local MCP server** (`dist/cli.js mcp`) provides the tools and uploads waiting records in the background.
+- **The local MCP server** (`dist/cli.js mcp`) provides the tools. Its worker uploads waiting records, collects transcripts and confirms segments in the background. The worker stops after a few minutes once nothing is left to send and no hook has run; a waiting capture, a hook, or the next tool call starts it again.
 - **The remote `loom` MCP server** is Loom's own. The agent connects to it with a separate login. It works without the plugin, and the plugin works without it.
 - **The data folder** (`~/.loom/agent-memory/`, or `LOOM_MEMORY_HOME`) is shared by every agent on the machine. Each account and graph has its own SQLite database there.
 
@@ -113,8 +113,9 @@ If it is unclear whether a report arrived, the draft is not sent again. The draf
 | One collection pass | 60 s, then the worker ends itself |
 | Capture lock held by a live process | 120 s, then it is taken over |
 
-- The MCP server is a small supervisor that keeps the agent's connection and runs the work in a separate worker. If the worker hangs, the supervisor waits for it to exit and starts another. Requests with an unknown result are never repeated.
+- The MCP server is a small supervisor that keeps the agent's connection and runs the work in a separate worker. If the worker hangs or dies, the supervisor waits for it to exit and starts another. A worker stopped because the chat was idle stays stopped until a tool call, a waiting capture, or a hook needs it, and that stop sends any records still waiting. Requests with an unknown result are never repeated.
 - The capture lock covers local work only. Network requests run without it, so a slow server can't block other sessions.
+- The lock directory appears only after its owner PID is written, so a crash cannot leave it unpublished.
 - A lock can be released only by the process that took it.
 - Credentials are renewed under a separate lock shared by all processes.
 - Error messages of a failed save say whether it may have reached Loom.

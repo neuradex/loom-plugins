@@ -10,12 +10,18 @@ export const DEFAULT_WAIT_MS = 12_000;
  * go: one 0.3.0 process held the lock idle for 12 hours while every newer hook
  * waited its full budget and was killed by the host. */
 export const STALE_HOLD_MS = 120_000;
-/** Grace for a directory whose owner has not published its PID yet. */
-const UNPUBLISHED_GRACE_MS = 30_000;
+/** Grace for a directory whose owner has not published its PID yet. Older
+ * writers still mkdir first and write the PID afterwards; a current writer
+ * never leaves that unpublished directory behind. */
+export const UNPUBLISHED_GRACE_MS = 30_000;
 
 function alive(pid: number): boolean {
 	try { process.kill(pid, 0); return true; }
 	catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
+
+function busyError(): Error {
+	return new Error("Loom capture is busy. Retry shortly; the queue and graph are retained.");
 }
 
 /** Remove a lock whose owner is dead or has held it beyond STALE_HOLD_MS. The
@@ -37,31 +43,49 @@ async function evictIfStale(path: string): Promise<boolean> {
 	return true;
 }
 
+/** Publish a fully written lock directory. rename() replaces an empty directory,
+ * so an existing capture.lock is never overwritten: that empty directory is the
+ * unpublished state an older writer still creates between mkdir and the PID. */
+async function publish(staging: string, path: string): Promise<boolean> {
+	try { await stat(path); return false; }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
+	try { await rename(staging, path); return true; }
+	catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOTEMPTY" || code === "EEXIST" || code === "EISDIR" || code === "ENOTDIR") return false;
+		throw error;
+	}
+}
+
 /** Shared by hooks, cursor polling and graph transitions. Network requests do
  * not hold it. A dead owner is evicted at once; a live owner only after
  * STALE_HOLD_MS. Hooks pass a `waitMs` below the host's hook timeout, so the
- * host receives a "busy" answer instead of killing the hook. */
+ * host receives a "busy" answer instead of killing the hook.
+ * The lock directory appears only after its PID and owner token are written, so
+ * a crash cannot leave capture.lock without a PID for the unpublished grace. */
 export async function captureLock<T>(home: string, fn: () => T | Promise<T>, options: { waitMs?: number } = {}): Promise<T> {
 	const path = join(home, "capture.lock");
 	const owner = randomUUID();
+	const staging = `${path}.${owner}.taking`;
 	const deadline = Date.now() + (options.waitMs ?? DEFAULT_WAIT_MS);
 	await mkdir(home, { recursive: true, mode: 0o700 });
-	for (;;) {
-		try { await mkdir(path, { mode: 0o700 }); }
-		catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+	await mkdir(staging, { mode: 0o700 });
+	try {
+		// The bare PID stays readable to every shipped version; the owner token
+		// lets only this acquisition release the directory.
+		await writeFile(join(staging, "pid"), String(process.pid));
+		await writeFile(join(staging, "owner"), owner);
+		for (;;) {
+			if (await publish(staging, path)) break;
 			if (await evictIfStale(path)) continue;
-			if (Date.now() >= deadline) throw new Error("Loom capture is busy. Retry shortly; the queue and graph are retained.");
+			if (Date.now() >= deadline) throw busyError();
 			await new Promise(done => setTimeout(done, 25));
-			continue;
 		}
-		try {
-			// The bare PID stays readable to every shipped version; the owner token
-			// lets only this acquisition release the directory.
-			await writeFile(join(path, "pid"), String(process.pid));
-			await writeFile(join(path, "owner"), owner);
-		} catch (error) { await rm(path, { recursive: true, force: true }); throw error; }
-		break;
+	} catch (error) {
+		await rm(staging, { recursive: true, force: true });
+		throw error;
 	}
 	try { return await fn(); }
 	finally {

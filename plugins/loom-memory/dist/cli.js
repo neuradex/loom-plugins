@@ -31819,6 +31819,9 @@ function alive2(pid) {
     return error51.code !== "ESRCH";
   }
 }
+function busyError() {
+  return new Error("Loom capture is busy. Retry shortly; the queue and graph are retained.");
+}
 async function evictIfStale2(path) {
   let info;
   try {
@@ -31841,29 +31844,41 @@ async function evictIfStale2(path) {
   await rm3(tomb, { recursive: true, force: true });
   return true;
 }
+async function publish(staging, path) {
+  try {
+    await stat2(path);
+    return false;
+  } catch (error51) {
+    if (error51.code !== "ENOENT") throw error51;
+  }
+  try {
+    await rename3(staging, path);
+    return true;
+  } catch (error51) {
+    const code2 = error51.code;
+    if (code2 === "ENOTEMPTY" || code2 === "EEXIST" || code2 === "EISDIR" || code2 === "ENOTDIR") return false;
+    throw error51;
+  }
+}
 async function captureLock(home, fn, options = {}) {
   const path = join3(home, "capture.lock");
   const owner = randomUUID2();
+  const staging = `${path}.${owner}.taking`;
   const deadline = Date.now() + (options.waitMs ?? DEFAULT_WAIT_MS);
   await mkdir3(home, { recursive: true, mode: 448 });
-  for (; ; ) {
-    try {
-      await mkdir3(path, { mode: 448 });
-    } catch (error51) {
-      if (error51.code !== "EEXIST") throw error51;
+  await mkdir3(staging, { mode: 448 });
+  try {
+    await writeFile3(join3(staging, "pid"), String(process.pid));
+    await writeFile3(join3(staging, "owner"), owner);
+    for (; ; ) {
+      if (await publish(staging, path)) break;
       if (await evictIfStale2(path)) continue;
-      if (Date.now() >= deadline) throw new Error("Loom capture is busy. Retry shortly; the queue and graph are retained.");
+      if (Date.now() >= deadline) throw busyError();
       await new Promise((done) => setTimeout(done, 25));
-      continue;
     }
-    try {
-      await writeFile3(join3(path, "pid"), String(process.pid));
-      await writeFile3(join3(path, "owner"), owner);
-    } catch (error51) {
-      await rm3(path, { recursive: true, force: true });
-      throw error51;
-    }
-    break;
+  } catch (error51) {
+    await rm3(staging, { recursive: true, force: true });
+    throw error51;
   }
   try {
     return await fn();
@@ -44544,7 +44559,7 @@ import { arch, platform, release } from "node:os";
 // plugins/loom-memory/.claude-plugin/plugin.json
 var plugin_default = {
   name: "loom-memory",
-  version: "0.6.1",
+  version: "0.6.2",
   description: "Automatically capture coding experiences and recall Loom memory.",
   author: {
     name: "Neuradex"
@@ -44919,6 +44934,7 @@ function expose(store, id, refs) {
   });
 }
 var HEARTBEAT_META = "loom-memory/heartbeat";
+var FLUSH_META = "loom-memory/flush";
 function createAgentServer(source, fetcher = fetch, status2, notSignedIn, options = {}) {
   const deadlineMs = options.toolDeadlineMs ?? TOOL_DEADLINE_MS;
   const server = new McpServer({ name: "loom-memory", version: PLUGIN_VERSION }, { instructions: SERVER_INSTRUCTIONS });
@@ -45088,9 +45104,12 @@ function createAgentServer(source, fetcher = fetch, status2, notSignedIn, option
     inputSchema: { receipt: receiptArg, cwd: cwdArg },
     annotations: { readOnlyHint: true }
   }, async ({ receipt, cwd }, extra) => {
+    if (extra._meta?.[FLUSH_META] === true && options.flush) await options.flush().catch(() => {
+    });
     if (!status2) return run((store) => store.status());
+    const background = extra._meta?.[HEARTBEAT_META] === true || extra._meta?.[FLUSH_META] === true;
     try {
-      return json2(await status2({ receipt, cwd }, { startLogin: extra._meta?.[HEARTBEAT_META] !== true }));
+      return json2(await status2({ receipt, cwd }, { startLogin: !background }));
     } catch (error51) {
       if (error51 instanceof RoutingError) return { ...json2({ error: error51.message }), isError: true };
       return { ...json2({ error: "Loom status is temporarily unavailable. Existing queues are retained." }), isError: true };
@@ -45347,7 +45366,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
     resolveEnd = resolve4;
   });
   const ours = async () => (await readLogin(home, null))?.id === id;
-  const publish = () => authLock(home, async () => {
+  const publish2 = () => authLock(home, async () => {
     if (!await ours()) return false;
     await atomicJson(join11(home, LOGIN_FILE), record2());
     return true;
@@ -45356,7 +45375,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
     const capped = Math.min(until, startedAt + maxLifetime);
     if (capped > expiresAt) {
       expiresAt = capped;
-      await publish();
+      await publish2();
     }
   };
   const client = () => registration ??= (async () => {
@@ -45670,6 +45689,8 @@ function graphSource(project) {
 function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
   const routing = new Routing(home, options.env ?? process.env);
   let busy2 = false;
+  let flush = async () => {
+  };
   async function getStore(scope = {}) {
     return (await routing.select(scope)).store;
   }
@@ -45747,7 +45768,7 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
       connection: "connected"
     };
   }
-  const server = createAgentServer(getStore, fetcher, status2, notSignedIn, { toolDeadlineMs: options.toolDeadlineMs });
+  const server = createAgentServer(getStore, fetcher, status2, notSignedIn, { toolDeadlineMs: options.toolDeadlineMs, flush: () => flush() });
   registerGraphTools(server, routing, fetcher, notSignedIn, { toolDeadlineMs: options.toolDeadlineMs });
   server.registerTool("complete_connection", {
     description: "Finish Loom plugin sign-in when the login link cannot finish it by itself. Pass exactly one of: `encrypted`, the encrypted result of the remote `loom` server's connect_collector (called with memory_status's request); or `callback_url`, the full address of the page a browser on another machine ended on after signing in through a direct link from `cli.js login` (it starts with http://127.0.0.1:<login port>/callback?code= and failed to load; it works for 2 minutes after signing in). Credentials are verified against Loom and saved privately; capture and recall start automatically. Never pass a token, and never a URL or key from anywhere else.",
@@ -45792,13 +45813,10 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
     }
     return await done(released2 && `Signed in, but ${released2.message}`);
   });
-  return {
-    server,
-    getStore,
-    status: status2,
-    routing,
-    async pump(force = false) {
-      if (busy2) return;
+  let chain = Promise.resolve();
+  function pump(force = false) {
+    if (!force && busy2) return Promise.resolve();
+    const pass = chain.then(async () => {
       busy2 = true;
       try {
         await captureLock(home, () => routing.recover());
@@ -45811,11 +45829,16 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
       } finally {
         busy2 = false;
       }
-    },
-    close() {
-      routing.close();
-    }
-  };
+    });
+    chain = pass.then(() => {
+    }, () => {
+    });
+    return pass;
+  }
+  flush = () => pump(true);
+  return { server, getStore, status: status2, routing, pump, close() {
+    routing.close();
+  } };
 }
 async function connectionHook(input, home = dataHome(), options = {}) {
   const event = String(input.hook_event_name ?? "");
@@ -45879,6 +45902,11 @@ function mergeHookOutput(output, extra) {
     ...hookSpecificOutput ? { hookSpecificOutput: { ...hookSpecificOutput, additionalContext: contexts.join("\n") } } : {}
   };
 }
+
+// plugins/loom-memory/src/agent/supervisor.ts
+import { existsSync as existsSync5, readdirSync as readdirSync2, readFileSync as readFileSync5 } from "node:fs";
+import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
+import { join as join13 } from "node:path";
 
 // node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/client.js
 var ExperimentalClientTasks = class {
@@ -46722,9 +46750,58 @@ var StdioClientTransport = class {
 // plugins/loom-memory/src/agent/supervisor.ts
 var RECOVERY_MESSAGE = "The Loom worker stopped responding. Its connection is being recovered; saved experience is retained. This operation was not replayed. Before retrying a write, check whether it completed.";
 var SUPERVISOR_REQUEST_TIMEOUT_MS = 3e4;
+var WORKER_IDLE_MS = 5 * 60 * 1e3;
+var monotonic = () => performance.now();
+function localWork() {
+  const idle = { pending: false, hookAt: 0, enabled: false };
+  let home;
+  try {
+    home = dataHome();
+  } catch {
+    return idle;
+  }
+  let capture2 = true;
+  try {
+    const config2 = JSON.parse(readFileSync5(join13(home, "config.json"), "utf8"));
+    capture2 = config2.capture !== false;
+  } catch {
+    return idle;
+  }
+  if (!capture2) return idle;
+  let names;
+  try {
+    names = readdirSync2(join13(home, "accounts"));
+  } catch {
+    return { pending: false, hookAt: 0, enabled: true };
+  }
+  let pending = false;
+  let hookAt = 0;
+  for (const name of names) {
+    const path = join13(home, "accounts", name, "capture.sqlite");
+    if (!existsSync5(path)) continue;
+    let db;
+    try {
+      db = new DatabaseSync3(path, { readOnly: true, timeout: 1e3 });
+      const queued = db.prepare("SELECT COUNT(*) AS n FROM outbox").get();
+      const segments = db.prepare("SELECT COUNT(*) AS n FROM segments WHERE closed=1 AND finalized=0").get();
+      const seen = db.prepare("SELECT MAX(last_seen) AS n FROM sources").get();
+      if ((queued?.n ?? 0) > 0 || (segments?.n ?? 0) > 0) pending = true;
+      if (typeof seen?.n === "number" && seen.n > hookAt) hookAt = seen.n;
+    } catch {
+      pending = true;
+    } finally {
+      try {
+        db?.close();
+      } catch {
+      }
+    }
+  }
+  return { pending, hookAt, enabled: true };
+}
 function createSupervisedServer(workerPath, options = {}) {
   const timeout = options.requestTimeoutMs ?? SUPERVISOR_REQUEST_TIMEOUT_MS;
   const healthTimeout = options.healthTimeoutMs ?? 15e3;
+  const idleMs = options.idleMs ?? WORKER_IDLE_MS;
   const server = new Server({ name: "loom-memory", version: PLUGIN_VERSION }, {
     capabilities: { tools: {} },
     instructions: SERVER_INSTRUCTIONS
@@ -46734,6 +46811,21 @@ function createSupervisedServer(workerPath, options = {}) {
   let retiring = Promise.resolve();
   let closed = false;
   let checking = false;
+  let inFlight = 0;
+  let lastActivity = monotonic();
+  let resting = false;
+  let notedHook = -1;
+  let idleTimer;
+  let idling = false;
+  let spawned = 0;
+  function observe() {
+    const work = localWork();
+    if (!work.enabled) return { pending: false, hook: false, enabled: false };
+    const hook = notedHook >= 0 && work.hookAt > notedHook;
+    if (work.hookAt > notedHook) notedHook = work.hookAt;
+    if (hook) lastActivity = monotonic();
+    return { pending: work.pending, hook, enabled: true };
+  }
   async function stop(current) {
     if (worker === current) worker = void 0;
     if (!current.stopping) {
@@ -46764,6 +46856,7 @@ function createSupervisedServer(workerPath, options = {}) {
     starting = (async () => {
       await retiring;
       if (closed) throw new Error("Loom supervisor is closed.");
+      spawned++;
       const transport = new StdioClientTransport({
         command: process.execPath,
         args: [workerPath, "mcp-worker"],
@@ -46802,13 +46895,113 @@ function createSupervisedServer(workerPath, options = {}) {
       starting = void 0;
     }
   }
-  async function request2(fn) {
-    const current = await ready();
+  function clearIdleTimer() {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = void 0;
+    }
+  }
+  function scheduleIdle(delay = idleMs) {
+    clearIdleTimer();
+    if (closed) return;
+    idleTimer = setTimeout(() => {
+      void considerIdle();
+    }, delay);
+  }
+  async function considerIdle() {
+    clearIdleTimer();
+    if (closed || idling) return;
+    idling = true;
     try {
-      return await fn(current.client);
-    } catch (error51) {
+      if (inFlight > 0 || checking || starting) {
+        scheduleIdle(Math.min(50, idleMs));
+        return;
+      }
+      const activity = observe();
+      if (!worker) {
+        if (resting && (activity.pending || activity.hook)) {
+          resting = false;
+          try {
+            await ready();
+          } catch {
+            scheduleIdle(Math.min(50, idleMs));
+            return;
+          }
+          scheduleIdle();
+          return;
+        }
+        if (resting) scheduleIdle(Math.min(1e3, idleMs));
+        return;
+      }
+      const waited = monotonic() - lastActivity;
+      if (activity.pending || waited < idleMs) {
+        scheduleIdle(activity.pending ? Math.min(1e3, idleMs) : idleMs - waited);
+        return;
+      }
+      const current = worker;
+      if (!current) return;
+      if (activity.enabled) {
+        try {
+          await current.client.callTool(
+            { name: "memory_status", arguments: {}, _meta: { [FLUSH_META]: true } },
+            void 0,
+            { timeout, maxTotalTimeout: timeout }
+          );
+        } catch {
+          if (worker === current) {
+            resting = true;
+            await stop(current).catch(() => {
+            });
+          }
+          return;
+        }
+        if (closed || inFlight > 0 || !worker || worker !== current) {
+          scheduleIdle(Math.min(50, idleMs));
+          return;
+        }
+        const after = observe();
+        if (after.pending || after.hook || monotonic() - lastActivity < idleMs) {
+          scheduleIdle(Math.min(50, idleMs));
+          return;
+        }
+      }
+      resting = true;
+      try {
+        await stop(current);
+      } catch {
+      }
+    } finally {
+      idling = false;
+    }
+  }
+  async function request2(fn) {
+    inFlight++;
+    resting = false;
+    try {
+      const current = await ready();
+      try {
+        return await fn(current.client);
+      } catch (error51) {
+        await stop(current);
+        throw error51;
+      }
+    } finally {
+      inFlight--;
+      lastActivity = monotonic();
+      if (inFlight === 0) scheduleIdle();
+    }
+  }
+  async function probe2() {
+    const current = worker;
+    if (!current || current.ended || closed) return;
+    try {
+      await current.client.callTool(
+        { name: "memory_status", arguments: {}, _meta: { [HEARTBEAT_META]: true } },
+        void 0,
+        { timeout: healthTimeout, maxTotalTimeout: healthTimeout }
+      );
+    } catch {
       await stop(current);
-      throw error51;
     }
   }
   server.setRequestHandler(ListToolsRequestSchema, async (message2, extra) => {
@@ -46827,19 +47020,29 @@ function createSupervisedServer(workerPath, options = {}) {
   });
   const timer = setInterval(() => {
     if (checking || closed) return;
+    if (!worker) {
+      if (resting) {
+        if (!idleTimer) scheduleIdle(Math.min(1e3, idleMs));
+        return;
+      }
+      checking = true;
+      void ready().catch(() => {
+      }).finally(() => {
+        checking = false;
+      });
+      return;
+    }
     checking = true;
-    void request2((client) => client.callTool(
-      { name: "memory_status", arguments: {}, _meta: { [HEARTBEAT_META]: true } },
-      void 0,
-      { timeout: healthTimeout, maxTotalTimeout: healthTimeout }
-    )).catch(() => {
+    void probe2().catch(() => {
     }).finally(() => {
       checking = false;
+      if (!idleTimer) scheduleIdle(0);
     });
   }, options.heartbeatMs ?? 1e4);
   async function close() {
     closed = true;
     clearInterval(timer);
+    clearIdleTimer();
     if (starting) await starting.catch(() => {
     });
     if (worker) await stop(worker);
@@ -46851,6 +47054,8 @@ function createSupervisedServer(workerPath, options = {}) {
   };
   return { server, close, get workerPid() {
     return worker?.transport.pid ?? null;
+  }, get workerStarts() {
+    return spawned;
   } };
 }
 

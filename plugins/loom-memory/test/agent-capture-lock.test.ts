@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
-import { captureLock, STALE_HOLD_MS } from "../src/agent/capture-lock.js";
+import { captureLock, STALE_HOLD_MS, UNPUBLISHED_GRACE_MS } from "../src/agent/capture-lock.js";
 import { hookLockWaitMs, RECALL_TIMEOUT_MS } from "../src/agent/hooks.js";
 
 const cleanup: Array<() => unknown> = [];
@@ -56,6 +56,36 @@ describe("capture lock ownership", () => {
 		const started = Date.now();
 		await expect(captureLock(dir, () => "ran", { waitMs: 500 })).resolves.toBe("ran");
 		expect(Date.now() - started).toBeLessThan(500);
+	});
+	it("never exposes capture.lock without a published PID", async () => {
+		const dir = home();
+		const lock = join(dir, "capture.lock");
+		let release!: () => void;
+		const held = captureLock(dir, () => new Promise<void>(done => { release = done; }));
+		await expect.poll(() => existsSync(lock)).toBe(true);
+		expect(readFileSync(join(lock, "pid"), "utf8")).toBe(String(process.pid));
+		release(); await held;
+		expect(existsSync(lock)).toBe(false);
+	});
+	it("leaves a fresh unpublished lock from an older writer alone", async () => {
+		const dir = home();
+		const lock = join(dir, "capture.lock");
+		mkdirSync(lock);
+		writeFileSync(join(lock, "pid"), "");
+		let ran = false;
+		await expect(captureLock(dir, () => { ran = true; }, { waitMs: 300 })).rejects.toThrow("busy");
+		expect(ran).toBe(false);
+		expect(existsSync(lock)).toBe(true);
+	});
+	it("takes over an unpublished lock after its grace period", async () => {
+		const dir = home();
+		const lock = join(dir, "capture.lock");
+		mkdirSync(lock);
+		writeFileSync(join(lock, "pid"), "");
+		const then = (Date.now() - UNPUBLISHED_GRACE_MS - 5_000) / 1000;
+		utimesSync(lock, then, then);
+		await expect(captureLock(dir, () => "ran", { waitMs: 500 })).resolves.toBe("ran");
+		expect(existsSync(lock)).toBe(false);
 	});
 	it("does not let an evicted owner's release remove the replacement's lock", async () => {
 		const dir = home();

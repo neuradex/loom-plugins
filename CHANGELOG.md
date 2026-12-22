@@ -4,8 +4,10 @@ What changed for users of the `loom-memory` plugin, newest first. To update, see
 
 Dates are when the version reached `main`. Versions up to 0.3.1 also have [GitHub releases](https://github.com/neuradex/loom-plugins/releases). A change that was merged without a new version number is listed under the next version.
 
-## Unreleased
+## 0.6.2 (2026-12-21)
 
+- After a chat has nothing left to upload and no hook activity for a few minutes, its background worker stops. A tool call, a waiting capture, or a hook starts it again. A worker that dies or stops responding is replaced.
+- If the worker is killed while it is taking the capture lock, the replacement can upload at once instead of waiting out the unpublished-lock grace.
 - Recall sends only the host and path of the project's Git remote, such as `github.com/acme/app`. Before, a token in the URL's query, or after an uppercase `HTTPS://`, was sent with it.
 - Bug reports and the MCP server state the plugin's real version. 0.6.0 and 0.6.1 reported 0.5.0.
 
