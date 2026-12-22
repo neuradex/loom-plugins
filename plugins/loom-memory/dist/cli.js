@@ -31819,6 +31819,9 @@ function alive2(pid) {
     return error51.code !== "ESRCH";
   }
 }
+function busyError() {
+  return new Error("Loom capture is busy. Retry shortly; the queue and graph are retained.");
+}
 async function evictIfStale2(path) {
   let info;
   try {
@@ -31841,29 +31844,41 @@ async function evictIfStale2(path) {
   await rm3(tomb, { recursive: true, force: true });
   return true;
 }
+async function publish(staging, path) {
+  try {
+    await stat2(path);
+    return false;
+  } catch (error51) {
+    if (error51.code !== "ENOENT") throw error51;
+  }
+  try {
+    await rename3(staging, path);
+    return true;
+  } catch (error51) {
+    const code2 = error51.code;
+    if (code2 === "ENOTEMPTY" || code2 === "EEXIST" || code2 === "EISDIR" || code2 === "ENOTDIR") return false;
+    throw error51;
+  }
+}
 async function captureLock(home, fn, options = {}) {
   const path = join3(home, "capture.lock");
   const owner = randomUUID2();
+  const staging = `${path}.${owner}.taking`;
   const deadline = Date.now() + (options.waitMs ?? DEFAULT_WAIT_MS);
   await mkdir3(home, { recursive: true, mode: 448 });
-  for (; ; ) {
-    try {
-      await mkdir3(path, { mode: 448 });
-    } catch (error51) {
-      if (error51.code !== "EEXIST") throw error51;
+  await mkdir3(staging, { mode: 448 });
+  try {
+    await writeFile3(join3(staging, "pid"), String(process.pid));
+    await writeFile3(join3(staging, "owner"), owner);
+    for (; ; ) {
+      if (await publish(staging, path)) break;
       if (await evictIfStale2(path)) continue;
-      if (Date.now() >= deadline) throw new Error("Loom capture is busy. Retry shortly; the queue and graph are retained.");
+      if (Date.now() >= deadline) throw busyError();
       await new Promise((done) => setTimeout(done, 25));
-      continue;
     }
-    try {
-      await writeFile3(join3(path, "pid"), String(process.pid));
-      await writeFile3(join3(path, "owner"), owner);
-    } catch (error51) {
-      await rm3(path, { recursive: true, force: true });
-      throw error51;
-    }
-    break;
+  } catch (error51) {
+    await rm3(staging, { recursive: true, force: true });
+    throw error51;
   }
   try {
     return await fn();
@@ -45351,7 +45366,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
     resolveEnd = resolve4;
   });
   const ours = async () => (await readLogin(home, null))?.id === id;
-  const publish = () => authLock(home, async () => {
+  const publish2 = () => authLock(home, async () => {
     if (!await ours()) return false;
     await atomicJson(join11(home, LOGIN_FILE), record2());
     return true;
@@ -45360,7 +45375,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
     const capped = Math.min(until, startedAt + maxLifetime);
     if (capped > expiresAt) {
       expiresAt = capped;
-      await publish();
+      await publish2();
     }
   };
   const client = () => registration ??= (async () => {

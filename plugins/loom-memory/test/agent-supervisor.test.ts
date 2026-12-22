@@ -73,6 +73,7 @@ async function expectDelivered(f: Awaited<ReturnType<typeof fixture>>) {
 		try {
 			const pidFile = join(f.home, "capture.lock", "pid");
 			console.error(JSON.stringify({ workerPid: f.supervisor.workerPid,
+				captureLock: existsSync(join(f.home, "capture.lock")),
 				captureOwner: existsSync(pidFile) ? readFileSync(pidFile, "utf8") : null,
 				lease: store.get("uploader", {}), delivery: store.get("delivery", {}), queue: store.batch().length }));
 		} finally { store.close(); }

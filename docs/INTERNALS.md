@@ -115,6 +115,7 @@ If it is unclear whether a report arrived, the draft is not sent again. The draf
 
 - The MCP server is a small supervisor that keeps the agent's connection and runs the work in a separate worker. If the worker hangs or dies, the supervisor waits for it to exit and starts another. A worker stopped because the chat was idle stays stopped until a tool call, a waiting capture, or a hook needs it, and that stop sends any records still waiting. Requests with an unknown result are never repeated.
 - The capture lock covers local work only. Network requests run without it, so a slow server can't block other sessions.
+- The lock directory appears only after its owner PID is written, so a crash cannot leave it unpublished.
 - A lock can be released only by the process that took it.
 - Credentials are renewed under a separate lock shared by all processes.
 - Error messages of a failed save say whether it may have reached Loom.
