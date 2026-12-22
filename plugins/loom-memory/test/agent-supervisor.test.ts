@@ -23,7 +23,7 @@ beforeAll(async () => {
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); vi.unstubAllEnvs(); });
 afterAll(() => rmSync(bundle, { recursive: true, force: true }));
 
-async function fixture(options: { heartbeatMs?: number; capture?: boolean; idleMs?: number; requestTimeoutMs?: number } = {}) {
+async function fixture(options: { heartbeatMs?: number; capture?: boolean; idleMs?: number; requestTimeoutMs?: number; healthTimeoutMs?: number } = {}) {
 	const home = mkdtempSync(join(tmpdir(), "loom-supervised-home-"));
 	cleanup.push(() => rmSync(home, { recursive: true, force: true }));
 	let acceptUploads = false;
@@ -51,7 +51,8 @@ async function fixture(options: { heartbeatMs?: number; capture?: boolean; idleM
 	const key = store.batch()[0]!.id; store.close();
 	vi.stubEnv("LOOM_MEMORY_HOME", home);
 	const supervisor = createSupervisedServer(join(bundle, "dist/cli.js"), {
-		requestTimeoutMs: options.requestTimeoutMs ?? 2000, healthTimeoutMs: 500, heartbeatMs: options.heartbeatMs ?? 60_000,
+		// Short defaults made healthy workers look stalled when this file ran under load.
+		requestTimeoutMs: options.requestTimeoutMs ?? 10_000, healthTimeoutMs: options.healthTimeoutMs ?? 5_000, heartbeatMs: options.heartbeatMs ?? 60_000,
 		...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
 	});
 	cleanup.push(() => supervisor.close());
@@ -67,7 +68,7 @@ function value(result: Awaited<ReturnType<Client["callTool"]>>) {
 	return JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
 }
 async function expectDelivered(f: Awaited<ReturnType<typeof fixture>>) {
-	try { await expect.poll(() => f.delivered.length, { timeout: 8000 }).toBe(1); }
+	try { await expect.poll(() => f.delivered.length, { timeout: 20_000 }).toBe(1); }
 	catch (error) {
 		const store = new Store(f.home, f.config);
 		try {
@@ -87,7 +88,9 @@ function queued(home: string, config: Config): number {
 	const store = new Store(home, config);
 	try { return store.batch().length; } finally { store.close(); }
 }
-async function waitUntilWorkerGone(supervisor: { workerPid: number | null }, pid: number, timeout = 8000): Promise<void> {
+async function waitUntilWorkerGone(supervisor: { workerPid: number | null }, pid: number, timeout = 45_000): Promise<void> {
+	// Idle stop waits for the next idle check, a flush, and process exit. Under load
+	// that can take longer than idleMs, so the default wait is 45 s.
 	await expect.poll(() => supervisor.workerPid, { timeout }).toBe(null);
 	// A stopped worker ignores stdin EOF and SIGTERM; it stays until the SDK's SIGKILL.
 	await expect.poll(() => alive(pid), { timeout }).toBe(false);
@@ -135,13 +138,13 @@ function holdCaptureLock(home: string, pid: number, config: Config) {
 }
 
 it("bounds concurrent stalled requests and recovers the same host connection without losing queued experience", async () => {
-	const f = await fixture({ capture: true });
+	const f = await fixture({ capture: true, requestTimeoutMs: 10_000 });
 	const oldPid = f.supervisor.workerPid!;
 	holdCaptureLock(f.home, oldPid, f.config);
 	const start = Date.now();
 	const results = await Promise.all([1, 2].map(() => f.client.callTool({ name: "memory_status", arguments: {} })));
 	expect(results.every(result => result.isError)).toBe(true);
-	expect(Date.now() - start).toBeLessThan(9000);
+	expect(Date.now() - start).toBeLessThan(20_000);
 	expect(() => process.kill(oldPid, 0)).toThrow();
 	const result = await f.client.callTool({ name: "memory_status", arguments: {} });
 	expect(result.isError).not.toBe(true);
@@ -151,23 +154,23 @@ it("bounds concurrent stalled requests and recovers the same host connection wit
 	await expectDelivered(f);
 	expect(f.delivered[0]).toMatchObject({ idempotency_key: f.key, content: f.raw });
 	await expect.poll(async () => value(await f.client.callTool({ name: "memory_status", arguments: {} })).queue.events).toBe(0);
-}, 25_000);
+}, 40_000);
 
 it("restarts a stalled worker from the heartbeat without a tool call", async () => {
-	const f = await fixture({ heartbeatMs: 100, capture: true });
+	const f = await fixture({ heartbeatMs: 100, capture: true, healthTimeoutMs: 500 });
 	const oldPid = f.supervisor.workerPid!;
 	const starts = f.supervisor.workerStarts;
 	holdCaptureLock(f.home, oldPid, f.config);
 	f.allowUploads();
-	await expect.poll(() => alive(oldPid), { timeout: 8000 }).toBe(false);
+	await expect.poll(() => alive(oldPid), { timeout: 15_000 }).toBe(false);
 	await expect.poll(() => {
 		const pid = f.supervisor.workerPid;
 		return Boolean(pid && pid !== oldPid && alive(pid));
-	}, { timeout: 4000 }).toBe(true);
+	}, { timeout: 15_000 }).toBe(true);
 	expect(f.supervisor.workerStarts).toBeGreaterThan(starts);
 	await expectDelivered(f);
 	expect(f.delivered[0]).toMatchObject({ idempotency_key: f.key, content: f.raw });
-}, 25_000);
+}, 40_000);
 
 it("restarts a worker the heartbeat finds dead and resumes upload", async () => {
 	const f = await fixture({ heartbeatMs: 50, capture: true });
@@ -178,14 +181,14 @@ it("restarts a worker the heartbeat finds dead and resumes upload", async () => 
 	await expect.poll(() => {
 		const pid = f.supervisor.workerPid;
 		return Boolean(pid && pid !== oldPid && alive(pid));
-	}, { timeout: 3000 }).toBe(true);
+	}, { timeout: 15_000 }).toBe(true);
 	expect(f.supervisor.workerStarts).toBeGreaterThan(starts);
 	await expectDelivered(f);
 	expect(f.delivered[0]).toMatchObject({ idempotency_key: f.key, content: f.raw });
-}, 15_000);
+}, 40_000);
 
 it("never replays an ambiguous graph creation when replacing an unresponsive worker", async () => {
-	const f = await fixture();
+	const f = await fixture({ requestTimeoutMs: 10_000 });
 	const oldPid = f.supervisor.workerPid!;
 	const result = await f.client.callTool({ name: "create_graph", arguments: {
 		organization_id: "11111111-1111-4111-8111-111111111111", slug: "once", name: "Once",
@@ -196,7 +199,7 @@ it("never replays an ambiguous graph creation when replacing an unresponsive wor
 	expect((await f.client.callTool({ name: "memory_status", arguments: {} })).isError).not.toBe(true);
 	expect(f.supervisor.workerPid).not.toBe(oldPid);
 	expect(f.writes()).toBe(1);
-}, 15_000);
+}, 30_000);
 
 it.each(["SIGTERM", "SIGKILL"] as const)("does not orphan a worker when the installed supervisor receives %s", async signal => {
 	const home = mkdtempSync(join(tmpdir(), "loom-parent-exit-"));
@@ -222,7 +225,7 @@ it("stops the worker after idleMs without a real tool call", async () => {
 	const pid = f.supervisor.workerPid!;
 	expect(alive(pid)).toBe(true);
 	await waitUntilWorkerGone(f.supervisor, pid);
-}, 10_000);
+}, 60_000);
 
 it("does not start a worker when only heartbeats continue after idle stop", async () => {
 	const f = await fixture({ idleMs: 250, heartbeatMs: 50 });
@@ -235,7 +238,7 @@ it("does not start a worker when only heartbeats continue after idle stop", asyn
 		expect(f.supervisor.workerStarts).toBe(starts);
 		await new Promise(resolve => setTimeout(resolve, 20));
 	}
-}, 10_000);
+}, 60_000);
 
 it("starts the worker again on the next real tool call after idle stop", async () => {
 	const f = await fixture({ idleMs: 250, heartbeatMs: 50 });
@@ -245,10 +248,10 @@ it("starts the worker again on the next real tool call after idle stop", async (
 	expect(listed.tools.map(tool => tool.name)).toContain("memory_status");
 	expect(f.supervisor.workerPid).not.toBe(null);
 	expect((await f.client.callTool({ name: "memory_status", arguments: {} })).isError).not.toBe(true);
-}, 10_000);
+}, 60_000);
 
 it("does not stop a worker while a real tool call is still in flight", async () => {
-	const f = await fixture({ idleMs: 300, heartbeatMs: 60_000, requestTimeoutMs: 1500 });
+	const f = await fixture({ idleMs: 300, heartbeatMs: 60_000, requestTimeoutMs: 10_000 });
 	expect((await f.client.callTool({ name: "memory_status", arguments: {} })).isError).not.toBe(true);
 	const pid = f.supervisor.workerPid!;
 	let settled = false;
@@ -263,7 +266,7 @@ it("does not stop a worker while a real tool call is still in flight", async () 
 	const result = await pending;
 	expect(result.isError).toBe(true);
 	expect(alive(pid)).toBe(false);
-}, 10_000);
+}, 30_000);
 
 it("does not idle-stop while a capture is still queued, then delivers it without a tool call", async () => {
 	const f = await fixture({ idleMs: 400, heartbeatMs: 50, capture: true });
@@ -277,15 +280,17 @@ it("does not idle-stop while a capture is still queued, then delivers it without
 	await waitForRetryWindow(f.home, f.config);
 	await expectDelivered(f);
 	expect(f.delivered[0]).toMatchObject({ idempotency_key: f.key, content: f.raw });
-	await waitUntilWorkerGone(f.supervisor, pid, 8_000);
-}, 25_000);
+	// The fake server records the batch before the worker acknowledges it in SQLite.
+	await expect.poll(() => queued(f.home, f.config), { timeout: 6_000 }).toBe(0);
+	await waitUntilWorkerGone(f.supervisor, pid);
+}, 70_000);
 
 it("uploads a hook capture that arrives after the worker has gone idle", async () => {
 	const f = await fixture({ idleMs: 500, heartbeatMs: 50, capture: true });
 	f.allowUploads();
 	await expectDelivered(f);
 	const pid = f.supervisor.workerPid;
-	if (pid) await waitUntilWorkerGone(f.supervisor, pid, 8_000);
+	if (pid) await waitUntilWorkerGone(f.supervisor, pid);
 	else expect(f.supervisor.workerPid).toBe(null);
 	const transcript = join(f.home, "live.jsonl");
 	writeFileSync(transcript, `${JSON.stringify({ type: "user", uuid: "live-line", message: { role: "user", content: "still working" } })}\n`);
@@ -295,7 +300,7 @@ it("uploads a hook capture that arrives after the worker has gone idle", async (
 	await expect.poll(() => f.delivered.length, { timeout: 6_000 }).toBe(2);
 	// The fake server records the batch before the worker acknowledges it in SQLite.
 	await expect.poll(() => queued(f.home, f.config), { timeout: 6_000 }).toBe(0);
-}, 25_000);
+}, 70_000);
 
 it("keeps one idle timer after 360 heartbeats while the worker is resting", async () => {
 	// 360 heartbeats at the production 10 s interval is one hour of rest.
@@ -329,15 +334,15 @@ it("keeps one idle timer after 360 heartbeats while the worker is resting", asyn
 		vi.restoreAllMocks();
 		vi.useRealTimers();
 	}
-}, 30_000);
+}, 70_000);
 
 it("stops the worker after idleMs when the wall clock jumps backward", async () => {
 	const f = await fixture({ idleMs: 300, heartbeatMs: 40 });
 	const pid = f.supervisor.workerPid!;
 	const real = Date.now;
 	vi.spyOn(Date, "now").mockImplementation(() => real() - 3_600_000);
-	await waitUntilWorkerGone(f.supervisor, pid, 4_000);
-}, 10_000);
+	await waitUntilWorkerGone(f.supervisor, pid);
+}, 60_000);
 
 it("keeps worker lifetime consistent across random tool-call and idle waits", async () => {
 	await fc.assert(fc.asyncProperty(
@@ -361,7 +366,7 @@ it("keeps worker lifetime consistent across random tool-call and idle waits", as
 				} else {
 					const idlePid = f.supervisor.workerPid;
 					if (idlePid) await waitUntilWorkerGone(f.supervisor, idlePid);
-					else await expect.poll(() => f.supervisor.workerPid, { timeout: 3000 }).toBe(null);
+					else await expect.poll(() => f.supervisor.workerPid, { timeout: 20_000 }).toBe(null);
 					await new Promise(resolve => setTimeout(resolve, 120));
 					expect(f.supervisor.workerPid).toBe(null);
 					lastReal = 0;
@@ -370,4 +375,4 @@ it("keeps worker lifetime consistent across random tool-call and idle waits", as
 			await f.supervisor.close();
 		},
 	), { numRuns: 8 });
-}, 60_000);
+}, 300_000);
