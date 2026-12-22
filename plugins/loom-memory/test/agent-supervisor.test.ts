@@ -293,7 +293,8 @@ it("uploads a hook capture that arrives after the worker has gone idle", async (
 		hook_event_name: "UserPromptSubmit", session_id: "live", transcript_path: transcript, cwd: f.home, prompt: "still working",
 	});
 	await expect.poll(() => f.delivered.length, { timeout: 6_000 }).toBe(2);
-	expect(queued(f.home, f.config)).toBe(0);
+	// The fake server records the batch before the worker acknowledges it in SQLite.
+	await expect.poll(() => queued(f.home, f.config), { timeout: 6_000 }).toBe(0);
 }, 25_000);
 
 it("keeps one idle timer after 360 heartbeats while the worker is resting", async () => {
