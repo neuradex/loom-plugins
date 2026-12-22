@@ -46801,6 +46801,7 @@ function createSupervisedServer(workerPath, options = {}) {
   let resting = false;
   let notedHook = -1;
   let idleTimer;
+  let idling = false;
   let spawned = 0;
   function observe() {
     const work = localWork();
@@ -46893,61 +46894,69 @@ function createSupervisedServer(workerPath, options = {}) {
     }, delay);
   }
   async function considerIdle() {
-    idleTimer = void 0;
-    if (closed) return;
-    if (inFlight > 0 || checking || starting) {
-      scheduleIdle(Math.min(50, idleMs));
-      return;
-    }
-    const activity = observe();
-    if (!worker) {
-      if (resting && (activity.pending || activity.hook)) {
-        resting = false;
+    clearIdleTimer();
+    if (closed || idling) return;
+    idling = true;
+    try {
+      if (inFlight > 0 || checking || starting) {
+        scheduleIdle(Math.min(50, idleMs));
+        return;
+      }
+      const activity = observe();
+      if (!worker) {
+        if (resting && (activity.pending || activity.hook)) {
+          resting = false;
+          try {
+            await ready();
+          } catch {
+            scheduleIdle(Math.min(50, idleMs));
+            return;
+          }
+          scheduleIdle();
+          return;
+        }
+        if (resting) scheduleIdle(Math.min(1e3, idleMs));
+        return;
+      }
+      const waited = monotonic() - lastActivity;
+      if (activity.pending || waited < idleMs) {
+        scheduleIdle(activity.pending ? Math.min(1e3, idleMs) : idleMs - waited);
+        return;
+      }
+      const current = worker;
+      if (!current) return;
+      if (activity.enabled) {
         try {
-          await ready();
+          await current.client.callTool(
+            { name: "memory_status", arguments: {}, _meta: { [FLUSH_META]: true } },
+            void 0,
+            { timeout, maxTotalTimeout: timeout }
+          );
         } catch {
+          if (worker === current) {
+            resting = true;
+            await stop(current).catch(() => {
+            });
+          }
+          return;
+        }
+        if (closed || inFlight > 0 || !worker || worker !== current) {
           scheduleIdle(Math.min(50, idleMs));
           return;
         }
-        scheduleIdle();
-        return;
+        const after = observe();
+        if (after.pending || after.hook || monotonic() - lastActivity < idleMs) {
+          scheduleIdle(Math.min(50, idleMs));
+          return;
+        }
       }
-      if (resting) scheduleIdle(Math.min(1e3, idleMs));
-      return;
-    }
-    const waited = monotonic() - lastActivity;
-    if (activity.pending || waited < idleMs) {
-      scheduleIdle(activity.pending ? Math.min(1e3, idleMs) : idleMs - waited);
-      return;
-    }
-    const current = worker;
-    if (!current) return;
-    if (activity.enabled) {
+      resting = true;
       try {
-        await current.client.callTool(
-          { name: "memory_status", arguments: {}, _meta: { [FLUSH_META]: true } },
-          void 0,
-          { timeout, maxTotalTimeout: timeout }
-        );
+        await stop(current);
       } catch {
-        if (worker === current) await stop(current).catch(() => {
-        });
-        return;
       }
-      if (closed || inFlight > 0 || !worker || worker !== current) {
-        scheduleIdle(Math.min(50, idleMs));
-        return;
-      }
-      const after = observe();
-      if (after.pending || after.hook || monotonic() - lastActivity < idleMs) {
-        scheduleIdle(Math.min(50, idleMs));
-        return;
-      }
-    }
-    resting = true;
-    try {
-      await stop(current);
-    } catch {
+    } finally {
+      idling = false;
     }
   }
   async function request2(fn) {
@@ -46998,7 +47007,7 @@ function createSupervisedServer(workerPath, options = {}) {
     if (checking || closed) return;
     if (!worker) {
       if (resting) {
-        void considerIdle();
+        if (!idleTimer) scheduleIdle(Math.min(1e3, idleMs));
         return;
       }
       checking = true;
@@ -47012,7 +47021,7 @@ function createSupervisedServer(workerPath, options = {}) {
     void probe2().catch(() => {
     }).finally(() => {
       checking = false;
-      void considerIdle();
+      if (!idleTimer) scheduleIdle(0);
     });
   }, options.heartbeatMs ?? 1e4);
   async function close() {

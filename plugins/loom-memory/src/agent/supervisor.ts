@@ -97,6 +97,8 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 	/** Highest sources.last_seen already counted. The first sample is a baseline, not a new hook. */
 	let notedHook = -1;
 	let idleTimer: ReturnType<typeof setTimeout> | undefined;
+	/** True while considerIdle is running, so a second chain cannot flush or stop again. */
+	let idling = false;
 	let spawned = 0;
 
 	function observe(): { pending: boolean; hook: boolean; enabled: boolean } {
@@ -172,46 +174,55 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 	}
 
 	async function considerIdle(): Promise<void> {
-		idleTimer = undefined;
-		if (closed) return;
-		// A real call or a health check still running waits; judge again when it finishes.
-		if (inFlight > 0 || checking || starting) { scheduleIdle(Math.min(50, idleMs)); return; }
-		const activity = observe();
-		if (!worker) {
-			// An idle stop stays down until a capture is waiting or a hook has written.
-			if (resting && (activity.pending || activity.hook)) {
-				resting = false;
-				try { await ready(); } catch { scheduleIdle(Math.min(50, idleMs)); return; }
-				scheduleIdle();
+		// The timer that fired is already done; any other armed timer must be cancelled
+		// before this reference is dropped, or its chain keeps running.
+		clearIdleTimer();
+		if (closed || idling) return;
+		idling = true;
+		try {
+			// A real call or a health check still running waits; judge again when it finishes.
+			if (inFlight > 0 || checking || starting) { scheduleIdle(Math.min(50, idleMs)); return; }
+			const activity = observe();
+			if (!worker) {
+				// An idle stop stays down until a capture is waiting or a hook has written.
+				if (resting && (activity.pending || activity.hook)) {
+					resting = false;
+					try { await ready(); } catch { scheduleIdle(Math.min(50, idleMs)); return; }
+					scheduleIdle();
+					return;
+				}
+				if (resting) scheduleIdle(Math.min(1_000, idleMs));
 				return;
 			}
-			if (resting) scheduleIdle(Math.min(1_000, idleMs));
-			return;
-		}
-		const waited = monotonic() - lastActivity;
-		if (activity.pending || waited < idleMs) {
-			// The pump runs once a second, so a waiting capture is noticed on that cadence.
-			scheduleIdle(activity.pending ? Math.min(1_000, idleMs) : idleMs - waited);
-			return;
-		}
-		const current = worker;
-		if (!current) return;
-		// Send anything still held for a short batch wait, then stop only if nothing remains.
-		if (activity.enabled) {
-			try {
-				await current.client.callTool({ name: "memory_status", arguments: {}, _meta: { [FLUSH_META]: true } }, undefined,
-					{ timeout, maxTotalTimeout: timeout });
-			} catch {
-				if (worker === current) await stop(current).catch(() => {});
+			const waited = monotonic() - lastActivity;
+			if (activity.pending || waited < idleMs) {
+				// The pump runs once a second, so a waiting capture is noticed on that cadence.
+				scheduleIdle(activity.pending ? Math.min(1_000, idleMs) : idleMs - waited);
 				return;
 			}
-			if (closed || inFlight > 0 || !worker || worker !== current) { scheduleIdle(Math.min(50, idleMs)); return; }
-			const after = observe();
-			if (after.pending || after.hook || monotonic() - lastActivity < idleMs) { scheduleIdle(Math.min(50, idleMs)); return; }
-		}
-		// Set before stop() clears `worker`, so a heartbeat during shutdown does not spawn a replacement.
-		resting = true;
-		try { await stop(current); } catch { /* close observes a failed stop */ }
+			const current = worker;
+			if (!current) return;
+			// Send anything still held for a short batch wait, then stop only if nothing remains.
+			if (activity.enabled) {
+				try {
+					await current.client.callTool({ name: "memory_status", arguments: {}, _meta: { [FLUSH_META]: true } }, undefined,
+						{ timeout, maxTotalTimeout: timeout });
+				} catch {
+					// The flush hit its deadline. Stay down: restarting now would repeat the same flush after the next idle.
+					if (worker === current) {
+						resting = true;
+						await stop(current).catch(() => {});
+					}
+					return;
+				}
+				if (closed || inFlight > 0 || !worker || worker !== current) { scheduleIdle(Math.min(50, idleMs)); return; }
+				const after = observe();
+				if (after.pending || after.hook || monotonic() - lastActivity < idleMs) { scheduleIdle(Math.min(50, idleMs)); return; }
+			}
+			// Set before stop() clears `worker`, so a heartbeat during shutdown does not spawn a replacement.
+			resting = true;
+			try { await stop(current); } catch { /* close observes a failed stop */ }
+		} finally { idling = false; }
 	}
 
 	async function request<T>(fn: (client: Client) => Promise<T>): Promise<T> {
@@ -250,7 +261,9 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 		// No worker means it died or was killed. An idle stop sets `resting` and stays down.
 		// The probe below does not refresh the idle clock.
 		if (!worker) {
-			if (resting) { void considerIdle(); return; }
+			// Do not call considerIdle here. A direct call leaves the scheduled timer armed
+			// and starts another chain. One timer is enough to notice a waiting capture.
+			if (resting) { if (!idleTimer) scheduleIdle(Math.min(1_000, idleMs)); return; }
 			checking = true;
 			void ready().catch(() => {}).finally(() => { checking = false; });
 			return;
@@ -260,7 +273,7 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 		// would still succeed when the worker's async file operations are wedged.
 		void probe().catch(() => {}).finally(() => {
 			checking = false;
-			void considerIdle();
+			if (!idleTimer) scheduleIdle(0);
 		});
 	}, options.heartbeatMs ?? 10_000);
 	async function close(): Promise<void> {

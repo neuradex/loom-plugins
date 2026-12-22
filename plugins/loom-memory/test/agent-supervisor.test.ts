@@ -295,6 +295,40 @@ it("uploads a hook capture that arrives after the worker has gone idle", async (
 	expect(queued(f.home, f.config)).toBe(0);
 }, 25_000);
 
+it("keeps one idle timer after 360 heartbeats while the worker is resting", async () => {
+	// 360 heartbeats at the production 10 s interval is one hour of rest.
+	// Fake only the supervisor timers. The worker process still starts and stops on real I/O.
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"], shouldAdvanceTime: true });
+	const live = new Set<unknown>();
+	const schedule = globalThis.setTimeout.bind(globalThis);
+	const cancel = globalThis.clearTimeout.bind(globalThis);
+	vi.spyOn(globalThis, "setTimeout").mockImplementation(((handler: (...args: unknown[]) => void, timeout?: number, ...args: unknown[]) => {
+		let id: ReturnType<typeof setTimeout>;
+		const wrapped = (...cbArgs: unknown[]) => {
+			live.delete(id);
+			if (typeof handler === "function") return handler(...cbArgs as []);
+		};
+		id = schedule(wrapped, timeout, ...args) as ReturnType<typeof setTimeout>;
+		if (typeof handler === "function" && handler.toString().includes("considerIdle")) live.add(id);
+		return id;
+	}) as typeof setTimeout);
+	vi.spyOn(globalThis, "clearTimeout").mockImplementation(((id?: ReturnType<typeof setTimeout>) => {
+		live.delete(id);
+		return cancel(id);
+	}) as typeof clearTimeout);
+	try {
+		const f = await fixture({ idleMs: 250, heartbeatMs: 10_000 });
+		const pid = f.supervisor.workerPid!;
+		await waitUntilWorkerGone(f.supervisor, pid);
+		await vi.advanceTimersByTimeAsync(360 * 10_000);
+		expect(live.size).toBe(1);
+		expect(f.supervisor.workerPid).toBe(null);
+	} finally {
+		vi.restoreAllMocks();
+		vi.useRealTimers();
+	}
+}, 30_000);
+
 it("stops the worker after idleMs when the wall clock jumps backward", async () => {
 	const f = await fixture({ idleMs: 300, heartbeatMs: 40 });
 	const pid = f.supervisor.workerPid!;
