@@ -11,7 +11,9 @@ const LIST_MAX_LIMIT = 50;
 const LIST_MAX_QUERY_CHARS = 200;
 
 export const SEARCH_PERIOD_DESCRIPTION =
-	"For questions about a time (\"last week\", \"since the release\"), pass since/until: only what was said in that period comes back, and each result says when (`evidence_at`). " +
+	"For questions about a time (\"last week\", \"since the release\"), pass since/until: only what was said in that period comes back, and evidence_at uses that time zone. Without a period, evidence_at is UTC when supplied. " +
+	"An omitted date was not supplied. A null date means the time is unknown. " +
+	"Knowledge actor_type identifies human (user), agent (assistant) or mixed evidence when known. " +
 	"Read the full evidence with memory_read before relying on a match. To see which meetings or conversations there were, use list_sessions instead.";
 
 /** What to add to a query's body. Nothing without a period: such a request must stay exactly as it was. */
@@ -29,18 +31,32 @@ function periodNote(hits: readonly Pick<MemoryQueryHit, "evidence_at">[]): strin
 	if (hits.length === 0) {
 		return "Nothing in memory matched inside this period. That is not proof it did not happen: try other words, a wider period, or list_sessions for the same period to see what was recorded.";
 	}
-	if (hits.some((hit) => !hit.evidence_at)) {
+	if (hits.some((hit) => hit.evidence_at === null)) {
 		return "Results with evidence_at null have no recorded time, so the period could not be applied to them. Do not report them as something from this period.";
 	}
 	return undefined;
 }
 
-export function periodResults(hits: MemoryQueryHit[], period: Period) {
+export function searchNote(status: string | undefined, periodWarning?: string) {
+	const warning = status === "partial" ? "Meaning search ran for only some result types. Try searching again."
+		: status && status !== "completed" ? "Meaning search was unavailable. Only word and related lexical signals were used. Try searching again."
+		: undefined;
+	return [warning, periodWarning].filter(Boolean).join(" ");
+}
+
+export function searchResults(response: { results: MemoryQueryHit[]; vector_search?: string }, period?: Period) {
+	const { results: hits, vector_search } = response;
+	if (!period) {
+		const note = searchNote(vector_search);
+		return note ? { ...response, note } : response;
+	}
 	const results = hits.map(hit => {
 		const { ref, type, id, title, snippet, score, source, actor_type, session_id } = hit;
-		return { ref, type, id, title, snippet, score, source, actor_type, session_id, evidence_at: evidenceAt(hit, period) };
+		return { ref, type, id, title, snippet, score, source, actor_type, session_id,
+			...(hit.evidence_at !== undefined ? { evidence_at: evidenceAt(hit, period) } : {}) };
 	});
-	return { results, period: period.read, note: periodNote(results) };
+	const note = searchNote(vector_search, periodNote(results));
+	return { results, period: period.read, vector_search, ...(note ? { note } : {}) };
 }
 
 // ── list_sessions ───────────────────────────────────────────────────────────

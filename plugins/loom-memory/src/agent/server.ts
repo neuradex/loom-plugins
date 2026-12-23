@@ -7,7 +7,7 @@ import type { Scope } from "./routing.js";
 import { accessToken } from "./auth.js";
 import { currentTurn, SERVER_INSTRUCTIONS } from "./hooks.js";
 import { parsePeriod, periodSchema, ToolInputError } from "../period.js";
-import { LIST_SESSIONS_DESCRIPTION, listSessions, listSessionsSchema, periodBody, periodResults, SEARCH_PERIOD_DESCRIPTION } from "../session-tools.js";
+import { LIST_SESSIONS_DESCRIPTION, listSessions, listSessionsSchema, periodBody, searchResults, SEARCH_PERIOD_DESCRIPTION } from "../session-tools.js";
 import { createMemoryClient, MemoryApiError } from "../memory.js";
 import { AuthRefreshError, httpMarginMs, memoryFailureMessage, TOOL_DEADLINE_MS, ToolDeadlineError } from "./failure.js";
 import { RoutingError } from "./routing.js";
@@ -163,7 +163,7 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 		const period = parsePeriod(when, localTimezone());
 		const response = await memoryFor(store, call).query(await authFor(store), { text: query, limit, types, ...periodBody(period) })
 			.catch(error => retrievalFailure(error, false));
-		const result = period ? periodResults(response.results, period) : response;
+		const result = searchResults(response, period);
 		call.signal.throwIfAborted();
 		expose(store, receipt, result.results.map((hit) => hit.ref));
 		return result.results.some((hit) => hit.type === "episode" || hit.ref.startsWith("ep:"))
@@ -183,7 +183,7 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 		return result;
 	}, { receipt, cwd }));
 	server.registerTool("memory_read", {
-		description: "Read exact stored evidence using refs returned by recall or memory_search. An episode carries its session_id when it has one; read_session reads that session in order.",
+		description: "Read stored memories by ref. Follow evidence_refs for exact utterances or use read_session with the kn: ref for source conversations. An episode carries its session_id when it has one; read_session reads that session in order.",
 		inputSchema: { refs: z.array(ref).min(1).max(5), receipt: receiptArg, cwd: cwdArg }, annotations: { readOnlyHint: true },
 	}, async ({ refs, receipt, cwd }) => run(async (store, call) => {
 		if (receipt) active(store, receipt);
@@ -195,15 +195,16 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 		description: "Read one captured session (a meeting transcript or a past conversation) in time order, as transcript lines. " +
 			"Search returns single utterances; use this when you need what was said before and after one, or the whole meeting. " +
 			"Give `ref` as an `ep:` id from memory_search to read from that utterance onward (its session is found for you), or `session_id` (for example `meeting:<uuid>`, as memory_read returns for an episode) to read from the beginning. " +
-			"Give a `tp:` topic id as `ref` to list the sessions that topic was built from and read the first of them from where the topic starts; read another listed session with its first_ref or session_id. " +
+			"Give a `tp:` topic or `kn:` knowledge id as `ref` to list readable source sessions, then read one with its first_ref or session_id. " +
+			"Source lists do not accept cursor, limit, from_start, max_chars or include_withheld. " +
 			"Each line is `[time ref +N] Speaker [user|participant|...]: text`; `[user]` is the person whose memory this is, `+N` means N more consecutive utterances by the same speaker were merged into the line. " +
 			"Pages are oldest first; pass `next_cursor` back as `cursor`, with the session_id this tool returned, to continue. " +
 			"Lines spoken by other members whose text you cannot read are left out and counted in `withheld_omitted`, unless `include_withheld` is true.",
 		inputSchema: {
-			ref: z.string().regex(SESSION_REF, "ref must look like ep:123 or tp:45; use an id returned by memory_search").optional()
-				.describe("ep:<n> to read the session around that utterance, or tp:<n> to read the sessions a topic came from"),
+			ref: z.string().regex(SESSION_REF, "ref must look like ep:123, tp:45 or kn:6. Use an id returned by memory_search").optional()
+				.describe("ep:<n> to read the session around that utterance, or tp:<n> or kn:<n> to list source sessions"),
 			session_id: z.string().min(1).max(512).optional().describe("A session id such as meeting:<uuid>. Use instead of ref to read a session from its start."),
-			from_start: z.boolean().optional().describe("With a ref, read the session from its first line instead of from that utterance or topic. Default false."),
+			from_start: z.boolean().optional().describe("With an ep: ref, read its session from the first line instead of from that utterance. Default false."),
 			cursor: z.string().min(1).max(512).optional().describe("next_cursor from the previous page"),
 			limit: z.number().int().min(1).max(SESSION_MAX_LIMIT).optional().describe(`Utterances per page (1-${SESSION_MAX_LIMIT}, default ${SESSION_DEFAULT_LIMIT})`),
 			max_chars: z.number().int().min(SESSION_MIN_CHARS).max(SESSION_MAX_CHARS).optional().describe(`Truncate each utterance at this many characters (default ${SESSION_DEFAULT_CHARS})`),

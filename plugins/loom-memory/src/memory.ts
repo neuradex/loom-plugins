@@ -47,6 +47,10 @@ export interface MemorySessionList {
 
 /** /retrieve/read 결과 (memory retrieval/read.ts MemoryReadItem) */
 export interface MemoryReadHit {
+	origin?: "meeting";
+	recordedAt?: string;
+	evidence_refs?: string[];
+	evidence_more?: true;
 	ref: string;
 	type: "knowledge" | "topic" | "episode";
 	title: string | null;
@@ -140,7 +144,7 @@ export class MemoryApiError extends Error {
 }
 
 export interface MemoryClient {
-	query(auth: MemoryAuth, body: QueryBody): Promise<{ results: MemoryQueryHit[] }>;
+	query(auth: MemoryAuth, body: QueryBody): Promise<{ results: MemoryQueryHit[]; vector_search?: string }>;
 	read(auth: MemoryAuth, body: ReadBody): Promise<{ results: MemoryReadHit[] }>;
 	remember(auth: MemoryAuth, body: RememberBody): Promise<RememberResult>;
 	counts(auth: MemoryAuth): Promise<MemoryCounts>;

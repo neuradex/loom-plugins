@@ -32,6 +32,10 @@ const service = createServer(async (req, res) => {
     episodes:[{ref:body.cursor ? 'ep:2' : 'ep:1', ts:'2026-01-01T00:00:00Z',
       actor_type:'user', content:body.cursor ? 'Second' : 'First', truncated:false}],
   });
+  if (req.url === '/retrieve/topic-sources') return reply({ref:body.ref, sessions:[{session_id:'meeting:fixture', first_ref:'ep:1'}]});
+  if (req.url === '/retrieve/query' && body.text === 'sources') return reply({vector_search:'partial',
+    results:[{ref:'kn:1', actor_type:'assistant', evidence_at:'2026-01-01T00:00:00Z'}, {ref:'kn:2'}, {ref:'kn:3', evidence_at:null}]});
+  if (req.url === '/retrieve/read' && body.refs[0] === 'kn:1') return reply({results:[{ref:'kn:1', evidence_refs:['ep:1'], evidence_more:true}]});
   if (req.url === '/retrieve/query') return reply({results:[{ref:'ep:1', type:'episode', extra:'EXTRA_CANARY', evidence_at:'2026-01-01T00:00:00Z'}]});
   if (req.url === '/retrieve/read') return reply({results:[{ref:'ep:1', content:'BODY_CANARY'}]});
   res.statusCode = 404;
@@ -101,6 +105,17 @@ try {
   assert.equal(hits.results[0].evidence_at,'2026-01-01T09:00:00+09:00');
   const evidence = await tool('memory_read',{refs:[hits.results[0].ref]});
   assert.equal(evidence.results[0].content,'BODY_CANARY');
+  const matches = await tool('memory_search',{query:'sources'});
+  assert.equal(matches.vector_search,'partial');
+  assert.match(matches.note,/only some result types/);
+  assert.deepEqual(matches.results,[{ref:'kn:1', actor_type:'assistant', evidence_at:'2026-01-01T00:00:00Z'}, {ref:'kn:2'}, {ref:'kn:3', evidence_at:null}]);
+  const knowledge = (await tool('memory_read',{refs:['kn:1']})).results[0];
+  assert.equal(knowledge.evidence_more,true);
+  assert.deepEqual(knowledge.evidence_refs,['ep:1']);
+  const sources = await tool('read_session',{ref:knowledge.ref});
+  assert.equal(sources.knowledge.id,knowledge.ref);
+  assert.equal(requests.at(-1).path,'/retrieve/topic-sources');
+  assert.match((await tool('read_session',{ref:sources.sessions[0].first_ref})).transcript,/First/);
   const chile = {timezone:'America/Santiago', since:'2026-09-06', until:'2026-09-06'};
   await tool('list_sessions',{kind:'meeting', ...chile});
   assert.deepEqual(requests.at(-1).body,{kinds:['meeting'], limit:20, since:1788667200, until:1788749999});
