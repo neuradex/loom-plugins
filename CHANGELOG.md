@@ -8,6 +8,9 @@ Dates are when the version reached `main`. Versions up to 0.3.1 also have [GitHu
 
 - Find stored meetings and past conversations by date, title, topic or attendee, then read a session in order.
 - Narrow a memory search to a period and see when each match was recorded. Dates default to your computer's time zone.
+- `memory_search` tells you when search by meaning covered only some result types or was unavailable, and suggests trying again.
+- Pass a knowledge ID such as `kn:123` to `read_session` to list its source conversations.
+- For a topic ID such as `tp:123`, `read_session` now lists source sessions without opening the first one.
 
 ## 0.6.2 (2026-12-21)
 
