@@ -5,7 +5,10 @@ from subprocess import run
 root = Path("plugins/loom-memory/src")
 cases = [
     ("normal", "session-tools.ts", "query_time_scope: period.scope", "query_time_scope: {}", "smoke"),
-    ("boundary", "period.ts", "1000 -\n\t\t\t1", "1000", "period properties"),
+    ("boundary", "period.ts", "next / 1000 - 1", "next / 1000", "period properties"),
+    ("precision", "period.ts", 'm[7] ?? ""', '""', "rejects reversed fractions"),
+    ("overlap", "period.ts", "target - DAY_MS", "target + DAY_MS", "first repeated midnight"),
+    ("gap", "period.ts", "return high;", "return low;", "calendar bounds"),
     ("permissions", "session-tools.ts", "s.readable === true ?", "true ?", "scoped calls"),
     ("participants", "session-tools.ts", 's.readable === true && s.kind', 's.kind', "scoped calls"),
     ("failure", "agent/server.ts", "[404, 405, 501]", "[405, 501]", "legacy service"),

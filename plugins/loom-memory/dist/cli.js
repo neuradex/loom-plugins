@@ -44567,7 +44567,7 @@ function periodSchema() {
     timezone: external_exports.string().optional().describe("IANA time zone such as Asia/Seoul. Defaults to this machine's time zone.")
   };
 }
-var VALUE_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})?)?$/i;
+var VALUE_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s*(Z|[+-]\d{2}:?\d{2})?)?$/i;
 var wallMs = (w) => {
   const date5 = /* @__PURE__ */ new Date(0);
   date5.setUTCFullYear(w.year, w.month - 1, w.day);
@@ -44604,10 +44604,23 @@ function offsetAt(ms, format) {
   });
   return wall - Math.floor(ms / 1e3) * 1e3;
 }
-function zonedMs(wall, format) {
-  const target = wallMs(wall);
-  const first = target - offsetAt(target, format);
-  return target - offsetAt(first, format);
+var DAY_MS = 864e5;
+function zonedMs(target, format, allowGap) {
+  const before = target - offsetAt(target - DAY_MS, format);
+  const after = target - offsetAt(target + DAY_MS, format);
+  const local = (ms) => ms + offsetAt(ms, format);
+  if (local(before) === target) return before;
+  if (before === after) return void 0;
+  if (local(after) === target) return after;
+  if (!allowGap) return void 0;
+  let low = after;
+  let high = before;
+  while (high - low > 1e3) {
+    const mid = Math.floor((low + high) / 2e3) * 1e3;
+    if (local(mid) < target) low = mid;
+    else high = mid;
+  }
+  return high;
 }
 function parseEdge(edge, raw, timezone) {
   if (raw.length > 64) throw new ToolInputError(`${edge} is too long. ${FORMATS}`);
@@ -44621,15 +44634,17 @@ function parseEdge(edge, raw, timezone) {
   if (year < 1970 || check3.getUTCMonth() + 1 !== month || check3.getUTCDate() !== day || wall.hour > 23 || wall.minute > 59 || wall.second > 59) {
     throw new ToolInputError(`${edge} is not a real date and time. Check the month, day and hour. ${FORMATS}`);
   }
-  const offset = m[7];
+  const fraction = (m[7] ?? "").replace(/0+$/, "");
+  const offset = m[8];
   if (offset) {
-    if (/^z$/i.test(offset)) return wallMs(wall) / 1e3;
+    if (/^z$/i.test(offset)) return { seconds: wallMs(wall) / 1e3, fraction };
     const digits = offset.replace(/\D/g, "");
     const minutes = Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2));
     if (minutes > 14 * 60 || Number(digits.slice(2)) > 59) {
       throw new ToolInputError(`${edge} has an offset no time zone uses. ${FORMATS}`);
     }
-    return (wallMs(wall) - (offset.startsWith("-") ? -1 : 1) * minutes * 6e4) / 1e3;
+    const sign = offset.startsWith("-") ? -1 : 1;
+    return { seconds: wallMs(wall) / 1e3 - sign * minutes * 60, fraction };
   }
   if (!timezone) {
     throw new ToolInputError(
@@ -44637,18 +44652,16 @@ function parseEdge(edge, raw, timezone) {
     );
   }
   const format = zoneFormatter(timezone);
-  const instant = zonedMs(wall, format);
-  if (instant + offsetAt(instant, format) !== wallMs(wall)) {
+  const target = wallMs(wall);
+  const instant = zonedMs(target, format, wholeDay);
+  if (instant === void 0 || instant + offsetAt(instant, format) >= target + DAY_MS) {
     throw new ToolInputError(`${edge} falls in a clock change. Use a time with an explicit offset. ${FORMATS}`);
   }
   if (wholeDay && edge === "until") {
-    const next = new Date(wallMs(wall) + 864e5);
-    return zonedMs(
-      { year: next.getUTCFullYear(), month: next.getUTCMonth() + 1, day: next.getUTCDate(), hour: 0, minute: 0, second: 0 },
-      format
-    ) / 1e3 - 1;
+    const next = zonedMs(target + DAY_MS, format, true);
+    return { seconds: next / 1e3 - 1 };
   }
-  return instant / 1e3;
+  return { seconds: instant / 1e3, fraction };
 }
 function inZone(iso, timezone) {
   const ms = Date.parse(iso);
@@ -44665,10 +44678,13 @@ function parsePeriod(args, defaultTimezone) {
     zoneFormatter(args.timezone.trim());
   }
   if (args.since === void 0 && args.until === void 0) return void 0;
-  const since = args.since === void 0 ? void 0 : parseEdge("since", args.since, timezone);
-  const until = args.until === void 0 ? void 0 : parseEdge("until", args.until, timezone);
+  const start = args.since === void 0 ? void 0 : parseEdge("since", args.since, timezone);
+  const end = args.until === void 0 ? void 0 : parseEdge("until", args.until, timezone);
   const show = (seconds) => inZone(new Date(seconds * 1e3).toISOString(), timezone);
-  if (since !== void 0 && until !== void 0 && since > until) {
+  const since = start?.seconds;
+  const until = end?.seconds;
+  const reversedFraction = end?.fraction !== void 0 && (start?.fraction ?? "") > end.fraction;
+  if (since !== void 0 && until !== void 0 && (since > until || since === until && reversedFraction)) {
     throw new ToolInputError(
       `since (${show(since)}) is later than until (${show(until)}). Swap them, or drop until to search from since up to now.`
     );

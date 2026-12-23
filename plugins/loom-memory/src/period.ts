@@ -33,7 +33,7 @@ export function periodSchema() {
 	};
 }
 
-const VALUE_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})?)?$/i;
+const VALUE_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s*(Z|[+-]\d{2}:?\d{2})?)?$/i;
 
 interface Wall {
 	year: number;
@@ -84,14 +84,37 @@ function offsetAt(ms: number, format: Intl.DateTimeFormat): number {
 	return wall - Math.floor(ms / 1000) * 1000;
 }
 
-/** The instant a wall clock in this zone shows `wall` (second pass: the offset can change in between) */
-function zonedMs(wall: Wall, format: Intl.DateTimeFormat): number {
-	const target = wallMs(wall);
-	const first = target - offsetAt(target, format);
-	return target - offsetAt(first, format);
+const DAY_MS = 86_400_000;
+
+/** Try offsets on both sides of a transition, earliest instant first. */
+function zonedMs(target: number, format: Intl.DateTimeFormat, allowGap: boolean): number | undefined {
+	const before = target - offsetAt(target - DAY_MS, format);
+	const after = target - offsetAt(target + DAY_MS, format);
+	const local = (ms: number) => ms + offsetAt(ms, format);
+	if (local(before) === target) return before;
+	if (before === after) return undefined;
+	if (local(after) === target) return after;
+	if (!allowGap) return undefined;
+
+	// Midnight is inside a forward jump. Find the first real second past the gap,
+	// even when the jump started on the previous date.
+	let low = after;
+	let high = before;
+	while (high - low > 1000) {
+		const mid = Math.floor((low + high) / 2000) * 1000;
+		if (local(mid) < target) low = mid;
+		else high = mid;
+	}
+	return high;
 }
 
-function parseEdge(edge: "since" | "until", raw: string, timezone: string | undefined): number {
+interface Edge {
+	seconds: number;
+	/** Decimal digits without trailing zeros. A date-only end includes the entire second. */
+	fraction?: string;
+}
+
+function parseEdge(edge: "since" | "until", raw: string, timezone: string | undefined): Edge {
 	if (raw.length > 64) throw new ToolInputError(`${edge} is too long. ${FORMATS}`);
 	const value = raw.trim();
 	const m = VALUE_RE.exec(value);
@@ -110,15 +133,17 @@ function parseEdge(edge: "since" | "until", raw: string, timezone: string | unde
 	) {
 		throw new ToolInputError(`${edge} is not a real date and time. Check the month, day and hour. ${FORMATS}`);
 	}
-	const offset = m[7];
+	const fraction = (m[7] ?? "").replace(/0+$/, "");
+	const offset = m[8];
 	if (offset) {
-		if (/^z$/i.test(offset)) return wallMs(wall) / 1000;
+		if (/^z$/i.test(offset)) return { seconds: wallMs(wall) / 1000, fraction };
 		const digits = offset.replace(/\D/g, "");
 		const minutes = Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2));
 		if (minutes > 14 * 60 || Number(digits.slice(2)) > 59) {
 			throw new ToolInputError(`${edge} has an offset no time zone uses. ${FORMATS}`);
 		}
-		return (wallMs(wall) - (offset.startsWith("-") ? -1 : 1) * minutes * 60_000) / 1000;
+		const sign = offset.startsWith("-") ? -1 : 1;
+		return { seconds: wallMs(wall) / 1000 - sign * minutes * 60, fraction };
 	}
 	if (!timezone) {
 		throw new ToolInputError(
@@ -127,24 +152,16 @@ function parseEdge(edge: "since" | "until", raw: string, timezone: string | unde
 		);
 	}
 	const format = zoneFormatter(timezone);
-	const instant = zonedMs(wall, format);
-	if (instant + offsetAt(instant, format) !== wallMs(wall)) {
+	const target = wallMs(wall);
+	const instant = zonedMs(target, format, wholeDay);
+	if (instant === undefined || instant + offsetAt(instant, format) >= target + DAY_MS) {
 		throw new ToolInputError(`${edge} falls in a clock change. Use a time with an explicit offset. ${FORMATS}`);
 	}
 	if (wholeDay && edge === "until") {
-		// The last second of the day: one before the next day starts, which is right on 23- and 25-hour days too.
-		// The memory API includes all of that second, so the period ends just before midnight, not at 23:59:59.000.
-		const next = new Date(wallMs(wall) + 86_400_000);
-		return (
-			zonedMs(
-				{ year: next.getUTCFullYear(), month: next.getUTCMonth() + 1, day: next.getUTCDate(), hour: 0, minute: 0, second: 0 },
-				format,
-			) /
-				1000 -
-			1
-		);
+		const next = zonedMs(target + DAY_MS, format, true)!;
+		return { seconds: next / 1000 - 1 };
 	}
-	return instant / 1000;
+	return { seconds: instant / 1000, fraction };
 }
 
 /** An instant as that zone's wall clock with its offset: `2026-12-15T10:00:00+09:00`. Without a zone, unchanged. */
@@ -165,10 +182,14 @@ export function parsePeriod(args: PeriodArgs, defaultTimezone?: string): Period 
 		zoneFormatter(args.timezone.trim());
 	}
 	if (args.since === undefined && args.until === undefined) return undefined;
-	const since = args.since === undefined ? undefined : parseEdge("since", args.since, timezone);
-	const until = args.until === undefined ? undefined : parseEdge("until", args.until, timezone);
+	const start = args.since === undefined ? undefined : parseEdge("since", args.since, timezone);
+	const end = args.until === undefined ? undefined : parseEdge("until", args.until, timezone);
 	const show = (seconds: number) => inZone(new Date(seconds * 1000).toISOString(), timezone);
-	if (since !== undefined && until !== undefined && since > until) {
+	const since = start?.seconds;
+	const until = end?.seconds;
+	// Canonical decimal strings sort exactly, even beyond floating-point precision.
+	const reversedFraction = end?.fraction !== undefined && (start?.fraction ?? "") > end.fraction;
+	if (since !== undefined && until !== undefined && (since > until || (since === until && reversedFraction))) {
 		throw new ToolInputError(
 			`since (${show(since)}) is later than until (${show(until)}). Swap them, or drop until to search from since up to now.`,
 		);

@@ -65,3 +65,64 @@ it("retry property preserves filters and cursor without automatic replay", async
 		expect(sent).toEqual(Array(failures + 1).fill({ kinds: ["conversation"], query: "test", since: 1767225600, limit: 20, cursor }));
 	}), { numRuns: 15 });
 });
+
+it.each([
+	["America/Santiago", "2026-09-05", 1788580800, 1788667199],
+	["America/Santiago", "2026-09-06", 1788667200, 1788749999],
+	["America/Santiago", "2026-04-04", 1775271600, 1775361599],
+	["America/Santiago", "2026-04-05", 1775361600, 1775447999],
+	["America/New_York", "2026-03-08", 1772946000, 1773028799],
+	["America/New_York", "2026-11-01", 1793505600, 1793595599],
+	["America/Havana", "2026-11-01", 1793505600, 1793595599],
+	["Asia/Tokyo", "2026-12-14", 1797174000, 1797260399],
+	["Asia/Seoul", "2026-12-14", 1797174000, 1797260399],
+] as const)("calendar bounds in %s on %s", (timezone, date, since, until) => {
+	expect(parsePeriod({ since: date, until: date, timezone })?.scope).toEqual({ since, until });
+});
+
+it.each([
+	["America/Santiago", "2026-09-06T00:30"],
+	["America/New_York", "2026-03-08T02:30"],
+])("rejects a missing local time in %s", (timezone, since) => {
+	expect(() => parsePeriod({ since, timezone })).toThrow(/clock change/);
+});
+
+it("joins adjacent dates across random time zones", () => {
+	const date = (day: number) => new Date(day * 86400000).toISOString().slice(0, 10);
+	fc.assert(fc.property(fc.constantFrom(...Intl.supportedValuesOf("timeZone")), fc.integer({ min: 18262, max: 25566 }),
+		(timezone, day) => {
+			const end = parsePeriod({ until: date(day), timezone })!.scope.until!;
+			expect(end + 1).toBe(parsePeriod({ since: date(day + 1), timezone })!.scope.since);
+		}), { numRuns: 300 });
+});
+
+it.each([
+	["2026-01-01T00:00:00.900Z", "2026-01-01T00:00:00.100Z"],
+	["2026-01-01T00:00:00.10000000000000000002", "2026-01-01T00:00:00.10000000000000000001"],
+	["2026-01-01T09:00:00.100001+09:00", "2026-01-01T00:00:00.100000Z"],
+])("rejects reversed fractions starting at %s", (since, until) => {
+	expect(() => parsePeriod({ since, until }, "UTC")).toThrow(/is later than until/);
+});
+
+it.each([["100", "900"], ["900", "900"], ["9", "900"], ["10000000000000000001", "10000000000000000002"]])(
+	"accepts ordered fractions .%s through .%s", (a, b) => {
+		const stamp = (digits: string) => '2026-01-01T00:00:00.' + digits + 'Z';
+		expect(parsePeriod({ since: stamp(a), until: stamp(b) })?.scope).toEqual({ since: 1767225600, until: 1767225600 });
+	},
+);
+
+it("includes every fraction of the last second of a date", () => {
+	expect(parsePeriod({ since: "2026-01-01T23:59:59.999999999", until: "2026-01-01" }, "UTC")?.scope)
+		.toEqual({ since: 1767311999, until: 1767311999 });
+});
+
+it("uses the first repeated midnight east of UTC", () => {
+	for (const since of ["2021-10-29", "2021-10-29T00:00"]) {
+		expect(parsePeriod({ since }, "Asia/Amman")?.scope.since).toBe(Date.parse("2021-10-28T21:00Z") / 1000);
+	}
+});
+
+it("rejects a skipped date but includes the preceding day", () => {
+	expect(() => parsePeriod({ since: "2011-12-30" }, "Pacific/Apia")).toThrow(/clock change/);
+	expect(parsePeriod({ until: "2011-12-29" }, "Pacific/Apia")?.scope.until).toBe(Date.parse("2011-12-30T09:59:59Z") / 1000);
+});

@@ -101,6 +101,17 @@ try {
   assert.equal(hits.results[0].evidence_at,'2026-01-01T09:00:00+09:00');
   const evidence = await tool('memory_read',{refs:[hits.results[0].ref]});
   assert.equal(evidence.results[0].content,'BODY_CANARY');
+  const chile = {timezone:'America/Santiago', since:'2026-09-06', until:'2026-09-06'};
+  await tool('list_sessions',{kind:'meeting', ...chile});
+  assert.deepEqual(requests.at(-1).body,{kinds:['meeting'], limit:20, since:1788667200, until:1788749999});
+  await tool('memory_search',{query:'plan', ...chile, since:'2026-09-05T23:59:59.99', until:'2026-09-05'});
+  assert.deepEqual(requests.at(-1).body.query_time_scope,{since:1788667199, until:1788667199});
+  const before = requests.length;
+  const reversed = await tool('memory_search',{query:'plan', since:'2026-01-01T00:00:00.900Z', until:'2026-01-01T00:00:00.100Z'},true);
+  assert.match(reversed.error,/is later than until/);
+  const missing = await tool('list_sessions',{kind:'meeting', ...chile, since:'2026-09-06T00:30'},true);
+  assert.match(missing.error,/clock change/);
+  assert.equal(requests.length,before);
   const denied = await tool('list_sessions',{kind:'meeting', query:'DENIED_CANARY'},true);
   assert.match(denied.error,/403/);
   assert.doesNotMatch(JSON.stringify(denied) + stderr,/CANARY|synthetic-smoke-token/);
