@@ -15,13 +15,13 @@ import type { MemorySessionEpisode } from "../src/memory.js";
 const cleanup: Array<() => unknown> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
 
-type Reply = Response | ((body: any) => Response);
+type Reply = Response | ((body: any, signal: AbortSignal) => Response | Promise<Response>);
 interface Request { path: string; body: any; headers: Headers }
 
 const ep = (id: number, ts: string, actor_label: string | null, content: string, extra: Partial<MemorySessionEpisode> = {}): MemorySessionEpisode =>
 	({ ref: `ep:${id}`, ts, actor_type: "participant", actor_label, content, truncated: false, ...extra });
 
-async function fixture(routes: Record<string, Reply>) {
+async function fixture(routes: Record<string, Reply>, deadline?: number) {
 	const home = mkdtempSync(join(tmpdir(), "loom-read-session-")); cleanup.push(() => rmSync(home, { force: true, recursive: true }));
 	const store = new Store(home, validateConfig({ token: "test-token", url: "http://127.0.0.1:9999", graph: "acme/team" })); cleanup.push(() => store.close());
 	const requests: Request[] = [];
@@ -30,10 +30,10 @@ async function fixture(routes: Record<string, Reply>) {
 		requests.push({ path, body, headers: new Headers(init?.headers) });
 		const reply = routes[path];
 		if (!reply) return Response.json({ error: "not_found" }, { status: 404 });
-		return typeof reply === "function" ? reply(body) : reply.clone();
+		return typeof reply === "function" ? reply(body, init!.signal!) : reply.clone();
 	}) as typeof fetch;
 	const [a, b] = InMemoryTransport.createLinkedPair();
-	const server = createAgentServer(store, fetcher); const client = new Client({ name: "test", version: "1" });
+	const server = createAgentServer(store, fetcher, undefined, undefined, { toolDeadlineMs: deadline }); const client = new Client({ name: "test", version: "1" });
 	await server.connect(a); await client.connect(b); cleanup.push(() => client.close());
 	const call = async (name: string, args: Record<string, unknown>) => {
 		const result = await client.callTool({ name, arguments: args }) as { content: Array<{ text: string }>; isError?: boolean };
@@ -414,5 +414,90 @@ describe("memory_search points at read_session", () => {
 	it("adds no hint when nothing came from an episode", async () => {
 		const { call } = await fixture({ "/retrieve/query": Response.json({ results: [{ ref: "tp:1", type: "topic", id: 1, title: "T", snippet: "s", score: 1 }] }) });
 		expect((await call("memory_search", { query: "pricing" })).json.next).toBeUndefined();
+	});
+});
+
+describe("session discovery", () => {
+	const recall = Response.json({ candidate_lines: ['<knowledge id="1">A decision</knowledge>'], candidates: [{ ref: "kn:1", label: "A decision" }] });
+	it("scoped calls expose only visible topic refs and keep names on readable meetings", async () => {
+		const row = { kind: "meeting", session_id: "meeting:m", title: "Plan\nA", participants: ["A\u202eB"], started_at: "2026-01-01T00:00:00Z",
+			ended_at: "2026-01-01T00:10:00Z", topics: [{ ref: "tp:7", title: "Topic", extra: "hidden" }], readable: true };
+		const { call, receipt, offered, requests } = await fixture({
+			"/retrieve": recall,
+			"/retrieve/sessions": Response.json({ sessions: [row, { ...row, kind: "conversation", session_id: "chat" },
+				{ ...row, readable: false, title: "hidden", participants: ["hidden"], session_id: "meeting:b" }], next_cursor: "next" }),
+		});
+		const id = await receipt();
+		const result = await call("list_sessions", { kind: "any", receipt: id, timezone: "Asia/Tokyo", query: " Plan ", limit: 50 });
+		expect(result.text).not.toContain("hidden");
+		expect(result.json.sessions[0]).toMatchObject({ title: "Plan A", participants: ["AB"], started_at: "2026-01-01T09:00:00+09:00" });
+		expect(result.json.sessions[1]).not.toHaveProperty("participants");
+		expect(result.json.sessions[2].topics).toEqual([{ id: "tp:7", title: "Topic" }]);
+		expect(result.json.note).toContain("readable false");
+		expect(offered(id)).toEqual(["kn:1", "tp:7"]);
+		const request = requests.at(-1)!;
+		expect(request.headers.get("authorization")).toBe("Bearer test-token");
+		expect(request.headers.get("x-loom-graph")).toBe("acme/team");
+		expect(request.body).toEqual({ query: "Plan", limit: 50 });
+		expect((await call("list_sessions", { kind: "meeting", receipt: "00000000-0000-4000-8000-000000000000" })).isError).toBe(true);
+		expect(requests.filter(r => r.path === "/retrieve/sessions")).toHaveLength(1);
+	});
+
+	it("input validation explains invalid dates without retrieval or echoing sensitive input", async () => {
+		const { requests, call } = await fixture({});
+		for (const args of [{ since: "hidden" }, { until: "2026-02-29" }, { since: "" }, { timezone: "hidden" },
+			{ since: "2026-03-08T02:15", timezone: "America/New_York" }, { since: "2026-02-01", until: "2026-01-01" },
+			{ until: "2026-01-01T10:00+14:01" }]) {
+			for (const name of ["list_sessions", "memory_search"]) {
+				const result = await call(name, { query: "hidden", kind: "meeting", ...args });
+				expect(result.isError).toBe(true);
+				expect(result.text).toMatch(/Write a date|IANA|Swap/);
+				expect(result.text).not.toContain("hidden");
+			}
+		}
+		for (const args of [{}, { kind: "bad" }, { kind: "any", limit: 51 }, { kind: "meeting", limit: 0 },
+			{ kind: "any", query: " " }, { kind: "any", query: "x".repeat(201) }, { kind: "any", cursor: "" }]) {
+			expect((await call("list_sessions", args)).isError).toBe(true);
+		}
+		expect(requests).toHaveLength(0);
+	});
+
+	it("legacy service keeps ordinary search and automatic recall working", async () => {
+		const { call, requests, receipt, offered } = await fixture({ "/retrieve": recall, "/retrieve/query": Response.json({ results: [{ ref: "kn:2" }] }) });
+		const result = await call("list_sessions", { kind: "meeting" });
+		expect(result.isError).toBe(true);
+		expect(result.text).toContain("does not support list_sessions");
+		const id = await receipt();
+		expect(offered(id)).toEqual(["kn:1"]);
+		expect((await call("memory_search", { receipt: id, query: "plan" })).json).toEqual({ results: [{ ref: "kn:2" }] });
+		expect(requests.at(-1)?.body).toEqual({ text: "plan", limit: 10 });
+		expect(offered(id)).toEqual(["kn:1", "kn:2"]);
+	});
+
+	it("warns about undated hits and empty periods", async () => {
+		const { call } = await fixture({ "/retrieve/query": body => Response.json({ results: body.text === "empty" ? [] : [{ ref: "kn:2" }] }) });
+		const result = await call("memory_search", { query: "plan", until: "2026-12-14" });
+		expect(result.json.results[0].evidence_at).toBeNull();
+		expect(result.json.note).toContain("Do not report");
+		expect((await call("memory_search", { query: "empty", since: "2026-12-14" })).json.note).toContain("Nothing in memory");
+	});
+
+	it.each([400, 401, 403, 503])("does not expose server content on HTTP %i", async status => {
+		const error = Response.json({ error: "hidden", detail: "hidden" }, { status });
+		const { call } = await fixture({ "/retrieve/sessions": error, "/retrieve/query": error });
+		for (const name of ["list_sessions", "memory_search"]) {
+			const result = await call(name, { query: "hidden", kind: "meeting", since: "2026-01-01" });
+			expect(result.isError).toBe(true);
+			expect(result.text).not.toMatch(/hidden|does not support/);
+		}
+	});
+
+	it("aborts retrieval at the deadline", async () => {
+		let aborted = false;
+		const { call } = await fixture({ "/retrieve/sessions": (_, signal) => new Promise((_, reject) => {
+			signal.addEventListener("abort", () => { aborted = true; reject(signal.reason); });
+		}) }, 500);
+		expect((await call("list_sessions", { kind: "any" })).isError).toBe(true);
+		expect(aborted).toBe(true);
 	});
 });

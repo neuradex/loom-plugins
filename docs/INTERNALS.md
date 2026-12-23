@@ -58,6 +58,8 @@ Details:
 - Each lookup has a **receipt**. Tools use it to stay on the session's graph, and `report_memory_use` uses it to say which offered memories were used.
 - Reports are sent only after the turn ends. An empty report means that none were used; a missing one stays unknown. If it is unclear whether a report arrived, it is not sent again, because Loom would count it twice.
 
+`list_sessions` finds stored sessions by name or overlapping period, newest first. Use `memory_search` for a subject within a period and `memory_read` for the full evidence. See [session search verification](SESSION_SEARCH.md).
+
 `read_session` reads a conversation or meeting in order. It takes a reference to an utterance (`ep:`) or topic (`tp:`), or a session id, and continues with `next_cursor`. Lines from other members that you can't read are only counted, unless `include_withheld` is set.
 
 ## Choosing the graph
@@ -132,7 +134,7 @@ If it is unclear whether a report arrived, the draft is not sent again. The draf
 
 ## Server support
 
-The hosted Loom service supports all of this. Older servers may lack team graphs, `read_session` or bug reports from a signed-in plugin. They ignore labels they don't know.
+The hosted Loom service supports all of this. Older servers may lack team graphs, `list_sessions`, `read_session` or bug reports from a signed-in plugin. They ignore labels they don't know.
 
 ## Releasing a change
 

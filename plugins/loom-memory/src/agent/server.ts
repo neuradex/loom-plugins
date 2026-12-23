@@ -6,7 +6,9 @@ import { digest, NotConnectedError } from "./config.js";
 import type { Scope } from "./routing.js";
 import { accessToken } from "./auth.js";
 import { currentTurn, SERVER_INSTRUCTIONS } from "./hooks.js";
-import { createMemoryClient } from "../memory.js";
+import { parsePeriod, periodSchema, ToolInputError } from "../period.js";
+import { LIST_SESSIONS_DESCRIPTION, listSessions, listSessionsSchema, periodBody, periodResults, SEARCH_PERIOD_DESCRIPTION } from "../session-tools.js";
+import { createMemoryClient, MemoryApiError } from "../memory.js";
 import { AuthRefreshError, httpMarginMs, memoryFailureMessage, TOOL_DEADLINE_MS, ToolDeadlineError } from "./failure.js";
 import { RoutingError } from "./routing.js";
 import { registerBugReportTools } from "./bug-report.js";
@@ -14,6 +16,23 @@ import { captureLock } from "./capture-lock.js";
 import { PLUGIN_VERSION } from "./version.js";
 import { ANSWER_MAX, closeInquiry, openInquiries, openInquiry, QUESTION_MAX, readBoard, turnOpen } from "./board.js";
 import { readSession, SESSION_DEFAULT_CHARS, SESSION_DEFAULT_LIMIT, SESSION_MAX_CHARS, SESSION_MAX_LIMIT, SESSION_MIN_CHARS, SESSION_REF } from "./session.js";
+
+const localTimezone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+// Never relay arbitrary server error codes, details or parser errors to the host.
+function retrievalFailure(error: unknown, listing: boolean): never {
+	if (error instanceof ToolInputError || error instanceof ToolDeadlineError) throw error;
+	if (error instanceof MemoryApiError) {
+		if (listing && [404, 405, 501].includes(error.status)) {
+			throw new Error("This Loom server does not support list_sessions. Upgrade the server or use memory_search.");
+		}
+		if (error.status >= 500) throw error;
+		if (error.status === 401) throw new Error("Loom sign-in expired. Check memory_status and sign in again.");
+		if (error.status === 403) throw new Error("Loom denied access to this graph (HTTP 403).");
+		throw new Error(`Loom rejected this request (HTTP ${error.status}). Check the filters and start again without a cursor.`);
+	}
+	throw new Error("Invalid Loom response. Retry later.");
+}
 
 const ref = z.string().regex(/^(kn|tp|ep):\d+$/);
 const receiptArg = z.string().uuid().optional().describe("Receipt from the current Loom hook context. Omit only when hooks are unavailable.");
@@ -133,20 +152,35 @@ export function createAgentServer(source: Store | ((scope?: Scope) => Promise<St
 	server.registerTool("memory_search", {
 		description: "Search past experiences, decisions and knowledge in Loom. A result being read is not proof it was used. " +
 			"Topic-like queries let topics and knowledge outrank single utterances; to find what someone said in a meeting or past conversation, search with the spoken phrase or pass types: [\"episode\"]. " +
-			"An ep: result is one utterance: pass its ref to read_session to read the meeting or conversation around it.",
+			"An ep: result is one utterance: pass its ref to read_session to read the meeting or conversation around it. " + SEARCH_PERIOD_DESCRIPTION,
 		inputSchema: {
-			query: z.string().min(1), receipt: receiptArg, cwd: cwdArg, limit: z.number().int().min(1).max(50).default(10),
+			...periodSchema(), query: z.string().min(1), receipt: receiptArg, cwd: cwdArg, limit: z.number().int().min(1).max(50).default(10),
 			types: z.array(z.enum(["knowledge", "topic", "episode"])).min(1).optional().describe("Restrict result kinds. Default: all three."),
 		},
 		annotations: { readOnlyHint: true },
-	}, async ({ query, receipt, cwd, limit, types }) => run(async (store, call) => {
+	}, async ({ query, receipt, cwd, limit, types, ...when }) => run(async (store, call) => {
 		if (receipt) active(store, receipt);
-		const result = await memoryFor(store, call).query(await authFor(store), { text: query, limit, types });
+		const period = parsePeriod(when, localTimezone());
+		const response = await memoryFor(store, call).query(await authFor(store), { text: query, limit, types, ...periodBody(period) })
+			.catch(error => retrievalFailure(error, false));
+		const result = period ? periodResults(response.results, period) : response;
 		call.signal.throwIfAborted();
 		expose(store, receipt, result.results.map((hit) => hit.ref));
 		return result.results.some((hit) => hit.type === "episode" || hit.ref.startsWith("ep:"))
 			? { ...result, next: "ep: results are single utterances. read_session with ref: <ep ref> reads the meeting or conversation around one in order." }
 			: result;
+	}, { receipt, cwd }));
+	server.registerTool("list_sessions", {
+		description: LIST_SESSIONS_DESCRIPTION,
+		inputSchema: { ...listSessionsSchema(), receipt: receiptArg, cwd: cwdArg },
+		annotations: { readOnlyHint: true },
+	}, async ({ receipt, cwd, ...args }) => run(async (store, call) => {
+		if (receipt) active(store, receipt);
+		const result = await listSessions(memoryFor(store, call), await authFor(store), args, localTimezone())
+			.catch(error => retrievalFailure(error, true));
+		call.signal.throwIfAborted();
+		expose(store, receipt, result.sessions.flatMap(session => session.topics.map(topic => topic.id)));
+		return result;
 	}, { receipt, cwd }));
 	server.registerTool("memory_read", {
 		description: "Read exact stored evidence using refs returned by recall or memory_search. An episode carries its session_id when it has one; read_session reads that session in order.",

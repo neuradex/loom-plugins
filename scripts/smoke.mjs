@@ -1,4 +1,5 @@
 // Exercise an installed, standalone bundle without repository dependencies or credentials.
+import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { cp, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -8,17 +9,49 @@ import { createInterface } from 'node:readline';
 const sourcePlugin = resolve(process.argv[2] ?? 'plugins/loom-memory');
 const home = await mkdtemp(join(tmpdir(), 'loom-installed-smoke-'));
 const plugin = join(home, 'installed plugin with spaces');
+const requests = [];
+const service = createServer(async (req, res) => {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const body = JSON.parse(Buffer.concat(chunks).toString() || '{}');
+  requests.push({path:req.url, body, auth:req.headers.authorization, graph:req.headers['x-loom-graph']});
+  const reply = data => res.end(JSON.stringify(data));
+  res.setHeader('content-type','application/json');
+  if (req.url === '/retrieve/sessions') {
+    if (body.query === 'DENIED_CANARY') {
+      res.statusCode = 403;
+      return reply({error:'TITLE_CANARY', detail:'BODY_CANARY'});
+    }
+    return reply({sessions:[{
+      session_id:'meeting:fixture', kind:'meeting', title:'TITLE_CANARY', participants:['NAME_CANARY'],
+      topics:[{ref:'tp:1', title:'Planning'}], readable:true, started_at:'2026-01-01T00:00:00Z', extra:'EXTRA_CANARY',
+    }], next_cursor:null, extra:'EXTRA_CANARY'});
+  }
+  if (req.url === '/retrieve/session') return reply({
+    session_id:'meeting:fixture', next_cursor:body.cursor ? null : 'next',
+    episodes:[{ref:body.cursor ? 'ep:2' : 'ep:1', ts:'2026-01-01T00:00:00Z',
+      actor_type:'user', content:body.cursor ? 'Second' : 'First', truncated:false}],
+  });
+  if (req.url === '/retrieve/query') return reply({results:[{ref:'ep:1', type:'episode', extra:'EXTRA_CANARY', evidence_at:'2026-01-01T00:00:00Z'}]});
+  if (req.url === '/retrieve/read') return reply({results:[{ref:'ep:1', content:'BODY_CANARY'}]});
+  res.statusCode = 404;
+  return reply({});
+});
 let child;
 try {
+  await new Promise((resolve,reject) => service.once('error',reject).listen(0,'127.0.0.1',resolve));
+  await writeFile(join(home,'.loom.yml'),'graph: acme/smoke\n');
   await cp(sourcePlugin, plugin, {recursive:true});
-  await writeFile(join(home, 'config.json'), JSON.stringify({token:'synthetic-smoke-token',url:'http://127.0.0.1:1',capture:false,recall:false}), {mode:0o600});
+  await writeFile(join(home, 'config.json'), JSON.stringify({token:'synthetic-smoke-token',url:`http://127.0.0.1:${service.address().port}`,capture:false,recall:false}), {mode:0o600});
   // Exercise the actual native Codex manifest. Codex resolves relative cwd
   // against the installed plugin, but does not expand Claude variables in args.
   const manifest = JSON.parse(await readFile(join(plugin,'.codex-plugin/plugin.json'),'utf8'));
   const config = manifest.mcpServers['loom-memory'];
   child = spawn(config.command === 'node' ? process.execPath : config.command, config.args, {
-    cwd:config.cwd ? resolve(plugin,config.cwd) : home, env:{PATH:process.env.PATH,LOOM_MEMORY_HOME:home}, stdio:['pipe','pipe','pipe'],
+    cwd:config.cwd ? resolve(plugin,config.cwd) : home, env:{TZ:'Asia/Tokyo',PATH:process.env.PATH,LOOM_MEMORY_HOME:home}, stdio:['pipe','pipe','pipe'],
   });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
   const pending = new Map();
   const lines = createInterface({input:child.stdout});
   lines.on('line',line=>{
@@ -37,15 +70,46 @@ try {
   assert.deepEqual(init.serverInfo,{name:'loom-memory',version},'dist/cli.js reports a different version than .claude-plugin/plugin.json');
   child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
   const tools=await call(2,'tools/list',{});
-  assert.deepEqual(tools.tools.map(x=>x.name).sort(),['complete_connection','create_graph','inquiry_close','inquiry_list','inquiry_open','list_graph_organizations','list_graphs','memory_read','memory_search','memory_status','prepare_bug_report','read_session','remember','report_memory_use','submit_bug_report','switch_graph']);
+  assert.deepEqual(tools.tools.map(x=>x.name).sort(),['complete_connection','create_graph','inquiry_close','inquiry_list','inquiry_open','list_graph_organizations','list_graphs','list_sessions','memory_read','memory_search','memory_status','prepare_bug_report','read_session','remember','report_memory_use','submit_bug_report','switch_graph']);
   const result=await call(3,'tools/call',{name:'memory_status',arguments:{}});
   assert(!result.isError, JSON.stringify(result));assert.equal(JSON.parse(result.content[0].text).queue.events,0);
   assert(!JSON.stringify(result).includes('synthetic-smoke-token'));
-  console.log('Installed bundle: MCP initialize with the manifest version, sixteen tools, and memory_status passed without node_modules or external services.');
+  assert.match(init.instructions, /list_sessions.*read_session.*memory_search.*memory_read/);
+  let id = 3;
+  const tool = async (name, args, failed = false) => {
+    const answer = await call(++id, 'tools/call', {name, arguments:{cwd:home, ...args}});
+    assert.equal(Boolean(answer.isError), failed, name);
+    return JSON.parse(answer.content[0].text);
+  };
+  const dates = {since:'2026-01-01', until:'2026-01-01'};
+  const scope = {since:1767193200, until:1767279599};
+  const page = await tool('list_sessions',{kind:'meeting', query:'NAME_CANARY', ...dates});
+  assert.equal(page.period.timezone, 'Asia/Tokyo');
+  assert.equal(page.sessions[0].title,'TITLE_CANARY');
+  assert.deepEqual(page.sessions[0].participants,['NAME_CANARY']);
+  assert(!JSON.stringify(page).includes('EXTRA_CANARY'));
+  assert.deepEqual(requests.at(-1), {path:'/retrieve/sessions', auth:'Bearer synthetic-smoke-token', graph:'acme/smoke',
+    body:{kinds:['meeting'], query:'NAME_CANARY', limit:20, ...scope}});
+  const first = await tool('read_session',{session_id:page.sessions[0].session_id});
+  assert.match(first.transcript,/First/);
+  const last = await tool('read_session',{session_id:first.session_id, cursor:first.next_cursor});
+  assert.match(last.transcript,/Second/);
+  assert.equal(last.next_cursor,null);
+  const hits = await tool('memory_search',{query:'plan', types:['episode'], ...dates});
+  assert.deepEqual(requests.at(-1).body,{text:'plan', limit:10, types:['episode'], query_time_scope:scope});
+  assert(!JSON.stringify(hits).includes('EXTRA_CANARY'));
+  assert.equal(hits.results[0].evidence_at,'2026-01-01T09:00:00+09:00');
+  const evidence = await tool('memory_read',{refs:[hits.results[0].ref]});
+  assert.equal(evidence.results[0].content,'BODY_CANARY');
+  const denied = await tool('list_sessions',{kind:'meeting', query:'DENIED_CANARY'},true);
+  assert.match(denied.error,/403/);
+  assert.doesNotMatch(JSON.stringify(denied) + stderr,/CANARY|synthetic-smoke-token/);
+  console.log('Installed bundle: MCP initialize with the manifest version, seventeen tools, memory_status, session paging and dated search passed without node_modules or external services.');
 } finally {
   if(child && child.exitCode===null){
     const exited=new Promise(done=>child.once('exit',done));child.kill('SIGTERM');
     const timer=setTimeout(()=>child.kill('SIGKILL'),2000);await exited;clearTimeout(timer);
   }
+  service.close();
   await rm(home,{recursive:true,force:true});
 }
