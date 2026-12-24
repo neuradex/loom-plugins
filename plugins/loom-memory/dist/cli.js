@@ -44762,7 +44762,7 @@ async function listSessions(memory, auth, args, defaultTimezone) {
   const period = parsePeriod(args, defaultTimezone);
   const timezone = args.timezone?.trim() || defaultTimezone;
   const page2 = await memory.sessions(auth, {
-    ...args.kind === "any" ? {} : { kinds: [args.kind] },
+    kinds: args.kind === "any" ? ["meeting", "conversation"] : [args.kind],
     ...period?.scope,
     ...args.query ? { query: args.query } : {},
     limit: args.limit ?? LIST_DEFAULT_LIMIT,
