@@ -60,7 +60,7 @@ Details:
 
 `list_sessions` finds stored sessions by name or overlapping period, newest first. Use `memory_search` for a subject within a period and `memory_read` for the full evidence. See [session search verification](SESSION_SEARCH.md).
 
-`read_session` reads a conversation or meeting in order. It takes a reference to an utterance (`ep:`) or topic (`tp:`), or a session id, and continues with `next_cursor`. Lines from other members that you can't read are only counted, unless `include_withheld` is set.
+`read_session` reads a conversation or meeting in order. Use an utterance (`ep:`) or session id and continue with `next_cursor`. Topic (`tp:`) and knowledge (`kn:`) refs list readable source sessions only. Choose a `first_ref` or `session_id` before paging. Knowledge reads may include `evidence_refs` and `evidence_more` when more utterances exist. Lines from other members that you can't read are only counted, unless `include_withheld` is set.
 
 ## Choosing the graph
 

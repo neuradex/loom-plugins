@@ -4,10 +4,13 @@ What changed for users of the `loom-memory` plugin, newest first. To update, see
 
 Dates are when the version reached `main`. Versions up to 0.3.1 also have [GitHub releases](https://github.com/neuradex/loom-plugins/releases). A change that was merged without a new version number is listed under the next version.
 
-## 0.7.0 (unreleased)
+## 0.7.0 (2026-12-24)
 
 - Find stored meetings and past conversations by date, title, topic or attendee, then read a session in order.
 - Narrow a memory search to a period and see when each match was recorded. Dates default to your computer's time zone.
+- `memory_search` tells you when search by meaning covered only some result types or was unavailable, and suggests trying again.
+- Pass a knowledge ID such as `kn:123` to `read_session` to list its source conversations.
+- For a topic ID such as `tp:123`, `read_session` now lists source sessions without opening the first one.
 
 ## 0.6.2 (2026-12-21)
 

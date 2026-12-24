@@ -1,3 +1,5 @@
+import { searchNote } from "../src/session-tools.js";
+import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -47,7 +49,7 @@ async function fixture(routes: Record<string, Reply>, deadline?: number) {
 		return ((response.hookSpecificOutput as any).additionalContext as string).match(/Receipt: ([\w-]+)/)![1]!;
 	};
 	const offered = (id: string) => JSON.parse((store.db.prepare("SELECT offered FROM receipts WHERE id=?").get(id) as { offered: string }).offered) as string[];
-	return { requests, call, receipt, offered };
+	return { client, requests, call, receipt, offered };
 }
 
 const page = (episodes: MemorySessionEpisode[], extra: Record<string, unknown> = {}) =>
@@ -276,38 +278,40 @@ describe("read_session", () => {
 		expect(result.json.note).toContain("include_withheld");
 		expect(result.json.transcript).not.toContain("another member");
 	});
-	it("resolves a tp: ref to the topic's sessions and reads the first from where the topic starts", async () => {
-		const sessions = [
-			{ session_id: "meeting:8029b04a", episodes: 12, first_ts: "2026-12-01T09:00:00Z", last_ts: "2026-12-01T10:00:00Z", first_ref: "ep:40" },
-			{ session_id: "meeting:other", episodes: 2, first_ts: "2026-12-02T09:00:00Z", last_ts: "2026-12-02T09:05:00Z", first_ref: "ep:90" },
-		];
+	it.each([["kn:2", "knowledge"], ["tp:2", "topic"]] as const)("source lists for %s require an explicit follow-up", async (ref, kind) => {
+		const sessions = [{ session_id: "meeting:a", first_ref: "ep:40" }, { session_id: "meeting:b", first_ref: "ep:90" }];
 		const { requests, call } = await fixture({
-			"/retrieve/topic-sources": Response.json({ ref: "tp:13327", title: "Pricing", episodes: 15, episodes_without_session: 1, sessions, sessions_truncated: false }),
-			"/retrieve/session": (body) => page([ep(40, "2026-12-01T09:10:00Z", "Alice", "about pricing")], { session_id: "meeting:8029b04a", total: 300, next_cursor: body.from_ref ? "c-topic" : "c-start" }),
+			"/retrieve/topic-sources": Response.json({ ref, title: "Plan", episodes: 3, episodes_without_session: 1, sessions, sessions_truncated: true }),
+			"/retrieve/session": page([ep(90, "2026-01-01T00:00:00Z", null, "Selected")]),
 		});
-		const result = await call("read_session", { ref: "tp:13327" });
-		expect(requests.map((r) => [r.path, r.body])).toEqual([
-			["/retrieve/topic-sources", { ref: "tp:13327" }],
-			["/retrieve/session", { ref: "ep:40", from_ref: true, limit: 50, max_chars_per_item: 2000 }],
-		]);
-		expect(result.json).toMatchObject({
-			topic: { id: "tp:13327", title: "Pricing" }, episodes: 15, episodes_without_session: 1, sessions, sessions_truncated: false,
-			session_id: "meeting:8029b04a", total_utterances: 300, next_cursor: "c-topic",
+		const result = await call("read_session", { ref });
+		expect(requests.map(r => [r.path, r.body])).toEqual([["/retrieve/topic-sources", { ref }]]);
+		expect(requests[0]!.headers.get("authorization")).toBe("Bearer test-token");
+		expect(requests[0]!.headers.get("x-loom-graph")).toBe("acme/team");
+		expect(result.json).toEqual({
+			[kind]: { id: ref, title: "Plan" }, episodes: 3, episodes_without_session: 1, sessions, sessions_truncated: true,
+			next: expect.stringMatching(/first_ref.*session_id/),
 		});
-		expect(result.json.transcript).toContain("[09:10:00 ep:40] Alice [participant]: about pricing");
-		expect(result.json.next).toContain("first_ref or session_id");
-		await call("read_session", { ref: "tp:13327", from_start: true, limit: 5 });
-		expect(requests.at(-1)!.body).toEqual({ ref: "ep:40", limit: 5, max_chars_per_item: 2000 });
+		expect((await call("read_session", { ref: result.json.sessions[1].first_ref })).json.transcript).toContain("Selected");
+		expect(requests[1]!.body).toMatchObject({ ref: "ep:90", from_ref: true });
 	});
-	it("returns only the topic when it has no readable session", async () => {
+	it.each(["tp:5", "kn:5"])("handles empty source lists for %s", async ref => {
 		const { requests, call } = await fixture({
-			"/retrieve/topic-sources": Response.json({ ref: "tp:5", title: "Loose", episodes: 2, episodes_without_session: 2, sessions: [], sessions_truncated: false }),
+			"/retrieve/topic-sources": Response.json({ ref, title: "Loose", episodes: 2, episodes_without_session: 2, sessions: [], sessions_truncated: false }),
 		});
-		const result = await call("read_session", { ref: "tp:5" });
+		const result = await call("read_session", { ref });
 		expect(requests).toHaveLength(1);
-		expect(result.json).toMatchObject({ topic: { id: "tp:5" }, sessions: [] });
-		expect(result.json.transcript).toBeUndefined();
-		expect(result.json.next).toContain("memory_read");
+		expect(result.json.sessions).toEqual([]);
+		expect(result.json.next).toContain("no readable source sessions");
+	});
+	it.each(["tp:1", "kn:1"])("rejects paging on %s", async ref => {
+		const { requests, call } = await fixture({});
+		for (const [key, value] of Object.entries({ cursor: "c", limit: 1, max_chars: 80, from_start: false, include_withheld: false })) {
+			const result = await call("read_session", { ref, [key]: value });
+			expect(result.isError).toBe(true);
+			expect(result.json.error).toContain(key);
+		}
+		expect(requests).toHaveLength(0);
 	});
 	it.each([
 		[{}, "exactly one"],
@@ -319,10 +323,14 @@ describe("read_session", () => {
 		expect(result.isError).toBe(true); expect(result.text).toContain(message);
 		expect(requests).toHaveLength(0);
 	});
-	it("rejects refs that are not ep: or tp: before calling the API", async () => {
-		const { requests, call } = await fixture({});
-		const result = await call("read_session", { ref: "kn:1" });
-		expect(result.isError).toBe(true); expect(requests).toHaveLength(0);
+	it("checks randomized refs before retrieval", async () => {
+		const { requests, call } = await fixture({ "/retrieve/topic-sources": body => Response.json({ ...body, sessions: [] }) });
+		await fc.assert(fc.asyncProperty(fc.nat(), fc.constantFrom("", " ", "x", ":1", ".0", "-"), async (id, suffix) => {
+			const before = requests.length;
+			const result = await call("read_session", { ref: "kn:" + id + suffix });
+			expect(result.isError).toBe(Boolean(suffix));
+			expect(requests.length - before).toBe(suffix ? 0 : 1);
+		}), { numRuns: 30, seed: 17 });
 	});
 	it("passes on the memory API's explanation of a refusal, and names a read timeout as retryable", async () => {
 		const { call } = await fixture({
@@ -344,18 +352,17 @@ describe("read_session edge cases", () => {
 		{ session_id: "meeting:a", episodes: 3, first_ts: "2026-12-01T09:00:00Z", last_ts: "2026-12-01T10:00:00Z", first_ref: "ep:40" },
 		{ session_id: "meeting:b", episodes: 1, first_ts: "2026-12-02T09:00:00Z", last_ts: "2026-12-02T09:00:00Z", first_ref: "ep:90" },
 	];
-	const topicSources = () => Response.json({ ref: "tp:7", title: "Pricing", episodes: 4, episodes_without_session: 0, sessions: sources, sessions_truncated: false });
+	const topicSources = (body: { ref: string }) => Response.json({ ref: body.ref, title: "Pricing", episodes: 4, episodes_without_session: 0, sessions: sources, sessions_truncated: false });
 	it.each([
-		[Response.json({ error: "read_timeout", detail: "deadline" }, { status: 503 }), "read_timeout"],
-		[Response.json({ error: "ref_not_in_session", detail: "ep:40 is not in meeting:a." }, { status: 404 }), "ref_not_in_session: ep:40 is not in meeting:a."],
-	])("keeps the topic and its sessions when the first session cannot be read (%#)", async (failure, message) => {
-		const { call } = await fixture({ "/retrieve/topic-sources": topicSources(), "/retrieve/session": failure });
-		const result = await call("read_session", { ref: "tp:7" });
-		expect(result.isError).toBe(false);
-		expect(result.json).toMatchObject({ topic: { id: "tp:7", title: "Pricing" }, sessions: sources });
-		expect(result.json.error).toContain(message);
-		expect(result.json.transcript).toBeUndefined();
-		expect(result.json.next).toContain("first_ref or session_id");
+		["kn:7", 400, "invalid_body", true], ["tp:7", 400, "invalid_body", false],
+		["kn:7", 400, "invalid_ref", false], ["kn:7", 403, "invalid_body", false],
+	] as const)("legacy errors and denied access for %s %i %s", async (ref, status, error, legacy) => {
+		const { call, requests } = await fixture({ "/retrieve/topic-sources": Response.json({ error, detail: "denied detail" }, { status }) });
+		const result = await call("read_session", { ref });
+		expect(requests).toHaveLength(1);
+		expect(result.isError).toBe(true);
+		expect(result.text.includes("does not support kn:")).toBe(legacy);
+		if (status === 403 || legacy) expect(result.text).not.toContain("denied detail");
 	});
 	it.each([
 		[{ session_id: "meeting:m1" }],
@@ -381,7 +388,7 @@ describe("read_session edge cases", () => {
 	it("adds only the requested ref to the turn's receipt", async () => {
 		const { call, receipt, offered } = await fixture({
 			"/retrieve": Response.json({ candidate_lines: ['<knowledge id="1">A past decision</knowledge>'], candidates: [{ ref: "kn:1", label: "A past decision" }] }),
-			"/retrieve/topic-sources": topicSources(),
+			"/retrieve/topic-sources": topicSources,
 			"/retrieve/session": page([ep(40, "2026-12-01T09:00:00Z", "Alice", "one"), ep(41, "2026-12-01T09:00:01Z", "Bob", "two")]),
 		});
 		const id = await receipt();
@@ -389,7 +396,8 @@ describe("read_session edge cases", () => {
 		expect(offered(id)).toEqual(["kn:1"]);
 		await call("read_session", { ref: "ep:40", receipt: id });
 		await call("read_session", { ref: "tp:7", receipt: id });
-		expect(offered(id)).toEqual(["kn:1", "ep:40", "tp:7"]);
+		await call("read_session", { ref: "kn:9", receipt: id });
+		expect(offered(id)).toEqual(["kn:1", "ep:40", "tp:7", "kn:9"]);
 		const stale = await call("read_session", { ref: "ep:40", receipt: "00000000-0000-4000-8000-000000000000" });
 		expect(stale.isError).toBe(true); expect(stale.json.error).toContain("receipt is not active");
 	});
@@ -475,7 +483,7 @@ describe("session discovery", () => {
 	});
 
 	it("warns about undated hits and empty periods", async () => {
-		const { call } = await fixture({ "/retrieve/query": body => Response.json({ results: body.text === "empty" ? [] : [{ ref: "kn:2" }] }) });
+		const { call } = await fixture({ "/retrieve/query": body => Response.json({ results: body.text === "empty" ? [] : [{ ref: "kn:2", evidence_at: null }] }) });
 		const result = await call("memory_search", { query: "plan", until: "2026-12-14" });
 		expect(result.json.results[0].evidence_at).toBeNull();
 		expect(result.json.note).toContain("Do not report");
@@ -499,5 +507,82 @@ describe("session discovery", () => {
 		}) }, 500);
 		expect((await call("list_sessions", { kind: "any" })).isError).toBe(true);
 		expect(aborted).toBe(true);
+	});
+});
+
+describe("search evidence", () => {
+	const date = "2026-01-01T00:00:00Z";
+	const period = { since: "2026-01-01", timezone: "Asia/Tokyo" };
+	it("combines a coverage warning with a period warning without inventing status", () => {
+		expect(searchNote(undefined, "period")).toBe("period");
+		expect(searchNote("completed")).toBe("");
+		expect(searchNote("partial", "period")).toMatch(/^Meaning search ran.*again\. period$/);
+		expect(searchNote("unavailable", "period")).toMatch(/^Meaning search was unavailable.*again\. period$/);
+	});
+	it("tool guidance explains dates, roles and source refs", async () => {
+		const { client } = await fixture({});
+		const tools = (await client.listTools()).tools;
+		const description = (name: string) => tools.find(tool => tool.name === name)!.description!;
+		expect(description("memory_search")).toMatch(/actor_type.*user.*assistant.*mixed/);
+		expect(description("memory_search")).toContain("UTC");
+		expect(description("memory_read")).toMatch(/evidence_refs.*kn:/);
+		expect(description("read_session")).toMatch(/kn:.*source sessions/);
+	});
+	it("keeps knowledge evidence in order, including empty and legacy reads", async () => {
+		const results = [
+			{ ref: "kn:1", type: "knowledge", date, evidence_refs: ["ep:9", "ep:2"], evidence_more: true },
+			{ ref: "kn:2", type: "knowledge", evidence_refs: [] },
+			{ ref: "kn:3", type: "knowledge" },
+		];
+		const { call } = await fixture({ "/retrieve/read": Response.json({ results }) });
+		expect((await call("memory_read", { refs: results.map(r => r.ref) })).json).toEqual({ results });
+	});
+	it.each([true, false])("distinguishes evidence states with period = %s", async scoped => {
+		const results = [{ ref: "kn:1" }, { ref: "ep:2", actor_type: "assistant" }];
+		const { call } = await fixture({ "/retrieve/query": body => Response.json({ results: body.text === "missing" ? results :
+			[...results, { ref: "kn:3", evidence_at: null }, { ref: "kn:4", evidence_at: date, actor_type: "mixed" }] }) });
+		const search = async (query: string) => (await call("memory_search", { query, ...(scoped ? period : {}) })).json;
+		const missing = await search("missing");
+		expect(missing.results).toEqual(results);
+		expect(missing.note).toBeUndefined();
+		const all = await search("all");
+		expect(all.results).toEqual([...results, { ref: "kn:3", evidence_at: null },
+			{ ref: "kn:4", actor_type: "mixed", evidence_at: scoped ? "2026-01-01T09:00:00+09:00" : date }]);
+		if (scoped) expect(all.note).toContain("Do not report");
+		else expect(all.note).toBeUndefined();
+	});
+	it.each(["partial", "unavailable", "shed", "embedding_unavailable", "completed"])("coverage notes for %s", async vector_search => {
+		const { call } = await fixture({ "/retrieve/query": Response.json({ vector_search, results: [] }) });
+		const note = vector_search === "partial" ? "Meaning search ran for only some result types. Try searching again."
+			: vector_search === "completed" ? undefined : "Meaning search was unavailable. Only word and related lexical signals were used. Try searching again.";
+		const plain = await call("memory_search", { query: "plan" });
+		expect(plain.json.note).toBe(note);
+		const scoped = await call("memory_search", { query: "plan", ...period });
+		expect(scoped.json.vector_search).toBe(vector_search);
+		expect(scoped.json.note).toContain([note, "Nothing in memory"].filter(Boolean).join(" "));
+	});
+	it("preserves ordered roles and dates across shuffled searches and explicit retry sequences", async () => {
+		const pending = new Map<string, (response: Response) => void>();
+		const { call, requests } = await fixture({ "/retrieve/query": body => new Promise(resolve => pending.set(body.text, resolve)) });
+		await fc.assert(fc.asyncProperty(fc.shuffledSubarray(["partial", "unavailable", "completed"], { minLength: 3 }),
+			fc.shuffledSubarray(["user", "assistant", "mixed"], { minLength: 3 }), async (order, roles) => {
+				const before = requests.length;
+				const search = (query: string) => call("memory_search", { query });
+				const calls = order.map(search);
+				await new Promise(resolve => setImmediate(resolve));
+				const results = (query: string) => roles.map((actor_type, i) => ({ ref: "kn:" + i, snippet: query, actor_type, evidence_at: date }));
+				for (const vector_search of [...order].reverse()) pending.get(vector_search)!(
+					Response.json({ results: results(vector_search), vector_search }));
+				for (const [i, result] of (await Promise.all(calls)).entries()) {
+					expect(result.json.results).toEqual(results(order[i]!));
+					expect(result.json.vector_search).toBe(order[i]);
+					expect(Boolean(result.json.note)).toBe(order[i] !== "completed");
+				}
+				const retry = search("partial");
+				await new Promise(resolve => setImmediate(resolve));
+				pending.get("partial")!(Response.json({ results: [], vector_search: "completed" }));
+				expect((await retry).json).toEqual({ results: [], vector_search: "completed" });
+				expect(requests.slice(before).map(r => r.body.text)).toEqual([...order, "partial"]);
+			}), { numRuns: 8, seed: 27 });
 	});
 });

@@ -1,5 +1,5 @@
 import { memoryFailureMessage } from "./failure.js";
-import { MemoryApiError, type MemoryAuth, type MemoryClient, type MemorySessionPage, type MemoryTopicSources } from "../memory.js";
+import { MemoryApiError, type MemoryAuth, type MemoryClient, type MemorySessionPage } from "../memory.js";
 import { renderTranscript } from "./transcript.js";
 
 /** /retrieve/session bounds (nd-cloud memory retrieval/session-read.ts). Checking them
@@ -9,7 +9,7 @@ export const SESSION_MAX_LIMIT = 200;
 export const SESSION_DEFAULT_CHARS = 2_000;
 export const SESSION_MIN_CHARS = 80;
 export const SESSION_MAX_CHARS = 50_000;
-export const SESSION_REF = /^(?:ep|tp):\d+$/;
+export const SESSION_REF = /^(?:ep|tp|kn):\d+$/;
 
 export interface ReadSessionArgs {
 	ref?: string | undefined;
@@ -57,7 +57,7 @@ function pageView(page: MemorySessionPage): PageView {
  * 404 (Hono's plain-text "404 Not Found" arrives as non_json_response) means the
  * server predates those endpoints. */
 const SESSION_NOT_FOUND_CODES = new Set(["ref_not_found", "ref_has_no_session", "ref_not_in_session"]);
-export const SERVER_TOO_OLD = "This Loom server is too old for read_session: it has no /retrieve/session or /retrieve/topic-sources endpoint (added in nd-cloud #608). " +
+export const SERVER_TOO_OLD = "This Loom server is too old for read_session: it has no /retrieve/session or /retrieve/topic-sources endpoint. " +
 	"Read single utterances with memory_read instead.";
 
 /** The memory API explains a session-read refusal in `detail`; the generic client
@@ -75,51 +75,41 @@ function explain(error: unknown): Error {
 }
 
 function check(args: ReadSessionArgs): void {
-	if ((args.ref === undefined) === (args.session_id === undefined)) throw new Error("Give exactly one of `ref` (an ep: or tp: id from search) or `session_id`.");
-	if (args.ref?.startsWith("tp:") && args.cursor !== undefined) {
-		throw new Error("A cursor continues one session, not a topic. Call again with the session_id this tool returned and that cursor.");
+	if ((args.ref === undefined) === (args.session_id === undefined)) throw new Error("Give exactly one of `ref` (an ep:, tp: or kn: id from search) or `session_id`.");
+	if (args.ref && !args.ref.startsWith("ep:")) {
+		const { cursor, limit, from_start, max_chars, include_withheld } = args;
+		const paging = Object.entries({ cursor, limit, from_start, max_chars, include_withheld })
+			.filter(([, value]) => value !== undefined).map(([key]) => key);
+		if (paging.length) throw new Error(
+			`A ${args.ref.slice(0, 3)} ref only lists source sessions. ${paging.join(", ")} would be ignored. ` +
+			"Call again with just the ref, then read a session with its first_ref or session_id.");
 	}
 }
 
-async function readTopic(memory: MemoryClient, auth: MemoryAuth, args: ReadSessionArgs, ref: string) {
-	const sources: MemoryTopicSources = await memory.topicSources(auth, { ref });
-	const topic = {
-		topic: { id: sources.ref, title: sources.title },
+async function readSources(memory: MemoryClient, auth: MemoryAuth, ref: string) {
+	const kind = ref.startsWith("kn:") ? "knowledge" : "topic";
+	const sources = await memory.topicSources(auth, { ref }).catch((error: unknown) => {
+		if (kind === "knowledge" && error instanceof MemoryApiError && error.status === 400 && error.code === "invalid_body") {
+			throw new Error("This Memory server does not support kn: source sessions yet. Read the knowledge directly or use an ep: or tp: ref.");
+		}
+		throw error;
+	});
+	return {
+		[kind]: { id: sources.ref, title: sources.title },
 		episodes: sources.episodes,
 		episodes_without_session: sources.episodes_without_session,
 		sessions: sources.sessions,
 		sessions_truncated: sources.sessions_truncated,
-	};
-	const first = sources.sessions[0];
-	if (!first) return { ...topic, next: "This topic has no readable source sessions; read its episodes with memory_read instead." };
-	let page: MemorySessionPage;
-	try {
-		page = await memory.session(auth, {
-			ref: first.first_ref, ...(args.from_start ? {} : { from_ref: true }),
-			limit: args.limit ?? SESSION_DEFAULT_LIMIT, max_chars_per_item: args.max_chars ?? SESSION_DEFAULT_CHARS,
-			...(args.include_withheld ? { include_withheld: true } : {}),
-		});
-	} catch (error) {
-		// The topic and its sessions were read; keep them, so a failed first session
-		// (read_timeout, ref_not_in_session) still leaves the agent a way forward.
-		return {
-			...topic, error: explain(error).message,
-			next: "The first listed session could not be read. Retry, or read a listed session with its first_ref or session_id.",
-		};
-	}
-	return {
-		...topic, ...pageView(page),
-		next: (args.from_start ? "Read the first listed session from its start." : "Read the first listed session from where this topic starts in it (from_start: true reads it from the beginning).") +
-			" Continue it with session_id and next_cursor; read another listed session with its first_ref or session_id.",
+		next: sources.sessions.length
+			? "Call read_session with ref set to a session's first_ref to read from the first source utterance, or with its session_id to read the whole session."
+			: `This ${kind} has no readable source sessions.`,
 	};
 }
 
-/** read_session: a session by id, the session around an ep: ref, or the first
- * session a tp: topic was built from, rendered as transcript lines. */
 export async function readSession(memory: MemoryClient, auth: MemoryAuth, args: ReadSessionArgs): Promise<object> {
 	check(args);
 	try {
-		if (args.ref?.startsWith("tp:")) return await readTopic(memory, auth, args, args.ref);
+		if (args.ref && !args.ref.startsWith("ep:")) return await readSources(memory, auth, args.ref);
 		const page = await memory.session(auth, {
 			// From an ep: ref the first page starts at that utterance unless from_start; a cursor already says where.
 			...(args.ref ? { ref: args.ref, ...(args.cursor === undefined && !args.from_start ? { from_ref: true } : {}) } : { session_id: args.session_id }),
