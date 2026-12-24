@@ -204,7 +204,7 @@ describe("when Loom does not answer", () => {
 		expect(signals.length).toBe(1);
 		expect(signals[0]!.aborted).toBe(true);
 	});
-	it("gives a topic read one budget for both requests and keeps the topic's sessions when the second stalls", async () => {
+	it("returns source sessions without spending the remaining budget on a transcript", async () => {
 		const fetcher = (async (url, init) => {
 			if (new URL(String(url)).pathname === "/retrieve/topic-sources") {
 				await new Promise(resolve => setTimeout(resolve, 400));
@@ -214,13 +214,11 @@ describe("when Loom does not answer", () => {
 		}) as typeof fetch;
 		const { call } = await slow(fetcher, 600);
 		const result = await call("read_session", { ref: "tp:1" });
-		// One budget: the session request ends at 600 ms less the margin. A budget that
-		// restarted for the second request would end at 400 + 480 ms or later.
 		expect(result.elapsed).toBeLessThan(800);
 		expect(result.isError).toBeUndefined();
 		expect(result.body.sessions).toEqual(topic.sessions);
-		expect(result.text).toContain("did not answer in time");
-		expect(result.text).not.toContain("memory 503");
+		expect(result.body.error).toBeUndefined();
+		expect(result.body.next).toContain("first_ref");
 	});
 	it("tells the agent not to save again when a sent save timed out, and aborts the save", async () => {
 		signals.length = 0;

@@ -18,14 +18,39 @@ export interface MemoryQueryHit {
 	title: string | null;
 	snippet: string;
 	score: number;
+	evidence_at?: string | null;
 	source?: string | null;
 	actor_type?: string;
 	/** Episodes only, when the server includes it: the session read_session can open. */
 	session_id?: string | null;
 }
 
+export interface MemorySessionSummary {
+	session_id: string;
+	kind: "conversation" | "meeting" | "document";
+	title: string | null;
+	topics: Array<{ ref: string; title: string }>;
+	started_at: string;
+	ended_at: string | null;
+	participants: string[];
+	/** false: the transcript is not open to this caller; only the topics are */
+	readable: boolean;
+	space?: string;
+}
+
+/** /retrieve/sessions result */
+export interface MemorySessionList {
+	graph_ids: string[];
+	sessions: MemorySessionSummary[];
+	next_cursor: string | null;
+}
+
 /** /retrieve/read 결과 (memory retrieval/read.ts MemoryReadItem) */
 export interface MemoryReadHit {
+	origin?: "meeting";
+	recordedAt?: string;
+	evidence_refs?: string[];
+	evidence_more?: true;
 	ref: string;
 	type: "knowledge" | "topic" | "episode";
 	title: string | null;
@@ -119,12 +144,13 @@ export class MemoryApiError extends Error {
 }
 
 export interface MemoryClient {
-	query(auth: MemoryAuth, body: QueryBody): Promise<{ results: MemoryQueryHit[] }>;
+	query(auth: MemoryAuth, body: QueryBody): Promise<{ results: MemoryQueryHit[]; vector_search?: string }>;
 	read(auth: MemoryAuth, body: ReadBody): Promise<{ results: MemoryReadHit[] }>;
 	remember(auth: MemoryAuth, body: RememberBody): Promise<RememberResult>;
 	counts(auth: MemoryAuth): Promise<MemoryCounts>;
 	recent(auth: MemoryAuth, n: number): Promise<{ episodes: unknown[] }>;
 	graphs(auth: MemoryAuth): Promise<{ graphs: GraphSummary[] }>;
+	sessions(auth: MemoryAuth, body: SessionsBody): Promise<MemorySessionList>;
 	session(auth: MemoryAuth, body: SessionBody): Promise<MemorySessionPage>;
 	topicSources(auth: MemoryAuth, body: { ref: string }): Promise<MemoryTopicSources>;
 }
@@ -133,6 +159,17 @@ export interface QueryBody {
 	text: string;
 	limit?: number | undefined;
 	types?: ReadonlyArray<"knowledge" | "topic" | "episode"> | undefined;
+	query_time_scope?: { since?: number; until?: number };
+}
+
+/** since/until: unix seconds, inclusive; a session counts when it overlaps the period */
+export interface SessionsBody {
+	kinds?: ReadonlyArray<"conversation" | "meeting" | "document">;
+	since?: number;
+	until?: number;
+	query?: string;
+	limit?: number;
+	cursor?: string;
 }
 
 export interface ReadBody {
@@ -226,6 +263,7 @@ export function createMemoryClient(baseUrl: string, options: MemoryClientOptions
 		counts: (auth) => call(auth, "/me/memory/counts"),
 		recent: (auth, n) => call(auth, `/me/memory/recent?n=${n}`),
 		graphs: (auth) => call(auth, "/me/graphs"),
+		sessions: (auth, body) => call(auth, "/retrieve/sessions", { method: "POST", body: JSON.stringify(body) }),
 		session: (auth, body) => call(auth, "/retrieve/session", { method: "POST", body: JSON.stringify(body) }),
 		topicSources: (auth, body) => call(auth, "/retrieve/topic-sources", { method: "POST", body: JSON.stringify(body) }),
 	};
