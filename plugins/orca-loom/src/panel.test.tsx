@@ -449,10 +449,10 @@ test('the language setting overrides Orca without opening the settings screen', 
   assert.ok(!JSON.stringify(view.tree()).includes('Not signed in'))
 })
 
-for (const [locale, line] of [
-  ['ko', '2분 전에 시작한 Codex 대화 기준'],
-  ['en', 'As of a Codex conversation started 2 minutes ago'],
-  ['ja', '2 分前に開始した Codex の会話時点']
+for (const [locale, line, review] of [
+  ['ko', '2분 전에 시작한 Codex 대화 기준', '시작 화면에서 {command} 를 골라 Loom 항목을 확인하고 승인합니다'],
+  ['en', 'As of a Codex conversation started 2 minutes ago', 'On the startup screen, choose {command}, then review the Loom entries and approve them'],
+  ['ja', '2 分前に開始した Codex の会話時点', '起動画面で {command} を選び、Loom の項目を確認して承認します']
 ] as const) {
   test(`Codex approval and elapsed time in ${locale}`, async () => {
     const checked = Date.now() - 120_000
@@ -464,19 +464,26 @@ for (const [locale, line] of [
       return shows(view!, expected)
     }
     assert.equal(JSON.stringify(view.tree()).includes('\u2060'), locale === 'ko')
-    assert.ok(shows(view, 'codex') && shows(view, '/hooks'))
+    assert.equal(say(locale, 'codex.review'), review)
+    const [before, after] = review.split('{command}')
+    assert.ok(drawn(before) && drawn(after))
+    const tree = JSON.stringify(view.tree())
+    assert.ok(!tree.includes('/hooks'))
+    assert.ok(tree.includes(JSON.stringify({ type: 'Code', children: ['Review\u00a0hooks'] })))
     assert.ok(shows(view, say(locale, 'note.running')))
-    for (const text of [line, 'codex', '/hooks', '1.', '2.', '3.', say(locale, 'codex.all'), say(locale, 'codex.modified'), say(locale, 'codex.start')]) {
+    for (const text of [line, 'codex', 'Review\u00a0hooks', '1.', '2.', '3.', say(locale, 'codex.all'), say(locale, 'codex.modified'), say(locale, 'codex.start')]) {
       assert.ok(drawn(text), text)
     }
     await view.post('loom.status', { ...SIGNED_IN, seq: 3, codex: { kind: 'recall', modified: false, checked: checked - 60_000 } })
     assert.ok(drawn(say(locale, 'codex.recall')))
+    assert.ok(shows(view, 'Review\u00a0hooks'))
     assert.ok(drawn(say(locale, 'codex.waiting')))
     assert.ok(!drawn(line))
     await view.post('loom.status', { ...SIGNED_IN, seq: 4, codex: { kind: 'approved', modified: false, checked } })
     assert.ok(drawn(say(locale, 'codex.approved')))
+    assert.ok(!shows(view, 'Review\u00a0hooks'))
     await view.post('loom.status', { ...SIGNED_IN, seq: 5, codex: { ...codex, checked: checked - 7 * 86_400_000 } })
-    assert.ok(!shows(view, '/hooks'))
+    assert.ok(!shows(view, 'Review\u00a0hooks'))
     assert.deepEqual(view.errors, [])
     assert.deepEqual(view.warnings, [])
   })
@@ -532,7 +539,7 @@ test('against the real worker: signed in, picks a graph, the launch gets it', as
     assert.ok(!JSON.stringify(view.tree()).includes('a'.repeat(64)))
     db.exec("UPDATE observations SET state='approved', blocked='[]'")
     await view.press({ label: 'Refresh' })
-    assert.ok(!shows(view, '/hooks'))
+    assert.ok(!shows(view, 'Review\u00a0hooks'))
     assert.ok(shows(view, 'Loom approved in Codex'))
   } finally { db.close() }
   await view.select({ label: 'Graph' }, 'acme')

@@ -233,7 +233,8 @@ function approval(lang: Lang, notice: LoomStatus['codex']) {
         <Text>{label(modified ? 'codex.modified' : 'codex.waiting')}</Text>
         <Stack gap="none">
           {step('1.', 'codex.run', 'codex')}
-          {step('2.', 'codex.review', '/hooks')}
+          {/* Keep the startup menu name together in Orca's inline Code. */}
+          {step('2.', 'codex.review', 'Review\u00a0hooks')}
           {step('3.', 'codex.start')}
         </Stack>
         <Text muted size="xs">{label('codex.asOf', { when: relativeTime(checked, now, lang) })}</Text>
