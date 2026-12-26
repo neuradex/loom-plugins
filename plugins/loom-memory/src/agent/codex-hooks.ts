@@ -33,7 +33,7 @@ export function approvalStatus(value: unknown, root: string): HookApproval {
 	};
 }
 
-const steps = "In Codex CLI (same profile), review and approve Loom hooks in /hooks. Start a new chat.";
+const steps = "Restart Codex CLI (same profile), choose Review hooks at startup, approve Loom. Start a new chat.";
 
 /** Codex can defer the tools and show only the first 250 characters of line one.
  * Keep that line independent of the number of skipped events. Tool results can
@@ -46,7 +46,7 @@ export function approvalNotice(status?: HookApproval, target: "startup" | "resul
 	if (target === "startup") {
 		const impact = all ? "Loom session saving and auto-recall are off pending hook approval."
 			: "Unapproved hooks skip saving. Other hooks can save." + recall;
-		return "Loom memory search. First reply only, say in the user's language: “" + impact + " " + steps + "”\n";
+		return "Loom search. First reply only, say in the user's language: “" + impact + " " + steps + "”\n";
 	}
 	const impact = all ? "Loom session saving and automatic memory recall are off because Codex needs hook approval."
 		: "Loom skips saving at " + skipped.join(", ") + " pending hook approval. Other hooks can still save the session." + recall;

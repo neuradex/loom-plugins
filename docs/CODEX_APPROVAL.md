@@ -23,4 +23,4 @@ With Codex CLI 0.177.4 and a loopback provider, we initially skipped eight hooks
 - Calling `memory_status` can start a new MCP. A later tool result can report the latest blocked events even when the first request only had a cancellation while a check was pending.
 - With only the six hooks other than SessionStart and UserPromptSubmit approved, no hook ran before the first request. The old all-blocked instruction arrived alone. It can wrongly describe all saving as off. The subsequent status call reported only the two remaining blocked events. The first request is a known limitation.
 
-Check `/hooks` in the same Codex profile to verify current approval. A local observation cannot confirm successful capture or upload.
+Restart Codex CLI with the same profile to check for pending approvals. Choose **Review hooks** at startup and approve the Loom hooks you reviewed. Start a new conversation. If the startup prompt does not appear after restarting, no hooks need approval. In 0.177.4, skipping startup review after an update could leave `/hooks` showing **Trusted** while Codex still blocked execution. A local observation cannot confirm successful capture or upload.

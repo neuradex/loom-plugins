@@ -27,20 +27,23 @@ it("does not infer approval from hook timing or report unrelated, disabled or in
 	expect(status(hooks.slice(1))).toBe("unknown");
 });
 
-const steps = "In Codex CLI (same profile), review and approve Loom hooks in /hooks. Start a new chat.";
+const steps = "Restart Codex CLI (same profile), choose Review hooks at startup, approve Loom. Start a new chat.";
 
 it("fits every approval subset in the deferred server listing and gives the full detail on tool calls", () => {
-	for (let mask = 0; mask < 256; mask++) {
-		const state = status(hooks.map((row, i) => mask & (1 << i) ? { ...row, trustStatus: "untrusted" } : row));
+	for (const trustStatus of ["untrusted", "modified"]) for (let mask = 0; mask < 256; mask++) {
+		const state = status(hooks.map((row, i) => mask & (1 << i) ? { ...row, trustStatus } : row));
 		const line = approvalNotice(state);
 		const detail = approvalNotice(state, "result");
 		if (!mask) { expect([line, detail]).toEqual(["", ""]); continue; }
-		expect(("- mcp__loom_memory: " + line.trim()).length).toBeLessThanOrEqual(250);
+		const listing = "- mcp__loom_memory: " + line.trimEnd();
+		expect(listing.length).toBeLessThanOrEqual(250);
+		expect(listing.endsWith(steps + "”")).toBe(true);
 		expect(line.trim()).not.toContain("\n");
-		expect(line).toContain("Loom memory search. First reply only, say in the user's language:");
+		expect(line).toContain("Loom search. First reply only, say in the user's language:");
 		expect(detail).toContain("If not already told in this conversation");
 		for (const notice of [line, detail]) {
 			expect(notice).toContain(steps);
+			expect(notice).not.toContain("/hooks");
 			expect(notice.includes("Other hooks can save") || notice.includes("Other hooks can still save")).toBe(mask !== 255);
 			expect(notice.includes("recall")).toBe(Boolean(mask & 2));
 		}

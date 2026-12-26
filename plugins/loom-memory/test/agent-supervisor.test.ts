@@ -388,7 +388,7 @@ it("includes one recovery notice per affected result while keeping plain and app
 			expect(result.isError).toBe(true);
 			expect(result.content).toHaveLength(1 + count);
 			expect(JSON.stringify(result.content)).toMatch(/Invalid|Pass exactly one/);
-			expect(JSON.stringify(result.content).match(/\/hooks/g) ?? []).toHaveLength(count);
+			expect(JSON.stringify(result.content).match(/choose Review hooks at startup/g) ?? []).toHaveLength(count);
 		}
 	}
 }, 15000);
