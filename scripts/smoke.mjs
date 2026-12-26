@@ -8,7 +8,10 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 const sourcePlugin = resolve(process.argv[2] ?? 'plugins/loom-memory');
 const home = await mkdtemp(join(tmpdir(), 'loom-installed-smoke-'));
-const plugin = join(home, 'installed plugin with spaces');
+const codexHome = join(home, 'profile with spaces');
+const manifest = JSON.parse(await readFile(join(sourcePlugin,'.codex-plugin/plugin.json'),'utf8'));
+const plugin = join(codexHome, 'plugins/cache/loom-plugins/loom-memory', manifest.version);
+const probes = join(home, 'probes');
 const requests = [];
 const service = createServer(async (req, res) => {
   const chunks = [];
@@ -41,18 +44,41 @@ const service = createServer(async (req, res) => {
   res.statusCode = 404;
   return reply({});
 });
-let child;
 try {
   await new Promise((resolve,reject) => service.once('error',reject).listen(0,'127.0.0.1',resolve));
   await writeFile(join(home,'.loom.yml'),'graph: acme/smoke\n');
   await cp(sourcePlugin, plugin, {recursive:true});
   await writeFile(join(home, 'config.json'), JSON.stringify({token:'synthetic-smoke-token',url:`http://127.0.0.1:${service.address().port}`,capture:false,recall:false}), {mode:0o600});
-  // Exercise the actual native Codex manifest. Codex resolves relative cwd
-  // against the installed plugin, but does not expand Claude variables in args.
-  const manifest = JSON.parse(await readFile(join(plugin,'.codex-plugin/plugin.json'),'utf8'));
-  const config = manifest.mcpServers['loom-memory'];
-  child = spawn(config.command === 'node' ? process.execPath : config.command, config.args, {
-    cwd:config.cwd ? resolve(plugin,config.cwd) : home, env:{TZ:'Asia/Tokyo',PATH:process.env.PATH,LOOM_MEMORY_HOME:home}, stdio:['pipe','pipe','pipe'],
+  // Both launches use the same installation. Only the manifest launch may probe.
+  await writeFile(probes, '');
+  await writeFile(join(home, 'codex'), `#!${process.execPath}
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(probes)}, process.argv[2] + '\\n');
+if (process.env.CODEX_HOME !== ${JSON.stringify(codexHome)}) process.exit(1);
+const hooks = ['sessionStart','userPromptSubmit','stop','sessionEnd','preToolUse','postToolUse','preCompact','subagentStop']
+  .map(eventName => ({
+    eventName, source: 'plugin', pluginId: 'loom-memory@loom-plugins', enabled: true,
+    handlerType: 'command', trustStatus: 'untrusted', sourcePath: ${JSON.stringify(join(plugin,'hooks/hooks.json'))}
+  }));
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const {id, method} = JSON.parse(line);
+  if (method === 'initialize') console.log(JSON.stringify({id, result:{}}));
+  if (method === 'hooks/list') console.log(JSON.stringify({id, result:{data:[{hooks, errors:[]}]}}));
+});
+`, {mode:0o700});
+  await exercise({command:'node', args:['dist/cli.js','mcp'], cwd:'.'}, false);
+  assert.equal(await readFile(probes,'utf8'), '', 'plain mcp must not run Codex');
+  await exercise(manifest.mcpServers['loom-memory'], true);
+  assert.equal(await readFile(probes,'utf8'), 'app-server\n');
+  console.log('Installed bundle: plain and Codex MCP initialization, hook approval, seventeen tools, memory_status, session paging and dated search passed without node_modules or external services.');
+} finally {
+  service.close();
+  await rm(home,{recursive:true,force:true});
+}
+
+async function exercise(config, codex) {
+  const child = spawn(config.command === 'node' ? process.execPath : config.command, config.args, {
+    cwd:config.cwd ? resolve(plugin,config.cwd) : home, env:{TZ:'Asia/Tokyo',HOME:home,PATH:home,LOOM_MEMORY_HOME:home}, stdio:['pipe','pipe','pipe'],
   });
   let stderr = '';
   child.stderr.on('data', chunk => { stderr += chunk; });
@@ -68,6 +94,21 @@ try {
     try {const response=await promise;assert(!response.error,JSON.stringify(response.error));return response.result;}
     finally {clearTimeout(timer);pending.delete(id);}
   };
+  try {
+    await checkTools(call, child, codex);
+    assert.doesNotMatch(stderr,/CANARY|synthetic-smoke-token/);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise(done => child.once('exit',done));
+      child.kill('SIGTERM');
+      const timer = setTimeout(() => child.kill('SIGKILL'),2000);
+      await exited;
+      clearTimeout(timer);
+    }
+  }
+}
+
+async function checkTools(call, child, codex) {
   const init=await call(1,'initialize',{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'distribution-smoke',version:'1'}});
   // The shipped bundle must report the version in the manifest; a stale dist/ fails here.
   const {version}=JSON.parse(await readFile(join(plugin,'.claude-plugin/plugin.json'),'utf8'));
@@ -76,9 +117,20 @@ try {
   const tools=await call(2,'tools/list',{});
   assert.deepEqual(tools.tools.map(x=>x.name).sort(),['complete_connection','create_graph','inquiry_close','inquiry_list','inquiry_open','list_graph_organizations','list_graphs','list_sessions','memory_read','memory_search','memory_status','prepare_bug_report','read_session','remember','report_memory_use','submit_bug_report','switch_graph']);
   const result=await call(3,'tools/call',{name:'memory_status',arguments:{}});
-  assert(!result.isError, JSON.stringify(result));assert.equal(JSON.parse(result.content[0].text).queue.events,0);
+  assert(!result.isError, JSON.stringify(result));
   assert(!JSON.stringify(result).includes('synthetic-smoke-token'));
   assert.match(init.instructions, /list_sessions.*read_session.*memory_search.*memory_read/);
+  const status = JSON.parse(result.content[0].text);
+  assert.equal(status.queue.events, 0);
+  const message = 'Loom session saving and automatic memory recall are off because Codex needs hook approval.';
+  if (!codex) {
+    assert.doesNotMatch(init.instructions, /Once per conversation|hook approval|\/hooks/);
+    assert(!Object.hasOwn(status, 'codex_hook_approval_at_start'));
+    return;
+  }
+  assert.match(init.instructions, /Once per conversation.*hook approval.*\/hooks/);
+  assert(init.instructions.includes(message));
+  assert.equal(status.codex_hook_approval_at_start, message);
   let id = 3;
   const tool = async (name, args, failed = false) => {
     const answer = await call(++id, 'tools/call', {name, arguments:{cwd:home, ...args}});
@@ -129,13 +181,5 @@ try {
   assert.equal(requests.length,before);
   const denied = await tool('list_sessions',{kind:'meeting', query:'DENIED_CANARY'},true);
   assert.match(denied.error,/403/);
-  assert.doesNotMatch(JSON.stringify(denied) + stderr,/CANARY|synthetic-smoke-token/);
-  console.log('Installed bundle: MCP initialize with the manifest version, seventeen tools, memory_status, session paging and dated search passed without node_modules or external services.');
-} finally {
-  if(child && child.exitCode===null){
-    const exited=new Promise(done=>child.once('exit',done));child.kill('SIGTERM');
-    const timer=setTimeout(()=>child.kill('SIGKILL'),2000);await exited;clearTimeout(timer);
-  }
-  service.close();
-  await rm(home,{recursive:true,force:true});
+  assert.doesNotMatch(JSON.stringify(denied),/CANARY|synthetic-smoke-token/);
 }
