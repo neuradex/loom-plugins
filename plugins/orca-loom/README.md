@@ -1,6 +1,6 @@
 # Loom for Orca
 
-An Orca plugin (`loom-orca`, version 1.0.2) that shows the state of the **loom-memory** agent plugin
+An Orca plugin (`loom-orca`, version 1.0.3) that shows the state of the **loom-memory** agent plugin
 (`plugins/loom-memory`) inside Orca. The panel follows English, Korean, or Japanese.
 
 - **Panel** (`src/panel.tsx`, components UI, right sidebar "Loom"): whether loom-memory is

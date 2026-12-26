@@ -8,6 +8,7 @@ declare global {
     /** Rises with every status the worker starts; the panel keeps only the newest. */
     seq: number
     checkedAt: number
+    codex?: import('./codex.ts').CodexNotice | null
     /** loom-memory's data folder (LOOM_MEMORY_HOME or ~/.loom/agent-memory). */
     home: string
     /** `expired`: the access token ran out; loom-memory renews it the next time an agent uses
