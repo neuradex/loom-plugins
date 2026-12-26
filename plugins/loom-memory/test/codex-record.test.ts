@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
-import { approvalStatus, checkCodexHooks } from "../src/agent/codex-hooks.js";
+import { approvalStatus, checkCodexHooks, observeHook } from "../src/agent/codex-hooks.js";
 import { claimRecheck, pending, publish, readApproval, reserveCheck } from "../src/agent/codex-record.js";
 
 const dirs: string[] = [];
@@ -178,4 +178,19 @@ it.each([
 	publish(home, profile, attempt!, answer);
 	expect(readApproval(home, profile)).toEqual(answer);
 	expect(Boolean(claimRecheck(home, profile, "SessionStart"))).toBe(result === "partial");
+});
+
+it("keeps the SessionStart correction while a sibling is committing its claim", () => {
+	const { home, profile, file } = fixture();
+	const cli = join(profile, "plugins/cache/loom-plugins/loom-memory/1/dist/cli.js");
+	reserveCheck(home, profile)({ ...blocked, skipped: ["Stop"] });
+	const writer = new DatabaseSync(file);
+	try {
+		writer.exec("BEGIN IMMEDIATE; UPDATE observations SET state='unknown', blocked='[]'");
+		// Tool results must stay silent during the update. Only the existence
+		// of a valid observation is needed to cancel the old startup instruction.
+		expect(readApproval(home, profile)).toBeUndefined();
+		expect(observeHook(cli, home, "SessionStart")?.hookSpecificOutput.additionalContext)
+			.toBe("The Loom hook approval notice at startup is outdated. Do not relay that startup notice.");
+	} finally { writer.close(); }
 });

@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
-import { claimRecheck, events, pending, publish, readApproval, reserveCheck, type HookApproval } from "./codex-record.js";
+import { claimRecheck, events, hasObservation, pending, publish, readApproval, reserveCheck, type HookApproval } from "./codex-record.js";
 export type { HookApproval } from "./codex-record.js";
 
 const hook = z.object({
@@ -83,7 +83,7 @@ export function observeHook(cli: string, dataHome: string, event: string) {
 	// A cached partial list can be stale before any newly approved hook runs.
 	// Cancel only startup guidance. Tool results use the latest observation.
 	if (event === "SessionStart") {
-		if (!attempt && !readApproval(dataHome, home)) return;
+		if (!attempt && !hasObservation(dataHome, home)) return;
 	} else if (!attempt || !["UserPromptSubmit", "PreToolUse", "PostToolUse"].includes(event)) return;
 	const additionalContext = "The Loom hook approval notice at startup is outdated. Do not relay that startup notice.";
 	return { hookSpecificOutput: { hookEventName: event, additionalContext } };
