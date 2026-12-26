@@ -1,0 +1,162 @@
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import fc from "fast-check";
+import { afterEach, expect, it, vi } from "vitest";
+import { approvalStatus, checkCodexHooks } from "../src/agent/codex-hooks.js";
+import { claimRecheck, pending, publish, readApproval, reserveCheck } from "../src/agent/codex-record.js";
+
+const dirs: string[] = [];
+function fixture() {
+	const root = mkdtempSync(join(tmpdir(), "approval-"));
+	dirs.push(root);
+	const home = join(root, "loom");
+	const profile = join(root, "private-profile");
+	mkdirSync(profile);
+	return { root, home, profile, file: join(home, "codex-approval-v1.sqlite") };
+}
+afterEach(() => {
+	vi.restoreAllMocks();
+	vi.unstubAllEnvs();
+	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+const events = ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd", "PreToolUse", "PostToolUse", "PreCompact", "SubagentStop"];
+const now = 1_800_000_000_000;
+const week = 7 * 86_400_000;
+const fields = ["profile", "attempt", "checked", "version", "state", "blocked"];
+const blocked = { state: "modified" as const, skipped: events };
+
+it("checks every blocked subset, including mixed trust and a trusted prompt hook", () => {
+	for (let mask = 0; mask < 256; mask++) {
+		const hooks = events.map((name, i) => ({
+			eventName: name.charAt(0).toLowerCase() + name.slice(1), enabled: true, source: "plugin", handlerType: "command",
+			sourcePath: join("root", "hooks/hooks.json"), pluginId: "loom-memory@loom-plugins",
+			trustStatus: mask & (1 << i) ? i === 1 ? "modified" : "untrusted" : "trusted",
+		}));
+		const status = approvalStatus({ errors: [], hooks }, "root");
+		const state = typeof status === "string" ? status : status.state;
+		const skipped = typeof status === "string" ? [] : status.skipped;
+		expect(state).toBe(!mask ? "approved" : mask === 2 ? "modified" : "untrusted");
+		expect(skipped).toEqual(events.filter((_, i) => mask & (1 << i)).sort());
+	}
+});
+
+it("keeps the last reservation across tied starts, reordered finishes, repeats and interrupted probes", async () => {
+	const { home, profile } = fixture();
+	vi.spyOn(Date, "now").mockReturnValue(now);
+	await fc.assert(fc.asyncProperty(fc.shuffledSubarray([0, 1, 2, 3], { minLength: 4 }), fc.boolean(), async (order, ok) => {
+		const finish = order.map(() => reserveCheck(home, profile));
+		expect(readApproval(home, profile)).toBe("unknown");
+		for (const i of order) {
+			finish[i]!(i === 3 ? ok ? "approved" : "unknown" : blocked);
+			finish[i]!(blocked);
+		}
+		expect(readApproval(home, profile)).toEqual(ok ? "approved" : "unknown");
+	}), { numRuns: 20 });
+});
+
+it("records only anonymous fields, follows directory aliases and clears a warning on probe failure", async () => {
+	const { root, home, profile, file } = fixture();
+	expect(readApproval(home, profile)).toBeUndefined();
+	reserveCheck(home, profile)(blocked);
+	expect(readApproval(home, profile)).toEqual(blocked);
+	const alias = join(root, "alias");
+	symlinkSync(profile, alias, "junction");
+	reserveCheck(home, alias)("approved");
+	expect(readApproval(home, profile)).toBe("approved");
+	const db = new DatabaseSync(file, { readOnly: true });
+	const rows = db.prepare("SELECT * FROM observations").all();
+	db.close();
+	expect(rows).toHaveLength(1);
+	expect(Object.keys(rows[0]!)).toEqual(fields);
+	expect(rows[0]!.version).toBe(JSON.parse(readFileSync("plugins/loom-memory/.codex-plugin/plugin.json", "utf8")).version);
+	expect(readdirSync(home)).toEqual(["codex-approval-v1.sqlite"]);
+	expect(readFileSync(file).includes("private-profile")).toBe(false);
+	reserveCheck(home, profile)(blocked);
+	vi.stubEnv("PATH", root);
+	expect(await checkCodexHooks(join(profile, "plugins/cache/loom-plugins/loom-memory/1/dist/cli.js"), home)).toBe("unknown");
+	expect(readApproval(home, profile)).toBe("unknown");
+	reserveCheck(home, profile)("approved");
+	reserveCheck(home, root)(blocked);
+	expect(readApproval(home, profile)).toBe("approved");
+	expect(readApproval(home, root)).toEqual(blocked);
+});
+
+it("leaves unreadable, linked, corrupt and future files alone", async () => {
+	const { root, home, profile, file } = fixture();
+	mkdirSync(home);
+	const target = join(root, "target");
+	writeFileSync(target, "");
+	symlinkSync(target, file);
+	reserveCheck(home, profile)(blocked);
+	expect(readFileSync(target)).toHaveLength(0);
+	expect(readApproval(home, profile)).toBeUndefined();
+	rmSync(file);
+	linkSync(target, file);
+	reserveCheck(home, profile)(blocked);
+	expect(readFileSync(target)).toHaveLength(0);
+	expect(readApproval(home, profile)).toBeUndefined();
+	rmSync(file);
+	writeFileSync(file, "broken");
+	reserveCheck(home, profile)(blocked);
+	expect(readApproval(home, profile)).toBeUndefined();
+	rmSync(file);
+	reserveCheck(home, profile)(blocked);
+	if (process.getuid?.() !== 0 && process.platform !== "win32") {
+		chmodSync(file, 0);
+		try {
+			reserveCheck(home, profile)("approved");
+			expect(readApproval(home, profile)).toBeUndefined();
+		} finally { chmodSync(file, 0o600); }
+		expect(readApproval(home, profile)).toEqual(blocked);
+	}
+	const db = new DatabaseSync(file);
+	db.exec("PRAGMA user_version=2");
+	db.close();
+	reserveCheck(home, profile)("approved");
+	expect(readApproval(home, profile)).toBeUndefined();
+});
+
+it("only claims a listed event once and cannot overwrite a later reservation", () => {
+	const { home, profile } = fixture();
+	vi.spyOn(Date, "now").mockReturnValue(now);
+	const partial = { ...blocked, skipped: ["Stop"] };
+	reserveCheck(home, profile)(partial);
+	expect(claimRecheck(home, profile, "SessionStart")).toBeUndefined();
+	expect(readApproval(home, profile)).toEqual(partial);
+	const attempt = claimRecheck(home, profile, "Stop")!;
+	expect(pending(home, profile, attempt)).toBe(true);
+	expect(readApproval(home, profile)).toBe("unknown");
+	expect(claimRecheck(home, profile, "Stop")).toBeUndefined();
+	reserveCheck(home, profile)("approved");
+	expect(pending(home, profile, attempt)).toBe(false);
+	publish(home, profile, attempt, blocked);
+	expect(readApproval(home, profile)).toBe("approved");
+	expect(claimRecheck(home, profile, "Stop")).toBeUndefined();
+});
+
+it("ignores future, expired, unfamiliar and malformed observations", () => {
+	const { home, profile, file } = fixture();
+	const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+	reserveCheck(home, profile)(blocked);
+	clock.mockReturnValue(now + week - 1);
+	expect(readApproval(home, profile)).toEqual(blocked);
+	for (const time of [now - 1, now + week]) {
+		clock.mockReturnValue(time);
+		expect(readApproval(home, profile)).toBeUndefined();
+		expect(claimRecheck(home, profile, "Stop")).toBeUndefined();
+	}
+	clock.mockReturnValue(now);
+	const db = new DatabaseSync(file);
+	try {
+		for (const change of ["version='future'", "attempt='bad'", "state='approved'", "state='new'", "blocked='[]'",
+			"blocked='not JSON'", 'blocked=\'["Stop","Stop"]\'', 'blocked=\'["Stop","Future"]\'']) {
+			reserveCheck(home, profile)(blocked);
+			db.exec("UPDATE observations SET " + change);
+			expect(readApproval(home, profile)).toBeUndefined();
+			expect(claimRecheck(home, profile, "Stop")).toBeUndefined();
+		}
+	} finally { db.close(); }
+});

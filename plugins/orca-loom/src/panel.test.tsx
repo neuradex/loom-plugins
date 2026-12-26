@@ -1,9 +1,10 @@
 import type { PluginRequests } from 'orca'
 import { afterEach, assert, hostError, mockHost, mount, mountWorker, test, type TestPanel, type TestWorker } from 'orca/testing'
-import { readFileSync, realpathSync } from 'node:fs'
+import { linkSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readCodex } from './codex.ts'
 import { fakeLoom, makeHome } from './fixtures/home.ts'
 import { EXPIRED, REMOTE, SIGNED_IN, SIGNED_OUT } from './fixtures/status.ts'
 import * as panel from './panel.tsx'
@@ -457,19 +458,51 @@ for (const [locale, line] of [
     const checked = Date.now() - 120_000
     const codex = { kind: 'all', modified: true, checked } as const
     view = await mount(panel, { locale, host: mockHost({ requests: { 'loom.status': () => ({ ...SIGNED_IN, codex }) } }) })
+    const drawn = (text: string) => {
+      assert.ok(!text.includes('\u2060'))
+      const expected = locale === 'ko' ? text.replace(/(?<=[가-힣A-Za-z])(?=[가-힣])/g, '\u2060') : text
+      return shows(view!, expected)
+    }
+    assert.equal(JSON.stringify(view.tree()).includes('\u2060'), locale === 'ko')
+    assert.ok(shows(view, 'codex') && shows(view, '/hooks'))
+    assert.ok(shows(view, say(locale, 'note.running')))
     for (const text of [line, 'codex', '/hooks', '1.', '2.', '3.', say(locale, 'codex.all'), say(locale, 'codex.modified'), say(locale, 'codex.start')]) {
-      assert.ok(shows(view, text), text)
+      assert.ok(drawn(text), text)
     }
     await view.post('loom.status', { ...SIGNED_IN, seq: 3, codex: { kind: 'recall', modified: false, checked: checked - 60_000 } })
-    assert.ok(shows(view, say(locale, 'codex.recall')))
-    assert.ok(shows(view, say(locale, 'codex.waiting')))
-    assert.ok(!shows(view, line))
-    await view.post('loom.status', { ...SIGNED_IN, seq: 4, codex: { ...codex, checked: checked - 7 * 86_400_000 } })
+    assert.ok(drawn(say(locale, 'codex.recall')))
+    assert.ok(drawn(say(locale, 'codex.waiting')))
+    assert.ok(!drawn(line))
+    await view.post('loom.status', { ...SIGNED_IN, seq: 4, codex: { kind: 'approved', modified: false, checked } })
+    assert.ok(drawn(say(locale, 'codex.approved')))
+    await view.post('loom.status', { ...SIGNED_IN, seq: 5, codex: { ...codex, checked: checked - 7 * 86_400_000 } })
     assert.ok(!shows(view, '/hooks'))
     assert.deepEqual(view.errors, [])
     assert.deepEqual(view.warnings, [])
   })
 }
+
+test('the reader suppresses an otherwise valid approval for linked or journaled files', async () => {
+  const { home } = makeHome({ connected: false })
+  const file = join(home, 'codex-approval-v1.sqlite')
+  const db = new DatabaseSync(file)
+  try {
+    db.exec('CREATE TABLE observations(profile, attempt, checked, version, state, blocked)')
+    db.prepare('INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?)').run(
+      'a'.repeat(64), '11111111-2222-4333-8444-555555555555', Date.now(), '0.7.0', 'approved', '[]'
+    )
+  } finally { db.close() }
+  assert.equal((await readCodex(home))?.kind, 'approved')
+  linkSync(file, file + '.link')
+  assert.equal(await readCodex(home), null)
+  unlinkSync(file + '.link')
+  for (const suffix of ['-journal', '-wal', '-shm']) {
+    writeFileSync(file + suffix, '')
+    assert.equal(await readCodex(home), null)
+    unlinkSync(file + suffix)
+  }
+  assert.equal((await readCodex(home))?.kind, 'approved')
+})
 
 test('against the real worker: signed in, picks a graph, the launch gets it', async () => {
   const { home, workspace } = makeHome()
@@ -505,6 +538,7 @@ test('against the real worker: signed in, picks a graph, the launch gets it', as
   await view.select({ label: 'Graph' }, 'acme')
   await view.press({ role: 'button', text: 'Use for this workspace' })
   assert.ok(!JSON.stringify(view.tree()).includes('LOOM_MEMORY_GRAPH'))
+  assert.ok(!JSON.stringify(view.tree()).includes('pick.saved'))
   const decision = await worker.hooks.fire('agent.launch.before', {
     agent: 'claude', workspaceId: 'wt-1', workspaceKind: 'worktree', command: 'claude', env: {}
   })

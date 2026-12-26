@@ -24,7 +24,7 @@ beforeAll(async () => {
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); vi.unstubAllEnvs(); });
 afterAll(() => rmSync(bundle, { recursive: true, force: true }));
 
-async function fixture(options: { codexHooks?: HookApproval; heartbeatMs?: number; capture?: boolean; idleMs?: number; requestTimeoutMs?: number } = {}) {
+async function fixture(options: { codexHooks?: () => HookApproval; heartbeatMs?: number; capture?: boolean; idleMs?: number; requestTimeoutMs?: number } = {}) {
 	const home = mkdtempSync(join(tmpdir(), "loom-supervised-home-"));
 	cleanup.push(() => rmSync(home, { recursive: true, force: true }));
 	let acceptUploads = false;
@@ -377,7 +377,7 @@ it("keeps worker lifetime consistent across random tool-call and idle waits", as
 it("includes one recovery notice per affected result while keeping plain and approved clients quiet", async () => {
 	const partial = { state: "untrusted" as const, skipped: ["UserPromptSubmit"] };
 	for (const state of [undefined, "unknown", "approved", partial] as const) {
-		const { client } = await fixture(state ? { codexHooks: state } : {});
+		const { client } = await fixture(state ? { codexHooks: () => state } : {});
 		const count = state === partial ? 1 : 0;
 		expect(client.getInstructions()?.match(/First reply only/g) ?? []).toHaveLength(count);
 		const status = await client.callTool({ name: "memory_status", arguments: {} });
@@ -395,7 +395,7 @@ it("includes one recovery notice per affected result while keeping plain and app
 
 it("keeps the supervisor recovery error and the notice when a worker times out", async () => {
 	const codexHooks = { state: "untrusted" as const, skipped: ["Stop"] };
-	const f = await fixture({ capture: true, codexHooks });
+	const f = await fixture({ capture: true, codexHooks: () => codexHooks });
 	holdCaptureLock(f.home, f.supervisor.workerPid!, f.config);
 	const failed = await f.client.callTool({ name: "memory_status", arguments: {} });
 	expect(failed.isError).toBe(true);

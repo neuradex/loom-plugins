@@ -204,16 +204,22 @@ function approval(lang: Lang, notice: LoomStatus['codex']) {
   const { kind, modified, checked } = notice
   const now = Date.now()
   if (checked > now || now - checked >= 7 * 86_400_000) return null
+  // Orca does not expose word-break. Join Korean syllables only while drawing
+  // this notice, leaving the command strings and translation catalog untouched.
+  const label = (key: string, vars?: Record<string, string>) => {
+    const text = say(lang, key, vars)
+    return lang === 'ko' ? text.replace(/(?<=[가-힣A-Za-z])(?=[가-힣])/g, '\u2060') : text
+  }
   if (kind === 'approved') {
     return (
       <Row gap="xs">
         <Text size="xs" tone="success">✓</Text>
-        <Text size="xs" muted>{say(lang, 'codex.approved')}</Text>
+        <Text size="xs" muted>{label('codex.approved')}</Text>
       </Row>
     )
   }
   const step = (number: string, key: string, command?: string) => {
-    const [before, after] = say(lang, key).split('{command}')
+    const [before, after] = label(key).split('{command}')
     return (
       <Row align="start" gap="xs">
         <Box shrink={false}><Text>{number}</Text></Box>
@@ -222,15 +228,15 @@ function approval(lang: Lang, notice: LoomStatus['codex']) {
     )
   }
   return (
-    <Callout tone="warning" title={say(lang, kind === 'all' ? 'codex.all' : 'codex.recall')}>
+    <Callout tone="warning" title={label(kind === 'all' ? 'codex.all' : 'codex.recall')}>
       <Stack gap="xs">
-        <Text>{say(lang, modified ? 'codex.modified' : 'codex.waiting')}</Text>
+        <Text>{label(modified ? 'codex.modified' : 'codex.waiting')}</Text>
         <Stack gap="none">
           {step('1.', 'codex.run', 'codex')}
           {step('2.', 'codex.review', '/hooks')}
           {step('3.', 'codex.start')}
         </Stack>
-        <Text muted size="xs">{say(lang, 'codex.asOf', { when: relativeTime(checked, now, lang) })}</Text>
+        <Text muted size="xs">{label('codex.asOf', { when: relativeTime(checked, now, lang) })}</Text>
       </Stack>
     </Callout>
   )

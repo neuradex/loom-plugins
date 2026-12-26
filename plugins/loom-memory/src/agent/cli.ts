@@ -13,7 +13,7 @@ import { ALREADY_CONNECTED, CODE_TTL_TEXT, detachedListener, directLoginLink, fi
 import { currentEnrollment } from "./auth.js";
 import { Routing } from "./routing.js";
 import { createSupervisedServer } from "./supervisor.js";
-import { checkCodexHooks } from "./codex-hooks.js";
+import { checkCodexHooks, currentApproval, observeHook, recheck } from "./codex-hooks.js";
 
 process.umask(0o077);
 const CLI_PATH = fileURLToPath(import.meta.url);
@@ -90,12 +90,18 @@ async function main(): Promise<void> {
 		].join("\n"));
 		return;
 	}
+	if (command === "codex-recheck") {
+		if (process.argv[3]) await recheck(CLI_PATH, dataHome(), process.argv[3]);
+		return;
+	}
 	if (!["hook", "mcp", "mcp-worker", "flush", "status"].includes(command ?? "")) {
 		console.log("Usage: node cli.js configure < config.json | login | mcp | hook | flush | status"); return;
 	}
 	if (command === "mcp") {
-		const supervisor = createSupervisedServer(CLI_PATH, process.argv[3] === "--codex"
-			? { codexHooks: await checkCodexHooks(CLI_PATH, dataHome()) } : {});
+		const codex = process.argv[3] === "--codex";
+		if (codex) await checkCodexHooks(CLI_PATH, dataHome());
+		const supervisor = createSupervisedServer(CLI_PATH, codex
+			? { codexHooks: () => currentApproval(CLI_PATH, dataHome()) } : {});
 		const shutdown = () => { void supervisor.close().finally(() => process.exit(0)); };
 		// The SDK's stdio transport does not close itself on stdin EOF. Without
 		// this, the heartbeat keeps an orphaned supervisor and worker alive.
@@ -129,10 +135,13 @@ async function main(): Promise<void> {
 		return;
 	}
 	const input = command === "hook" ? await stdin() as Record<string, unknown> : undefined;
+	const correction = input && !isGrokHook(input) ? observeHook(CLI_PATH, dataHome(), String(input.hook_event_name ?? "")) : undefined;
+	const printHook = (output: Record<string, unknown>) =>
+		console.log(JSON.stringify(correction ? mergeHookOutput(output, correction) : output));
 	let config;
 	try { config = await readConfig(); }
 	catch (error) {
-		if (input && error instanceof NotConnectedError) { console.log(JSON.stringify(await connectionHook(input, dataHome(), { ...LOGIN, deadline: hookDeadline() }))); return; }
+		if (input && error instanceof NotConnectedError) { printHook(await connectionHook(input, dataHome(), { ...LOGIN, deadline: hookDeadline() })); return; }
 		throw error;
 	}
 	const runtime = createRuntime();
@@ -175,7 +184,7 @@ async function main(): Promise<void> {
 				const systemMessage = [output.systemMessage, orientation.systemMessage].filter(Boolean).join("\n");
 				output = { ...output, ...(systemMessage ? { systemMessage } : {}), hookSpecificOutput: { hookEventName: event, additionalContext: orientation.additionalContext } };
 			}
-			console.log(JSON.stringify(config.oauth?.needsReconnect ? mergeHookOutput(output, await connectionHook(input, dataHome(), { ...LOGIN, deadline: hookDeadline() })) : output));
+			printHook(config.oauth?.needsReconnect ? mergeHookOutput(output, await connectionHook(input, dataHome(), { ...LOGIN, deadline: hookDeadline() })) : output);
 			if (event === "SessionEnd") startFinalDrain(CLI_PATH);
 		} else if (command === "flush") {
 			await runtime.pump(true);

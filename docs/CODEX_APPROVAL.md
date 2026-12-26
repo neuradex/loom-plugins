@@ -1,0 +1,25 @@
+# Codex hook approval observations
+
+## Local record
+
+The Codex marketplace launch (`mcp --codex`) asks a short-lived Codex app-server for `hooks/list`. Loom never grants trust. The probe opens no chat. Codex itself can update local state and try to sync its marketplace. A different Codex binary on PATH can give a different answer.
+
+Loom keeps one row per Codex home in `codex-approval-v1.sqlite` in its data directory. The fields are a hash of directory device, inode and creation time, a random attempt ID, start time in milliseconds, plugin version, state and blocked event names. No paths, commands or account identifiers are stored. Aliases and named profiles sharing one home share a row. Directory metadata can be correlated locally and can be reused, especially if creation time is unavailable. A recreated home can get a new identity.
+
+A short transaction reserves an unknown row before each startup probe. Reservation order breaks timestamp ties. Only that attempt can complete its pending row. Reads ignore future, malformed, unfamiliar, wrong-version and seven-day-old records. New startup reservations prune expired rows. An inaccessible store can prevent a reservation and leave a previous observation on disk. Close clients and remove the file to clear the observations without changing hook trust or recorded sessions.
+
+## Approval in an open terminal
+
+Codex can reuse an MCP server across conversations. When a hook runs for an event listed as blocked, one conditional update replaces that observation with unknown. Only the winning hook starts a detached check. It does not wait for Codex. Failure or the two-second timeout leaves unknown until the next MCP startup. A newer reservation always takes precedence. Local tool results read the latest available observation on each call, including errors. The existing `memory_status` field name `codex_hook_approval_at_start` is retained for compatibility.
+
+SessionStart checks the local observation every time it runs. Approved or pending/unknown records add a line telling the model to disregard the startup notice. That line also appears on a normal approved start. A partial record supplies the current skipped events instead. Missing, incompatible or unreadable records add nothing. UserPromptSubmit, PreToolUse and PostToolUse can carry the correction when they win the recheck. Other events can invalidate an observation without delivering context. A running hook alone cannot establish that all hooks are approved.
+
+## What the model receives
+
+With Codex CLI 0.177.4 and a loopback provider, we initially skipped eight hooks, approved sets via `/hooks`, used `/new`, asked two arithmetic questions, ran `/compact`, asked again and resumed the same chat. The provider inspected message markers and returned scripted responses. No live model was used to verify TUI compaction.
+
+- With all hooks approved and no tool calls, the same MCP stayed alive. The first request after `/new` contained the cached warning followed by the correction. The next turn retained both. After compaction Codex supplied the warning again followed by fresh SessionStart context. Resume and fork retained past corrections and added another.
+- Calling `memory_status` can start a new MCP. A later tool result can report the latest blocked events even when the first request only had a cancellation while a check was pending.
+- With only the six hooks other than SessionStart and UserPromptSubmit approved, no hook ran before the first request. The old all-blocked instruction arrived alone. It can wrongly describe all saving as off. The subsequent status call reported only the two remaining blocked events. The first request is a known limitation.
+
+Check `/hooks` in the same Codex profile to verify current approval. A local observation cannot confirm successful capture or upload.
