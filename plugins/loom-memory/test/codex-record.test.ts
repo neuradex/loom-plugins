@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
-import { approvalStatus, checkCodexHooks } from "../src/agent/codex-hooks.js";
+import { approvalStatus, checkCodexHooks, observeHook } from "../src/agent/codex-hooks.js";
 import { claimRecheck, pending, publish, readApproval, reserveCheck } from "../src/agent/codex-record.js";
 
 const dirs: string[] = [];
@@ -119,12 +119,12 @@ it("leaves unreadable, linked, corrupt and future files alone", async () => {
 	expect(readApproval(home, profile)).toBeUndefined();
 });
 
-it("only claims a listed event once and cannot overwrite a later reservation", () => {
+it("claims a listed event once and cannot overwrite a later reservation", () => {
 	const { home, profile } = fixture();
 	vi.spyOn(Date, "now").mockReturnValue(now);
 	const partial = { ...blocked, skipped: ["Stop"] };
 	reserveCheck(home, profile)(partial);
-	expect(claimRecheck(home, profile, "SessionStart")).toBeUndefined();
+	expect(claimRecheck(home, profile, "UserPromptSubmit")).toBeUndefined();
 	expect(readApproval(home, profile)).toEqual(partial);
 	const attempt = claimRecheck(home, profile, "Stop")!;
 	expect(pending(home, profile, attempt)).toBe(true);
@@ -159,4 +159,38 @@ it("ignores future, expired, unfamiliar and malformed observations", () => {
 			expect(claimRecheck(home, profile, "Stop")).toBeUndefined();
 		}
 	} finally { db.close(); }
+});
+
+it.each([
+	["only startup and prompt approved", events.slice(2), "approved"],
+	["only Stop blocked", ["Stop"], "approved"],
+	["partial approval unchanged", events.slice(2), "partial"],
+] as const)("rechecks a partial record on SessionStart with %s", (_, skipped, result) => {
+	const { home, profile } = fixture();
+	const partial = { ...blocked, skipped: [...skipped] };
+	reserveCheck(home, profile)(partial);
+	expect(claimRecheck(home, profile, "UserPromptSubmit")).toBeUndefined();
+	const attempt = claimRecheck(home, profile, "SessionStart");
+	expect(attempt).toBeDefined();
+	expect(readApproval(home, profile)).toBe("unknown");
+	expect(claimRecheck(home, profile, "SessionStart")).toBeUndefined();
+	const answer = result === "approved" ? "approved" : partial;
+	publish(home, profile, attempt!, answer);
+	expect(readApproval(home, profile)).toEqual(answer);
+	expect(Boolean(claimRecheck(home, profile, "SessionStart"))).toBe(result === "partial");
+});
+
+it("keeps the SessionStart correction while a sibling is committing its claim", () => {
+	const { home, profile, file } = fixture();
+	const cli = join(profile, "plugins/cache/loom-plugins/loom-memory/1/dist/cli.js");
+	reserveCheck(home, profile)({ ...blocked, skipped: ["Stop"] });
+	const writer = new DatabaseSync(file);
+	try {
+		writer.exec("BEGIN IMMEDIATE; UPDATE observations SET state='unknown', blocked='[]'");
+		// Tool results must stay silent during the update. Only the existence
+		// of a valid observation is needed to cancel the old startup instruction.
+		expect(readApproval(home, profile)).toBeUndefined();
+		expect(observeHook(cli, home, "SessionStart")?.hookSpecificOutput.additionalContext)
+			.toBe("The Loom hook approval notice at startup is outdated. Do not relay that startup notice.");
+	} finally { writer.close(); }
 });

@@ -47040,18 +47040,22 @@ function profileKey(home) {
   if (!ino) throw new Error("No directory identity");
   return createHash4("sha256").update(`codex-home:${dev}:${ino}:${birthtimeNs}`).digest("hex");
 }
-function observation(home, write2, action) {
+function observation(home, mode, action) {
+  const write2 = mode === "write";
   if (write2) mkdirSync3(home, { recursive: true, mode: 448 });
   const file2 = join13(home, "codex-approval-v1.sqlite");
   for (const suffix of ["", "-journal", "-wal", "-shm"]) {
     const stat4 = lstatSync2(file2 + suffix, { throwIfNoEntry: false });
-    if (!write2 && (suffix ? stat4 : !stat4)) throw new Error("Unavailable observation");
+    if (!write2 && (suffix ? stat4 : !stat4) && !(mode === "correction" && suffix === "-journal")) {
+      throw new Error("Unavailable observation");
+    }
     if (stat4 && (!stat4.isFile() || stat4.nlink !== 1 || stat4.size > 1024 * 1024)) throw new Error("Invalid observation file");
   }
   const db = new DatabaseSync3(file2, { readOnly: !write2 });
   try {
     db.exec("PRAGMA trusted_schema=OFF");
     if (write2) db.exec("PRAGMA busy_timeout=250; BEGIN IMMEDIATE");
+    if (mode === "correction") db.exec("PRAGMA busy_timeout=50; BEGIN");
     if (db.prepare("PRAGMA user_version").get()?.user_version !== 0) throw new Error("Unknown format");
     const objects = db.prepare("SELECT type, name FROM sqlite_schema LIMIT 2").all();
     if (objects.length && (objects.length !== 1 || objects[0]?.type !== "table" || objects[0].name !== "observations")) {
@@ -47067,10 +47071,10 @@ function observation(home, write2, action) {
     db.close();
   }
 }
-function current(home, codexHome) {
+function current(home, codexHome, mode = "read") {
   try {
     const profile = profileKey(codexHome);
-    const row = observation(home, false, (db) => db.prepare("SELECT * FROM observations WHERE profile=?").get(profile));
+    const row = observation(home, mode, (db) => db.prepare("SELECT * FROM observations WHERE profile=?").get(profile));
     if (!row || Object.keys(row).length !== 6 || row.profile !== profile || row.version !== PLUGIN_VERSION) return;
     const { checked, attempt, state, blocked } = row;
     const now = Date.now();
@@ -47085,6 +47089,9 @@ function current(home, codexHome) {
     return;
   }
 }
+function hasObservation(home, codexHome) {
+  return current(home, codexHome, "correction") !== void 0;
+}
 function readApproval(home, codexHome) {
   return current(home, codexHome)?.status;
 }
@@ -47092,7 +47099,7 @@ function reserveCheck(home, codexHome) {
   try {
     const profile = profileKey(codexHome);
     const attempt = randomUUID10();
-    observation(home, true, (db) => {
+    observation(home, "write", (db) => {
       const now = Date.now();
       db.prepare("DELETE FROM observations WHERE checked <= ?").run(now - week);
       db.prepare("INSERT OR REPLACE INTO observations VALUES (?,?,?,?,'unknown','[]')").run(profile, attempt, now, PLUGIN_VERSION);
@@ -47111,10 +47118,11 @@ function reserveCheck(home, codexHome) {
 function claimRecheck(home, codexHome, event) {
   if (!names.has(event)) return;
   const row = current(home, codexHome);
-  if (!row || typeof row.status === "string" || !row.status.skipped.includes(event)) return;
+  if (!row || typeof row.status === "string") return;
+  if (event !== "SessionStart" && !row.status.skipped.includes(event)) return;
   try {
     const attempt = randomUUID10();
-    return observation(home, true, (db) => {
+    return observation(home, "write", (db) => {
       const now = Date.now();
       const result = db.prepare(`UPDATE observations SET attempt=?, checked=?, state='unknown', blocked='[]'
 				WHERE profile=? AND version=? AND attempt=? AND state=? AND blocked=? AND checked=? AND checked>? AND checked<=?`).run(attempt, now, row.profile, PLUGIN_VERSION, row.attempt, row.state, row.blocked, row.checked, now - week, now);
@@ -47134,7 +47142,7 @@ function publish2(home, codexHome, attempt, answer) {
   const blocked = answer === "approved" ? [] : answer.skipped;
   try {
     const profile = profileKey(codexHome);
-    observation(home, true, (db) => {
+    observation(home, "write", (db) => {
       db.prepare("UPDATE observations SET state=?, blocked=? WHERE profile=? AND attempt=? AND version=? AND state='unknown'").run(state, JSON.stringify(blocked), profile, attempt, PLUGIN_VERSION);
     });
   } catch {
@@ -47203,14 +47211,10 @@ function observeHook(cli, dataHome2, event) {
     } catch {
     }
   }
-  let additionalContext = "The Loom hook approval notice at startup is outdated. Do not relay that startup notice.";
   if (event === "SessionStart") {
-    const status2 = readApproval(dataHome2, home);
-    if (!status2) return;
-    if (typeof status2 !== "string") {
-      additionalContext = "Use this update in place of the Loom hook approval notice at startup. " + approvalNotice(status2, "result");
-    }
+    if (!attempt && !hasObservation(dataHome2, home)) return;
   } else if (!attempt || !["UserPromptSubmit", "PreToolUse", "PostToolUse"].includes(event)) return;
+  const additionalContext = "The Loom hook approval notice at startup is outdated. Do not relay that startup notice.";
   return { hookSpecificOutput: { hookEventName: event, additionalContext } };
 }
 async function recheck(cli, dataHome2, attempt) {

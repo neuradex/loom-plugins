@@ -19,18 +19,24 @@ function profileKey(home: string) {
 	return createHash("sha256").update(`codex-home:${dev}:${ino}:${birthtimeNs}`).digest("hex");
 }
 
-function observation<T>(home: string, write: boolean, action: (db: DatabaseSync) => T): T {
+function observation<T>(home: string, mode: "write" | "read" | "correction", action: (db: DatabaseSync) => T): T {
+	const write = mode === "write";
 	if (write) mkdirSync(home, { recursive: true, mode: 0o700 });
 	const file = join(home, "codex-approval-v1.sqlite");
 	for (const suffix of ["", "-journal", "-wal", "-shm"]) {
 		const stat = lstatSync(file + suffix, { throwIfNoEntry: false });
-		if (!write && (suffix ? stat : !stat)) throw new Error("Unavailable observation");
+		// A concurrent claim creates a rollback journal. Only a correction may
+		// use the last committed snapshot, never a tool warning or another claim.
+		if (!write && (suffix ? stat : !stat) && !(mode === "correction" && suffix === "-journal")) {
+			throw new Error("Unavailable observation");
+		}
 		if (stat && (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024)) throw new Error("Invalid observation file");
 	}
 	const db = new DatabaseSync(file, { readOnly: !write });
 	try {
 		db.exec("PRAGMA trusted_schema=OFF");
 		if (write) db.exec("PRAGMA busy_timeout=250; BEGIN IMMEDIATE");
+		if (mode === "correction") db.exec("PRAGMA busy_timeout=50; BEGIN");
 		if (db.prepare("PRAGMA user_version").get()?.user_version !== 0) throw new Error("Unknown format");
 		const objects = db.prepare("SELECT type, name FROM sqlite_schema LIMIT 2").all();
 		if (objects.length && (objects.length !== 1 || objects[0]?.type !== "table" || objects[0].name !== "observations")) {
@@ -45,10 +51,10 @@ function observation<T>(home: string, write: boolean, action: (db: DatabaseSync)
 	} finally { db.close(); }
 }
 
-function current(home: string, codexHome: string) {
+function current(home: string, codexHome: string, mode: "read" | "correction" = "read") {
 	try {
 		const profile = profileKey(codexHome);
-		const row = observation(home, false, db => db.prepare("SELECT * FROM observations WHERE profile=?").get(profile));
+		const row = observation(home, mode, db => db.prepare("SELECT * FROM observations WHERE profile=?").get(profile));
 		if (!row || Object.keys(row).length !== 6 || row.profile !== profile || row.version !== PLUGIN_VERSION) return;
 		const { checked, attempt, state, blocked } = row;
 		const now = Date.now();
@@ -64,6 +70,10 @@ function current(home: string, codexHome: string) {
 	} catch { return; }
 }
 
+export function hasObservation(home: string, codexHome: string): boolean {
+	return current(home, codexHome, "correction") !== undefined;
+}
+
 export function readApproval(home: string, codexHome: string): HookApproval | undefined {
 	return current(home, codexHome)?.status;
 }
@@ -74,7 +84,7 @@ export function reserveCheck(home: string, codexHome: string): (answer: HookAppr
 	try {
 		const profile = profileKey(codexHome);
 		const attempt = randomUUID();
-		observation(home, true, db => {
+		observation(home, "write", db => {
 			const now = Date.now();
 			db.prepare("DELETE FROM observations WHERE checked <= ?").run(now - week);
 			db.prepare("INSERT OR REPLACE INTO observations VALUES (?,?,?,?,'unknown','[]')")
@@ -89,15 +99,17 @@ export function reserveCheck(home: string, codexHome: string): (answer: HookAppr
 	} catch { return () => {}; }
 }
 
-/** Only a hook that disproves a specific observation can replace it. Compare
- * the validated row again in the UPDATE so a concurrent reservation wins. */
+/** SessionStart can follow a trust change even if it was already approved.
+ * Other events must contradict the blocked list. Compare the validated row
+ * again in the UPDATE so a concurrent reservation wins. */
 export function claimRecheck(home: string, codexHome: string, event: string): string | undefined {
 	if (!names.has(event)) return;
 	const row = current(home, codexHome);
-	if (!row || typeof row.status === "string" || !row.status.skipped.includes(event)) return;
+	if (!row || typeof row.status === "string") return;
+	if (event !== "SessionStart" && !row.status.skipped.includes(event)) return;
 	try {
 		const attempt = randomUUID();
-		return observation(home, true, db => {
+		return observation(home, "write", db => {
 			const now = Date.now();
 			const result = db.prepare(`UPDATE observations SET attempt=?, checked=?, state='unknown', blocked='[]'
 				WHERE profile=? AND version=? AND attempt=? AND state=? AND blocked=? AND checked=? AND checked>? AND checked<=?`)
@@ -118,7 +130,7 @@ export function publish(home: string, codexHome: string, attempt: string, answer
 	const blocked = answer === "approved" ? [] : answer.skipped;
 	try {
 		const profile = profileKey(codexHome);
-		observation(home, true, db => {
+		observation(home, "write", db => {
 			db.prepare("UPDATE observations SET state=?, blocked=? WHERE profile=? AND attempt=? AND version=? AND state='unknown'")
 				.run(state, JSON.stringify(blocked), profile, attempt, PLUGIN_VERSION);
 		});
