@@ -1,3 +1,4 @@
+import { approvalNotice, type HookApproval } from "../src/agent/codex-hooks.js";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
@@ -23,7 +24,7 @@ beforeAll(async () => {
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); vi.unstubAllEnvs(); });
 afterAll(() => rmSync(bundle, { recursive: true, force: true }));
 
-async function fixture(options: { codexHooks?: string; heartbeatMs?: number; capture?: boolean; idleMs?: number; requestTimeoutMs?: number } = {}) {
+async function fixture(options: { codexHooks?: HookApproval; heartbeatMs?: number; capture?: boolean; idleMs?: number; requestTimeoutMs?: number } = {}) {
 	const home = mkdtempSync(join(tmpdir(), "loom-supervised-home-"));
 	cleanup.push(() => rmSync(home, { recursive: true, force: true }));
 	let acceptUploads = false;
@@ -373,10 +374,33 @@ it("keeps worker lifetime consistent across random tool-call and idle waits", as
 	), { numRuns: 8 });
 }, 60_000);
 
-it("offers one Codex approval instruction at initialization and reports the snapshot on request", async () => {
-	for (const state of [undefined, "unknown", "approved", "Loom hooks need approval."]) {
+it("includes one recovery notice per affected result while keeping plain and approved clients quiet", async () => {
+	const partial = { skipped: ["UserPromptSubmit"] };
+	for (const state of [undefined, "unknown", "approved", partial] as const) {
 		const { client } = await fixture(state ? { codexHooks: state } : {});
-		expect(client.getInstructions()?.match(/Once per conversation/g) ?? []).toHaveLength(state?.startsWith("Loom") ? 1 : 0);
-		expect(value(await client.callTool({ name: "memory_status", arguments: {} })).codex_hook_approval_at_start).toBe(state);
+		const count = state === partial ? 1 : 0;
+		expect(client.getInstructions()?.match(/First reply only/g) ?? []).toHaveLength(count);
+		const status = await client.callTool({ name: "memory_status", arguments: {} });
+		expect(status.content).toHaveLength(1);
+		expect(value(status).codex_hook_approval_at_start).toBe(approvalNotice(state, "result") || state);
+		const errors = await Promise.all(["memory_search", "complete_connection"].map(name => client.callTool({ name, arguments: {} })));
+		for (const result of errors) {
+			expect(result.isError).toBe(true);
+			expect(result.content).toHaveLength(1 + count);
+			expect(JSON.stringify(result.content)).toMatch(/Invalid|Pass exactly one/);
+			expect(JSON.stringify(result.content).match(/\/hooks/g) ?? []).toHaveLength(count);
+		}
 	}
 }, 15000);
+
+it("keeps the supervisor recovery error and the notice when a worker times out", async () => {
+	const codexHooks = { skipped: ["Stop"] };
+	const f = await fixture({ capture: true, codexHooks });
+	holdCaptureLock(f.home, f.supervisor.workerPid!, f.config);
+	const failed = await f.client.callTool({ name: "memory_status", arguments: {} });
+	expect(failed.isError).toBe(true);
+	expect(failed.content).toEqual([
+		{ type: "text", text: expect.stringContaining("This operation was not replayed") },
+		{ type: "text", text: approvalNotice(codexHooks, "result") },
+	]);
+}, 10000);

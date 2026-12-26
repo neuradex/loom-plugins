@@ -16,9 +16,11 @@ const entry = z.object({ errors: z.array(z.unknown()).length(0), hooks: z.array(
 	pluginId: z.string().nullable(), sourcePath: z.string(),
 }).passthrough()) });
 
+export type HookApproval = "unknown" | "approved" | { skipped: string[] };
+
 /** Only report a complete snapshot of this installation. Never quote hook commands,
  * config values, paths or diagnostics in the model context. */
-export function approvalStatus(value: unknown, root: string): string {
+export function approvalStatus(value: unknown, root: string): HookApproval {
 	const parsed = entry.safeParse(value);
 	if (!parsed.success) return "unknown";
 	const own = parsed.data.hooks.filter(item => item.pluginId === "loom-memory@loom-plugins");
@@ -28,33 +30,43 @@ export function approvalStatus(value: unknown, root: string): string {
 	if (!rows.success || rows.data.length !== count || new Set(rows.data.map(row => row.eventName)).size !== count) return "unknown";
 	const blocked = rows.data.filter(row => row.trustStatus === "untrusted" || row.trustStatus === "modified");
 	if (!blocked.length) return "approved";
-	if (blocked.length === count) return "Loom session saving and automatic memory recall are off because Codex needs hook approval.";
-	const names = blocked.map(row => events[row.eventName]).sort().join(", ");
-	return "Codex needs approval for these skipped Loom hooks: " + names + ". " +
-		(blocked.some(row => row.eventName === "userPromptSubmit") ? "Automatic memory recall is off. " : "") +
-		"Loom skips saving at those events. Other hooks can still save the session.";
+	return { skipped: blocked.map(row => events[row.eventName]).sort() };
 }
 
-export function approvalNotice(status?: string): string {
-	if (!status || status === "unknown" || status === "approved") return "";
-	return "Once per conversation, briefly tell the user in your first reply, only if not already mentioned: " +
-		status + " Review and approve Loom hooks in /hooks in Codex CLI using the same profile, then start a new conversation. " +
-		"Do not repeat this notice in later replies. ";
+const steps = "In Codex CLI (same profile), review and approve Loom hooks in /hooks. Start a new chat.";
+
+/** Codex can defer the tools and show only the first 250 characters of line one.
+ * Keep that line independent of the number of skipped events. Tool results can
+ * give the full list, including when the first reply missed the notice. */
+export function approvalNotice(status?: HookApproval, target: "startup" | "result" = "startup"): string {
+	if (!status || typeof status === "string") return "";
+	const { skipped } = status;
+	const all = skipped.length === Object.keys(events).length;
+	const recall = skipped.includes("UserPromptSubmit") ? " Auto-recall is off." : "";
+	if (target === "startup") {
+		const impact = all ? "Loom session saving and auto-recall are off pending hook approval."
+			: "Unapproved hooks skip saving. Other hooks can save." + recall;
+		return "Loom memory search. First reply only, say in the user's language: “" + impact + " " + steps + "”\n";
+	}
+	const impact = all ? "Loom session saving and automatic memory recall are off because Codex needs hook approval."
+		: "Loom skips saving at " + skipped.join(", ") + " pending hook approval. Other hooks can still save the session." + recall;
+	return "If not already told in this conversation, tell the user now in their language, including every step: “" +
+		impact + " " + steps + "”";
 }
 
 /** Codex filters the MCP environment, including CODEX_HOME. Recover it only
  * from the marketplace cache layout. Ask Codex itself to evaluate both hashes.
  * No threads, config reads via RPC, trust edits or model requests. */
-export async function checkCodexHooks(cli: string): Promise<string> {
+export async function checkCodexHooks(cli: string): Promise<HookApproval> {
 	const root = dirname(dirname(cli));
 	const home = resolvePath(root, "../../../../..");
 	if (dirname(root) !== join(home, "plugins/cache/loom-plugins/loom-memory")) return "unknown";
-	return new Promise<string>(resolveStatus => {
+	return new Promise<HookApproval>(resolveStatus => {
 		const child = spawn("codex", ["app-server"], {
 			cwd: home, env: { ...process.env, CODEX_HOME: home, RUST_LOG: "off" }, stdio: ["pipe", "pipe", "ignore"],
 		});
 		const timer = setTimeout(finish, 2000);
-		function finish(status = "unknown") {
+		function finish(status: HookApproval = "unknown") {
 			clearTimeout(timer);
 			resolveStatus(status);
 			child.kill();
@@ -74,5 +86,5 @@ export async function checkCodexHooks(cli: string): Promise<string> {
 			} catch { finish(); }
 		});
 		send(1, "initialize", { clientInfo: { name: "loom-memory", version: "1" }, capabilities: { experimentalApi: true } });
-	}).catch(() => "unknown");
+	}).catch(() => "unknown" as const);
 }

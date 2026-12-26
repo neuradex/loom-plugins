@@ -47048,13 +47048,20 @@ function approvalStatus(value2, root) {
   if (!rows.success || rows.data.length !== count || new Set(rows.data.map((row) => row.eventName)).size !== count) return "unknown";
   const blocked = rows.data.filter((row) => row.trustStatus === "untrusted" || row.trustStatus === "modified");
   if (!blocked.length) return "approved";
-  if (blocked.length === count) return "Loom session saving and automatic memory recall are off because Codex needs hook approval.";
-  const names = blocked.map((row) => events[row.eventName]).sort().join(", ");
-  return "Codex needs approval for these skipped Loom hooks: " + names + ". " + (blocked.some((row) => row.eventName === "userPromptSubmit") ? "Automatic memory recall is off. " : "") + "Loom skips saving at those events. Other hooks can still save the session.";
+  return { skipped: blocked.map((row) => events[row.eventName]).sort() };
 }
-function approvalNotice(status2) {
-  if (!status2 || status2 === "unknown" || status2 === "approved") return "";
-  return "Once per conversation, briefly tell the user in your first reply, only if not already mentioned: " + status2 + " Review and approve Loom hooks in /hooks in Codex CLI using the same profile, then start a new conversation. Do not repeat this notice in later replies. ";
+var steps = "In Codex CLI (same profile), review and approve Loom hooks in /hooks. Start a new chat.";
+function approvalNotice(status2, target = "startup") {
+  if (!status2 || typeof status2 === "string") return "";
+  const { skipped } = status2;
+  const all = skipped.length === Object.keys(events).length;
+  const recall = skipped.includes("UserPromptSubmit") ? " Auto-recall is off." : "";
+  if (target === "startup") {
+    const impact2 = all ? "Loom session saving and auto-recall are off pending hook approval." : "Unapproved hooks skip saving. Other hooks can save." + recall;
+    return "Loom memory search. First reply only, say in the user's language: \u201C" + impact2 + " " + steps + "\u201D\n";
+  }
+  const impact = all ? "Loom session saving and automatic memory recall are off because Codex needs hook approval." : "Loom skips saving at " + skipped.join(", ") + " pending hook approval. Other hooks can still save the session." + recall;
+  return "If not already told in this conversation, tell the user now in their language, including every step: \u201C" + impact + " " + steps + "\u201D";
 }
 async function checkCodexHooks(cli) {
   const root = dirname4(dirname4(cli));
@@ -47355,19 +47362,24 @@ function createSupervisedServer(workerPath, options = {}) {
       throw new McpError(ErrorCode.InternalError, RECOVERY_MESSAGE);
     }
   });
+  const notice = approvalNotice(options.codexHooks, "result");
   server.setRequestHandler(CallToolRequestSchema, async (message2, extra) => {
-    try {
-      const result = await request2((client) => client.callTool(message2.params, void 0, { timeout, maxTotalTimeout: timeout, signal: extra.signal }));
-      if (message2.params.name === "memory_status" && options.codexHooks && !result.isError) {
-        const item = Array.isArray(result.content) && result.content[0];
-        if (item?.type === "text") {
-          item.text = JSON.stringify({ ...JSON.parse(item.text), codex_hook_approval_at_start: options.codexHooks });
+    const result = await request2((client) => client.callTool(message2.params, void 0, { timeout, maxTotalTimeout: timeout, signal: extra.signal })).catch(() => ({ isError: true, content: [{ type: "text", text: RECOVERY_MESSAGE }] }));
+    if (message2.params.name === "memory_status" && options.codexHooks && !result.isError) {
+      const item = Array.isArray(result.content) && result.content[0];
+      if (item?.type === "text") {
+        try {
+          const data = JSON.parse(item.text);
+          if (data && typeof data === "object" && !Array.isArray(data)) {
+            item.text = JSON.stringify({ ...data, codex_hook_approval_at_start: notice || options.codexHooks });
+            return result;
+          }
+        } catch {
         }
       }
-      return result;
-    } catch {
-      return { isError: true, content: [{ type: "text", text: RECOVERY_MESSAGE }] };
     }
+    if (notice && Array.isArray(result.content)) result.content.push({ type: "text", text: notice });
+    return result;
   });
   const timer = setInterval(() => {
     if (checking || closed) return;

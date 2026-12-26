@@ -35,6 +35,8 @@ Start a new session, then [sign in](#sign-in).
 2. **Approve the hooks.** In Codex CLI, choose **Review hooks** at startup or open `/hooks`. Review the Loom commands and trust the ones you accept. If your app has no `/hooks`, open Codex CLI on the same machine with the same Codex profile. If you skip all the hooks, automatic saving and recall stay off even when manual searches work.
 3. Start a new conversation and [sign in](#sign-in).
 
+Codex may miss the reminder or repeat it. Check `/hooks` even if you see no warning. If only some hooks are approved, they can still save sessions. Automatic recall needs `UserPromptSubmit`.
+
 ### Grok
 
 Grok loads the plugins that are enabled in Claude Code, so installing there is enough. `grok inspect` should list `loom-memory`. Without Claude Code, [add the hooks by hand](docs/HOSTS.md#grok-without-claude-code).

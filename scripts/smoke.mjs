@@ -124,17 +124,21 @@ async function checkTools(call, child, codex) {
   assert.equal(status.queue.events, 0);
   const message = 'Loom session saving and automatic memory recall are off because Codex needs hook approval.';
   if (!codex) {
-    assert.doesNotMatch(init.instructions, /Once per conversation|hook approval|\/hooks/);
+    assert.doesNotMatch(init.instructions, /First reply only|hook approval|\/hooks/);
     assert(!Object.hasOwn(status, 'codex_hook_approval_at_start'));
     return;
   }
-  assert.match(init.instructions, /Once per conversation.*hook approval.*\/hooks/);
-  assert(init.instructions.includes(message));
-  assert.equal(status.codex_hook_approval_at_start, message);
+  const notice = status.codex_hook_approval_at_start;
+  assert.match(init.instructions, /^Loom memory search.*First reply only.*hook approval.*\/hooks.*new chat/);
+  assert.equal(result.content.length, 1);
+  assert.match(notice, /If not already told in this conversation/);
+  assert(notice.includes(message));
+  assert.match(notice, /same profile.*approve Loom hooks in \/hooks.*new chat/);
   let id = 3;
   const tool = async (name, args, failed = false) => {
     const answer = await call(++id, 'tools/call', {name, arguments:{cwd:home, ...args}});
     assert.equal(Boolean(answer.isError), failed, name);
+    assert.deepEqual(answer.content.slice(1), [{type:'text', text:notice}], name);
     return JSON.parse(answer.content[0].text);
   };
   const dates = {since:'2026-01-01', until:'2026-01-01'};
