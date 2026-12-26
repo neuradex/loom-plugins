@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { statSync, realpathSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
@@ -69,7 +69,7 @@ function configuredHome(cli: string): string | undefined {
 	const home = marketplaceHome(cli);
 	if (!home) return;
 	try {
-		if (lstatSync(join(home, "config.toml")).isFile()) return home;
+		if (statSync(join(home, "config.toml")).isFile()) return home;
 	} catch { /* A missing or inaccessible configuration gives no evidence of a home. */ }
 }
 

@@ -212,7 +212,7 @@ it("recognizes a linked plugins directory whose target has a different name", ()
 	expect(observeHook(cli, home, "SessionStart")).toBeUndefined();
 });
 
-const invalidConfigs = ["missing", "directory", "link"];
+const invalidConfigs = ["missing", "directory", "broken link"];
 if (process.getuid?.() !== 0 && process.platform !== "win32") invalidConfigs.push("inaccessible");
 
 it.each(invalidConfigs)("skips a %s configuration without losing the startup correction", async kind => {
@@ -222,23 +222,35 @@ it.each(invalidConfigs)("skips a %s configuration without losing the startup cor
 	mkdirSync(plugin, { recursive: true });
 	vi.stubEnv("PLUGIN_ROOT", plugin);
 	vi.stubEnv("PATH", root);
+	const marker = join(root, "ran");
+	writeFileSync(join(root, "codex"), `#!${process.execPath}
+require("node:fs").writeFileSync(${JSON.stringify(marker)}, "probe");`, { mode: 0o700 });
 	const config = join(profile, "config.toml");
 	if (kind === "directory") mkdirSync(config);
-	if (kind === "link") {
-		writeFileSync(join(root, "other"), "");
-		symlinkSync(join(root, "other"), config);
-	}
-	if (kind === "inaccessible") {
-		writeFileSync(config, "");
-		chmodSync(profile, 0o000);
-	}
+	if (kind === "broken link") symlinkSync(join(root, "missing"), config);
+	if (kind === "inaccessible") writeFileSync(config, "");
+	if (kind === "inaccessible") chmodSync(profile, 0o000);
 	try {
 		expect(await checkCodexHooks(cli, home)).toBe("unknown");
 		expect(existsSync(file)).toBe(false);
+	} finally { chmodSync(profile, 0o700); }
+	reserveCheck(home, profile)(blocked);
+	if (kind === "inaccessible") chmodSync(profile, 0o000);
+	try {
+		expect(await checkCodexHooks(cli, home)).toBe("unknown");
+		expect(currentApproval(cli, home)).toBe("unknown");
+		expect(observeHook(cli, home, "UserPromptSubmit")).toBeUndefined();
 		if (kind !== "inaccessible") {
 			expect(observeHook(cli, home, "SessionStart")?.hookSpecificOutput.additionalContext).toContain("outdated");
 		}
 	} finally { chmodSync(profile, 0o700); }
+	expect(readApproval(home, profile)).toEqual(blocked);
+	const pendingId = claimRecheck(home, profile, "SessionStart")!;
+	if (kind === "inaccessible") chmodSync(profile, 0o000);
+	try { await recheck(cli, home, pendingId); }
+	finally { chmodSync(profile, 0o700); }
+	expect(pending(home, profile, pendingId)).toBe(true);
+	expect(existsSync(marker)).toBe(false);
 });
 
 it("skips stale observations and detached probes until the configuration returns", async () => {

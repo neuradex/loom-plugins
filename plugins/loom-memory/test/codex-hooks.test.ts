@@ -1,9 +1,9 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { approvalNotice, approvalStatus, checkCodexHooks } from "../src/agent/codex-hooks.js";
+import { approvalNotice, approvalStatus, checkCodexHooks, currentApproval } from "../src/agent/codex-hooks.js";
 
 const names = ["sessionStart", "userPromptSubmit", "stop", "sessionEnd", "preToolUse", "postToolUse", "preCompact", "subagentStop"];
 const root = join(tmpdir(), "installation");
@@ -80,10 +80,13 @@ it("bounds failed probes and isolates concurrent cache roots", async () => {
 		vi.stubEnv("PATH", dir);
 		expect(await checkCodexHooks("manual")).toBe("unknown");
 		expect(await checkCodexHooks(cli("missing"))).toBe("unknown");
-		for (const id of ["a", "b", "slow"]) {
+		for (const id of ["a", "slow"]) {
 			mkdirSync(join(dir, id));
 			writeFileSync(join(dir, id, "config.toml"), "", { mode: 0o000 });
 		}
+		mkdirSync(join(dir, "b"));
+		symlinkSync(join(dir, "a", "config.toml"), join(dir, "b", "config.toml"));
+		const data = join(dir, "data");
 		writeFileSync(bin, "denied");
 		expect(await checkCodexHooks(cli("a"))).toBe("unknown");
 		rmSync(bin);
@@ -100,9 +103,10 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
 	if (method === "initialize") console.log(JSON.stringify({id,result:{}}));
 	else if (method === "hooks/list") console.log(JSON.stringify({id,result:{data:[{hooks:rows,errors:[]}]}}));
 });`, { mode: 0o700 });
-		const [a, b, slow] = await Promise.all(["a", "b", "slow"].map(id => checkCodexHooks(cli(id))));
+		const [a, b, slow] = await Promise.all(["a", "b", "slow"].map(id => checkCodexHooks(cli(id), data)));
 		expect(a).toBe("approved");
 		expect(approvalNotice(b)).toContain("session saving");
+		expect(currentApproval(cli("b"), data)).toEqual(b);
 		expect(slow).toBe("unknown");
 	} finally { vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); }
 });
