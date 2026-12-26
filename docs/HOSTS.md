@@ -18,7 +18,7 @@ Use a permanent checkout of this repository.
 
 1. Run `node scripts/codex-config.mjs`. It prints configuration with your checkout's path and changes nothing.
 2. Merge the output into your Codex `config.toml`. Keep your existing MCP servers and hooks.
-3. Restart Codex CLI with the same profile. Choose **Review hooks** at startup, check and approve the Loom commands, then start a new conversation. After an update, a running chat’s `/hooks` can incorrectly show **Trusted**. If no startup review appears after restarting, no hooks need approval.
+3. Restart Codex CLI with the same profile. Choose **Review hooks** at startup, check and approve the Loom commands, then start a new conversation. After an update, a running chat’s `/hooks` can incorrectly show **Trusted**. In our tests with Codex CLI 0.177.4, no startup prompt appeared when all hooks were approved. If you see no prompt, check hook approval in the Loom panel or with `memory_status`.
 
 To update, run `git pull --ff-only` and start a new conversation. If you move the checkout, generate the configuration again. [`codex-config.example.toml`](../plugins/loom-memory/codex-config.example.toml) shows the same settings with placeholder paths. They let the agent report which memories it used without asking you; other tools keep their normal approval.
 
