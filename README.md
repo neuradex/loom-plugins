@@ -25,12 +25,15 @@ Start a new session, then [sign in](#sign-in).
 
 ### Codex
 
-```sh
-codex plugin marketplace add neuradex/loom-plugins
-codex plugin add loom-memory@loom-plugins
-```
+1. Install the plugin. If you can't use the marketplace, [configure it by hand](docs/HOSTS.md#codex-without-the-marketplace).
 
-Start a new conversation. Codex skips a plugin's hooks until you trust them, so review them with `/hooks`, then [sign in](#sign-in). If you can't use the marketplace, [configure it by hand](docs/HOSTS.md#codex-without-the-marketplace).
+   ```sh
+   codex plugin marketplace add neuradex/loom-plugins
+   codex plugin add loom-memory@loom-plugins
+   ```
+
+2. **Approve the hooks.** In Codex CLI, choose **Review hooks** at startup or open `/hooks`. Review the Loom commands and trust the ones you accept. If your app has no `/hooks`, open Codex CLI on the same machine with the same Codex profile. If you skip all the hooks, automatic saving and recall stay off even when manual searches work.
+3. Start a new conversation and [sign in](#sign-in).
 
 ### Grok
 
@@ -102,7 +105,7 @@ More detail is in [Privacy and sign-in](docs/PRIVACY.md).
 | **Claude Code** | `claude plugin marketplace update loom-plugins`<br>`claude plugin update loom-memory@loom-plugins` | `claude plugin uninstall loom-memory@loom-plugins` |
 | **Codex** | `codex plugin marketplace upgrade loom-plugins` | `codex plugin remove loom-memory@loom-plugins` |
 
-Then start a new session. In Codex, check `/hooks` again, because changed hooks need your trust. The remove command leaves a [manual Codex setup](docs/HOSTS.md#codex-without-the-marketplace) in place, and it keeps recording. Grok follows Claude Code. See the [changelog](CHANGELOG.md) for what changed.
+After updating the plugin in Codex, check the startup prompt or `/hooks` again. Changes to the plugin can require fresh approval even if the hook commands stayed the same. Then start a new session. The remove command leaves a [manual Codex setup](docs/HOSTS.md#codex-without-the-marketplace) in place, and it keeps recording. Grok follows Claude Code. See the [changelog](CHANGELOG.md) for what changed.
 
 Removing the plugin doesn't delete memories already in Loom or the files in `~/.loom/agent-memory/`.
 

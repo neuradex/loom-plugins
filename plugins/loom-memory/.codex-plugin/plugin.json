@@ -27,7 +27,8 @@
       "command": "node",
       "args": [
         "dist/cli.js",
-        "mcp"
+        "mcp",
+        "--codex"
       ],
       "cwd": "."
     }

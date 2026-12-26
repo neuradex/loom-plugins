@@ -13,6 +13,7 @@ import { ALREADY_CONNECTED, CODE_TTL_TEXT, detachedListener, directLoginLink, fi
 import { currentEnrollment } from "./auth.js";
 import { Routing } from "./routing.js";
 import { createSupervisedServer } from "./supervisor.js";
+import { checkCodexHooks } from "./codex-hooks.js";
 
 process.umask(0o077);
 const CLI_PATH = fileURLToPath(import.meta.url);
@@ -93,7 +94,8 @@ async function main(): Promise<void> {
 		console.log("Usage: node cli.js configure < config.json | login | mcp | hook | flush | status"); return;
 	}
 	if (command === "mcp") {
-		const supervisor = createSupervisedServer(CLI_PATH);
+		const supervisor = createSupervisedServer(CLI_PATH, process.argv[3] === "--codex"
+			? { codexHooks: await checkCodexHooks(CLI_PATH) } : {});
 		const shutdown = () => { void supervisor.close().finally(() => process.exit(0)); };
 		// The SDK's stdio transport does not close itself on stdin EOF. Without
 		// this, the heartbeat keeps an orphaned supervisor and worker alive.

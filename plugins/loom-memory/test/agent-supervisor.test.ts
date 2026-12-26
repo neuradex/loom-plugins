@@ -23,7 +23,7 @@ beforeAll(async () => {
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); vi.unstubAllEnvs(); });
 afterAll(() => rmSync(bundle, { recursive: true, force: true }));
 
-async function fixture(options: { heartbeatMs?: number; capture?: boolean; idleMs?: number; requestTimeoutMs?: number } = {}) {
+async function fixture(options: { codexHooks?: string; heartbeatMs?: number; capture?: boolean; idleMs?: number; requestTimeoutMs?: number } = {}) {
 	const home = mkdtempSync(join(tmpdir(), "loom-supervised-home-"));
 	cleanup.push(() => rmSync(home, { recursive: true, force: true }));
 	let acceptUploads = false;
@@ -51,6 +51,7 @@ async function fixture(options: { heartbeatMs?: number; capture?: boolean; idleM
 	const key = store.batch()[0]!.id; store.close();
 	vi.stubEnv("LOOM_MEMORY_HOME", home);
 	const supervisor = createSupervisedServer(join(bundle, "dist/cli.js"), {
+		...(options.codexHooks ? { codexHooks: options.codexHooks } : {}),
 		requestTimeoutMs: options.requestTimeoutMs ?? 2000, healthTimeoutMs: 500, heartbeatMs: options.heartbeatMs ?? 60_000,
 		...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
 	});
@@ -371,3 +372,11 @@ it("keeps worker lifetime consistent across random tool-call and idle waits", as
 		},
 	), { numRuns: 8 });
 }, 60_000);
+
+it("offers one Codex approval instruction at initialization and reports the snapshot on request", async () => {
+	for (const state of [undefined, "unknown", "approved", "Loom hooks need approval."]) {
+		const { client } = await fixture(state ? { codexHooks: state } : {});
+		expect(client.getInstructions()?.match(/Once per conversation/g) ?? []).toHaveLength(state?.startsWith("Loom") ? 1 : 0);
+		expect(value(await client.callTool({ name: "memory_status", arguments: {} })).codex_hook_approval_at_start).toBe(state);
+	}
+}, 15000);

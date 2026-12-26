@@ -9,6 +9,7 @@ import { dataHome } from "./config.js";
 import { SERVER_INSTRUCTIONS } from "./hooks.js";
 import { FLUSH_META, HEARTBEAT_META } from "./server.js";
 import { PLUGIN_VERSION } from "./version.js";
+import { approvalNotice } from "./codex-hooks.js";
 
 const RECOVERY_MESSAGE = "The Loom worker stopped responding. Its connection is being recovered; saved experience is retained. This operation was not replayed. Before retrying a write, check whether it completed.";
 
@@ -65,6 +66,7 @@ interface Worker {
 	stopping?: Promise<void>;
 }
 interface Options {
+	codexHooks?: string;
 	requestTimeoutMs?: number;
 	healthTimeoutMs?: number;
 	heartbeatMs?: number;
@@ -83,7 +85,7 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 	const healthTimeout = options.healthTimeoutMs ?? 15_000;
 	const idleMs = options.idleMs ?? WORKER_IDLE_MS;
 	const server = new Server({ name: "loom-memory", version: PLUGIN_VERSION }, {
-		capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS,
+		capabilities: { tools: {} }, instructions: approvalNotice(options.codexHooks) + SERVER_INSTRUCTIONS,
 	});
 	let worker: Worker | undefined;
 	let starting: Promise<Worker> | undefined;
@@ -253,7 +255,16 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 		catch { throw new McpError(ErrorCode.InternalError, RECOVERY_MESSAGE); }
 	});
 	server.setRequestHandler(CallToolRequestSchema, async (message, extra) => {
-		try { return await request(client => client.callTool(message.params, undefined, { timeout, maxTotalTimeout: timeout, signal: extra.signal })); }
+		try {
+			const result = await request(client => client.callTool(message.params, undefined, { timeout, maxTotalTimeout: timeout, signal: extra.signal }));
+			if (message.params.name === "memory_status" && options.codexHooks && !result.isError) {
+				const item = Array.isArray(result.content) && result.content[0];
+				if (item?.type === "text") {
+					item.text = JSON.stringify({ ...JSON.parse(item.text), codex_hook_approval_at_start: options.codexHooks });
+				}
+			}
+			return result;
+		}
 		catch { return { isError: true, content: [{ type: "text", text: RECOVERY_MESSAGE }] }; }
 	});
 	const timer = setInterval(() => {

@@ -20,7 +20,7 @@ assert.equal(mcp.mcpServers.loom.type, 'http');
 assert.equal(mcp.mcpServers['loom-memory'].args[0], '${CLAUDE_PLUGIN_ROOT}/dist/cli.js');
 assert.deepEqual(codex.mcpServers.loom, mcp.mcpServers.loom);
 assert.equal(codex.mcpServers['loom-memory'].cwd, '.');
-assert.deepEqual(codex.mcpServers['loom-memory'].args, ['dist/cli.js', 'mcp']);
+assert.deepEqual(codex.mcpServers['loom-memory'].args, ['dist/cli.js', 'mcp', '--codex']);
 assert.equal((await json(`${base}/hooks/hooks.json`)).hooks.SessionEnd[0].hooks[0].timeout, 3);
 for (const file of ['dist/cli.js','THIRD_PARTY_NOTICES.txt','skills/loom-memory/SKILL.md']) assert((await stat(`${base}/${file}`)).size > 0);
 for (const file of ['graph.md', 'switch.md', 'create.md', 'board.md']) {
