@@ -4,7 +4,7 @@
 
 The Codex marketplace launch (`mcp --codex`) asks a short-lived Codex app-server for `hooks/list`. Loom never grants trust. The probe opens no chat. Codex itself can update local state and try to sync its marketplace. A different Codex binary on PATH can give a different answer.
 
-The marketplace launcher infers the Codex home from the resolved plugin cache path. Before looking up, reserving or rechecking approval, Loom checks only that `config.toml` is a regular file in that directory. It does not open the file or follow a link at that filename. If the check fails, Loom skips the probe and leaves existing observations untouched. The panel can still show a previous observation until it expires. The SessionStart correction is independent of this check.
+The marketplace launcher infers the Codex home from the resolved plugin cache path. Before looking up, reserving or rechecking approval, Loom checks only that `config.toml` is a regular file in that directory. It follows symbolic links at that filename and checks only the target’s metadata without opening the file. If the check fails, Loom skips the probe and leaves existing observations untouched. The panel can still show a previous observation until it expires. The SessionStart correction is independent of this check.
 
 Linking the entire Codex home preserves the layout. Linking only `plugins` can point the probe at the target's parent instead. If that directory is another configured Codex home with no Loom installation, the result is unknown. If **both homes have Loom**, the notice can report the other home's approval. The file check cannot distinguish the two installations.
 

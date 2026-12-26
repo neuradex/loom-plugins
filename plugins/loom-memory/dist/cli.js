@@ -47014,7 +47014,7 @@ var StdioClientTransport = class {
 };
 
 // plugins/loom-memory/src/agent/codex-hooks.ts
-import { lstatSync as lstatSync3, realpathSync as realpathSync2 } from "node:fs";
+import { statSync as statSync8, realpathSync as realpathSync2 } from "node:fs";
 import { spawn as spawn4 } from "node:child_process";
 import { dirname as dirname4, join as join14, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
@@ -47192,7 +47192,7 @@ function configuredHome(cli) {
   const home = marketplaceHome(cli);
   if (!home) return;
   try {
-    if (lstatSync3(join14(home, "config.toml")).isFile()) return home;
+    if (statSync8(join14(home, "config.toml")).isFile()) return home;
   } catch {
   }
 }
