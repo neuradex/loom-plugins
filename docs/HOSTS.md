@@ -18,9 +18,9 @@ Use a permanent checkout of this repository.
 
 1. Run `node scripts/codex-config.mjs`. It prints configuration with your checkout's path and changes nothing.
 2. Merge the output into your Codex `config.toml`. Keep your existing MCP servers and hooks.
-3. Trust the hooks with `/hooks` and start a new conversation.
+3. Restart Codex CLI with the same profile. Choose **Review hooks** at startup, review the Loom entries and approve the ones you accept. Start a new conversation.
 
-To update, run `git pull --ff-only` and start a new conversation. If you move the checkout, generate the configuration again. [`codex-config.example.toml`](../plugins/loom-memory/codex-config.example.toml) shows the same settings with placeholder paths. They let the agent report which memories it used without asking you; other tools keep their normal approval.
+To update, run `git pull --ff-only` and repeat step 3. After an update, `/hooks` in an open chat can incorrectly show **Trusted**. If no startup review prompt appears, nothing needs approval. If you move the checkout, generate the configuration again. [`codex-config.example.toml`](../plugins/loom-memory/codex-config.example.toml) shows the same settings with placeholder paths. They let the agent report which memories it used without asking you; other tools keep their normal approval.
 
 This setup registers four hooks: session start, prompt, stop and session end. The marketplace installation registers all of them.
 

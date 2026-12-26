@@ -25,12 +25,17 @@ Start a new session, then [sign in](#sign-in).
 
 ### Codex
 
-```sh
-codex plugin marketplace add neuradex/loom-plugins
-codex plugin add loom-memory@loom-plugins
-```
+1. Install the plugin. If you can't use the marketplace, [configure it by hand](docs/HOSTS.md#codex-without-the-marketplace).
 
-Start a new conversation. Codex skips a plugin's hooks until you trust them, so review them with `/hooks`, then [sign in](#sign-in). If you can't use the marketplace, [configure it by hand](docs/HOSTS.md#codex-without-the-marketplace).
+   ```sh
+   codex plugin marketplace add neuradex/loom-plugins
+   codex plugin add loom-memory@loom-plugins
+   ```
+
+2. **Approve the hooks.** Restart Codex CLI on the same machine with the same Codex profile. Choose **Review hooks** at startup, review the Loom commands and approve the ones you accept. If you skip all the hooks, automatic saving and recall stay off even when manual searches work.
+3. Start a new conversation and [sign in](#sign-in).
+
+Codex may miss the reminder or repeat it. If you skipped the startup prompt, restart Codex CLI to see it again. After an update, `/hooks` in an open chat can incorrectly show **Trusted**. Approved hooks can still save sessions even if others are pending. Automatic recall needs `UserPromptSubmit`.
 
 ### Grok
 
@@ -102,7 +107,7 @@ More detail is in [Privacy and sign-in](docs/PRIVACY.md).
 | **Claude Code** | `claude plugin marketplace update loom-plugins`<br>`claude plugin update loom-memory@loom-plugins` | `claude plugin uninstall loom-memory@loom-plugins` |
 | **Codex** | `codex plugin marketplace upgrade loom-plugins` | `codex plugin remove loom-memory@loom-plugins` |
 
-Then start a new session. In Codex, check `/hooks` again, because changed hooks need your trust. The remove command leaves a [manual Codex setup](docs/HOSTS.md#codex-without-the-marketplace) in place, and it keeps recording. Grok follows Claude Code. See the [changelog](CHANGELOG.md) for what changed.
+After updating the plugin, restart Codex CLI with the same profile. Even unchanged hook commands may need fresh approval. Choose **Review hooks** at startup and approve the Loom entries you accept. If no review prompt appears, nothing needs approval. Start a new chat. The remove command leaves a [manual Codex setup](docs/HOSTS.md#codex-without-the-marketplace) in place, and it keeps recording. Grok follows Claude Code. See the [changelog](CHANGELOG.md) for what changed.
 
 Removing the plugin doesn't delete memories already in Loom or the files in `~/.loom/agent-memory/`.
 
@@ -110,7 +115,7 @@ Removing the plugin doesn't delete memories already in Loom or the files in `~/.
 
 | Problem | What to do |
 |---|---|
-| Nothing appears at session start | Check `node --version`, check `/hooks` in Codex, then ask the agent for its Loom memory status. |
+| Nothing appears at session start | Check `node --version`. In Codex, restart the CLI with the same profile and choose **Review hooks** at startup if prompted. Then ask the agent for its Loom memory status in a new chat. |
 | The login page refuses the link | Paste the link into the address bar yourself. Links expire, so ask for a new one if it is old. |
 | Claude Code says the `loom` server needs authentication | Capture and recall work without it. It is a separate, optional connection for direct search, and you can authenticate it in `/mcp`. |
 | `Loom recall timed out` | That prompt got no memories. Recording is not affected. |

@@ -4,6 +4,10 @@ What changed for users of the `loom-memory` plugin, newest first. To update, see
 
 Dates are when the version reached `main`. Versions up to 0.3.1 also have [GitHub releases](https://github.com/neuradex/loom-plugins/releases). A change that was merged without a new version number is listed under the next version.
 
+## Unreleased
+
+- The Codex marketplace plugin now asks the agent to flag skipped Loom hooks once per conversation and explain how to approve them, including after updates.
+
 ## 0.7.0 (2026-12-24)
 
 - Find stored meetings and past conversations by date, title, topic or attendee, then read a session in order.

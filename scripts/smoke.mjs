@@ -1,14 +1,19 @@
 // Exercise an installed, standalone bundle without repository dependencies or credentials.
 import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
-import { cp, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, symlink, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 const sourcePlugin = resolve(process.argv[2] ?? 'plugins/loom-memory');
 const home = await mkdtemp(join(tmpdir(), 'loom-installed-smoke-'));
-const plugin = join(home, 'installed plugin with spaces');
+const codexHome = join(home, 'profile with spaces');
+const manifest = JSON.parse(await readFile(join(sourcePlugin,'.codex-plugin/plugin.json'),'utf8'));
+const plugin = join(codexHome, 'plugins/cache/loom-plugins/loom-memory', manifest.version);
+const probes = join(home, 'probes');
 const requests = [];
 const service = createServer(async (req, res) => {
   const chunks = [];
@@ -41,18 +46,52 @@ const service = createServer(async (req, res) => {
   res.statusCode = 404;
   return reply({});
 });
-let child;
 try {
   await new Promise((resolve,reject) => service.once('error',reject).listen(0,'127.0.0.1',resolve));
   await writeFile(join(home,'.loom.yml'),'graph: acme/smoke\n');
   await cp(sourcePlugin, plugin, {recursive:true});
+  await writeFile(join(codexHome, 'config.toml'), '');
   await writeFile(join(home, 'config.json'), JSON.stringify({token:'synthetic-smoke-token',url:`http://127.0.0.1:${service.address().port}`,capture:false,recall:false}), {mode:0o600});
-  // Exercise the actual native Codex manifest. Codex resolves relative cwd
-  // against the installed plugin, but does not expand Claude variables in args.
-  const manifest = JSON.parse(await readFile(join(plugin,'.codex-plugin/plugin.json'),'utf8'));
-  const config = manifest.mcpServers['loom-memory'];
-  child = spawn(config.command === 'node' ? process.execPath : config.command, config.args, {
-    cwd:config.cwd ? resolve(plugin,config.cwd) : home, env:{TZ:'Asia/Tokyo',PATH:process.env.PATH,LOOM_MEMORY_HOME:home}, stdio:['pipe','pipe','pipe'],
+  // Both launches use the same installation. Only the manifest launch may probe.
+  await writeFile(probes, '');
+  await writeFile(join(home, 'codex'), `#!${process.execPath}
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(probes)}, process.argv[2] + '\\n');
+if (process.env.CODEX_HOME !== ${JSON.stringify(codexHome)}) process.exit(1);
+const hooks = ['sessionStart','userPromptSubmit','stop','sessionEnd','preToolUse','postToolUse','preCompact','subagentStop']
+  .map(eventName => ({
+    eventName, source: 'plugin', pluginId: 'loom-memory@loom-plugins', enabled: true,
+    handlerType: 'command', trustStatus: 'untrusted', sourcePath: ${JSON.stringify(join(plugin,'hooks/hooks.json'))}
+  }));
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const {id, method} = JSON.parse(line);
+  if (method === 'initialize') console.log(JSON.stringify({id, result:{}}));
+  if (method === 'hooks/list') {
+    const answer = () => console.log(JSON.stringify({id, result:{data:[{hooks, errors:[]}]}}));
+    if (fs.existsSync('hold')) {
+      fs.writeFileSync('waiting', '');
+      const blocked = JSON.parse(fs.readFileSync('hold', 'utf8'));
+      for (const row of hooks) if (!blocked.includes(row.eventName)) row.trustStatus = 'trusted';
+      const timer = setInterval(() => {
+        if (!fs.existsSync('hold')) { clearInterval(timer); answer(); }
+      }, 10);
+    } else answer();
+  }
+});
+`, {mode:0o700});
+  await exercise({command:'node', args:['dist/cli.js','mcp'], cwd:'.'}, false);
+  assert.equal(await readFile(probes,'utf8'), '', 'plain mcp must not run Codex');
+  await exercise(manifest.mcpServers['loom-memory'], true);
+  assert.equal(await readFile(probes,'utf8'), 'app-server\n'.repeat(5));
+  console.log('Installed bundle: plain and Codex MCP initialization, hook approval, seventeen tools, memory_status, session paging and dated search passed without node_modules or external services.');
+} finally {
+  service.close();
+  await rm(home,{recursive:true,force:true});
+}
+
+async function exercise(config, codex) {
+  const child = spawn(config.command === 'node' ? process.execPath : config.command, config.args, {
+    cwd:config.cwd ? resolve(plugin,config.cwd) : home, env:{TZ:'Asia/Tokyo',HOME:home,PATH:home,LOOM_MEMORY_HOME:home}, stdio:['pipe','pipe','pipe'],
   });
   let stderr = '';
   child.stderr.on('data', chunk => { stderr += chunk; });
@@ -68,6 +107,21 @@ try {
     try {const response=await promise;assert(!response.error,JSON.stringify(response.error));return response.result;}
     finally {clearTimeout(timer);pending.delete(id);}
   };
+  try {
+    await checkTools(call, child, codex);
+    assert.doesNotMatch(stderr,/CANARY|synthetic-smoke-token/);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise(done => child.once('exit',done));
+      child.kill('SIGTERM');
+      const timer = setTimeout(() => child.kill('SIGKILL'),2000);
+      await exited;
+      clearTimeout(timer);
+    }
+  }
+}
+
+async function checkTools(call, child, codex) {
   const init=await call(1,'initialize',{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'distribution-smoke',version:'1'}});
   // The shipped bundle must report the version in the manifest; a stale dist/ fails here.
   const {version}=JSON.parse(await readFile(join(plugin,'.claude-plugin/plugin.json'),'utf8'));
@@ -76,13 +130,32 @@ try {
   const tools=await call(2,'tools/list',{});
   assert.deepEqual(tools.tools.map(x=>x.name).sort(),['complete_connection','create_graph','inquiry_close','inquiry_list','inquiry_open','list_graph_organizations','list_graphs','list_sessions','memory_read','memory_search','memory_status','prepare_bug_report','read_session','remember','report_memory_use','submit_bug_report','switch_graph']);
   const result=await call(3,'tools/call',{name:'memory_status',arguments:{}});
-  assert(!result.isError, JSON.stringify(result));assert.equal(JSON.parse(result.content[0].text).queue.events,0);
+  assert(!result.isError, JSON.stringify(result));
   assert(!JSON.stringify(result).includes('synthetic-smoke-token'));
   assert.match(init.instructions, /list_sessions.*read_session.*memory_search.*memory_read/);
+  const status = JSON.parse(result.content[0].text);
+  assert.equal(status.queue.events, 0);
+  const message = 'Loom session saving and automatic memory recall are off because Codex needs hook approval.';
+  if (!codex) {
+    assert.doesNotMatch(init.instructions, /First reply only|hook approval|Review hooks/);
+    assert(!Object.hasOwn(status, 'codex_hook_approval_at_start'));
+    return;
+  }
+  const notice = status.codex_hook_approval_at_start;
+  const steps = "Restart Codex CLI (same profile), choose Review hooks at startup, approve Loom. Start a new chat.";
+  const listing = '- mcp__loom_memory: ' + init.instructions.split('\n')[0];
+  assert.match(listing, /^- mcp__loom_memory: Loom search\. First reply only.*hook approval/);
+  assert(listing.endsWith(steps + '”'));
+  assert(listing.length <= 250);
+  assert.equal(result.content.length, 1);
+  assert.match(notice, /If not already told in this conversation/);
+  assert(notice.includes(message));
+  assert(notice.includes(steps));
   let id = 3;
   const tool = async (name, args, failed = false) => {
     const answer = await call(++id, 'tools/call', {name, arguments:{cwd:home, ...args}});
     assert.equal(Boolean(answer.isError), failed, name);
+    assert.deepEqual(answer.content.slice(1), [{type:'text', text:notice}], name);
     return JSON.parse(answer.content[0].text);
   };
   const dates = {since:'2026-01-01', until:'2026-01-01'};
@@ -129,13 +202,126 @@ try {
   assert.equal(requests.length,before);
   const denied = await tool('list_sessions',{kind:'meeting', query:'DENIED_CANARY'},true);
   assert.match(denied.error,/403/);
-  assert.doesNotMatch(JSON.stringify(denied) + stderr,/CANARY|synthetic-smoke-token/);
-  console.log('Installed bundle: MCP initialize with the manifest version, seventeen tools, memory_status, session paging and dated search passed without node_modules or external services.');
-} finally {
-  if(child && child.exitCode===null){
-    const exited=new Promise(done=>child.once('exit',done));child.kill('SIGTERM');
-    const timer=setTimeout(()=>child.kill('SIGKILL'),2000);await exited;clearTimeout(timer);
+  assert.doesNotMatch(JSON.stringify(denied),/CANARY|synthetic-smoke-token/);
+
+  // Keep the same supervisor alive through a concurrent hook burst. The probe
+  // cannot answer until the hooks have returned and the test releases it.
+  const hold = join(codexHome, 'hold');
+  await writeFile(hold, JSON.stringify(['stop']));
+  const hook = (event = 'UserPromptSubmit', root = plugin, grok = false, declaredRoot = root === plugin ? root : undefined) => new Promise((done, reject) => {
+    const proc = spawn(process.execPath, [join(root,'dist/cli.js'),'hook'], {
+      cwd: home, env: { HOME:home, PATH:home, LOOM_MEMORY_HOME:home, CLAUDE_PLUGIN_ROOT:root,
+        ...(declaredRoot ? {PLUGIN_ROOT:declaredRoot} : {}) }, timeout:5000,
+    });
+    let output = '';
+    proc.stdout.on('data', chunk => { output += chunk; });
+    proc.on('error', reject);
+    proc.on('close', code => code === 0 ? done(output) : reject(new Error('Hook failed')));
+    proc.stdin.end(JSON.stringify({hook_event_name:event, session_id:'synthetic', cwd:home,
+      ...(grok ? {hookEventName:'session_start', sessionId:'synthetic'} : {})}));
+  });
+  const current = async () => {
+    const answer = await call(++id,'tools/call',{name:'memory_status',arguments:{}});
+    return JSON.parse(answer.content[0].text).codex_hook_approval_at_start;
+  };
+  const outputs = await Promise.all([hook(), hook(), hook()]);
+  assert.equal(outputs.filter(text => text.includes('outdated')).length, 1);
+  const pending = JSON.parse(await hook('SessionStart')).hookSpecificOutput.additionalContext;
+  assert.match(pending, /memory_status[\s\S]*outdated/);
+  assert.doesNotMatch(pending, /Loom skips saving/);
+  assert.equal(await current(), 'unknown');
+  const release = async () => {
+    const waiting = join(codexHome, 'waiting');
+    for (let i = 0; i < 100 && !(await readFile(waiting).catch(() => false)); i++) await delay(20);
+    await rm(waiting);
+    await rm(hold);
+    for (let i = 0; i < 100; i++) {
+      const state = await current();
+      if (state !== 'unknown') return state;
+      await delay(30);
+    }
+    assert.fail('The detached check did not finish');
+  };
+  const state = await release();
+  assert.match(state, /skips saving at Stop pending/);
+  assert.doesNotMatch(state, /Auto-recall/);
+  assert.doesNotMatch(await hook(), /outdated/);
+  const file = join(home, 'codex-approval-v1.sqlite');
+  const claude = join(home, '.claude/plugins/cache/loom-plugins/loom-memory', manifest.version);
+  await cp(join(plugin, 'dist'), join(claude, 'dist'), {recursive:true});
+  const otherClients = () => Promise.all([hook('SessionStart', claude), hook('SessionStart', claude, true)]);
+  const otherOutput = await otherClients();
+  for (const text of otherOutput) assert.doesNotMatch(text, /outdated|If not already told/);
+  const update = sql => {
+    const db = new DatabaseSync(file);
+    try { db.exec('UPDATE observations SET ' + sql); } finally { db.close(); }
+  };
+  // Keep this supervisor open even before Stop or a new MCP can correct a
+  // cached partial notice. Gate each reply to check both sides of the race.
+  const refresh = async blocked => {
+    await writeFile(hold, JSON.stringify(blocked));
+    const starts = await Promise.all([hook('SessionStart'), hook('SessionStart')]);
+    for (const text of starts) {
+      assert.match(text, /The Loom hook approval notice at startup is outdated\. Do not relay that startup notice\./);
+      assert.doesNotMatch(text, /Loom skips saving/);
+    }
+    assert.equal(await current(), 'unknown');
+    const search = () => call(++id,'tools/call',{name:'memory_search',arguments:{query:'plan', ...chile, since:'2026-09-06T00:30'}});
+    assert.equal((await search()).content.length, 1);
+    const latest = await release();
+    const error = await search();
+    assert(error.isError);
+    assert.deepEqual(error.content.slice(1), blocked.length ? [{type:'text', text:latest}] : []);
+    return latest;
+  };
+  assert.equal(await refresh([]), 'approved');
+  const six = ['PostToolUse','PreCompact','PreToolUse','SessionEnd','Stop','SubagentStop'];
+  update(`state='untrusted', blocked='${JSON.stringify(six)}'`);
+  const unchanged = await refresh(six.map(name => name[0].toLowerCase() + name.slice(1)));
+  assert(unchanged.includes('skips saving at ' + six.join(', ')));
+  assert.doesNotMatch(unchanged, /Auto-recall/);
+  assert.equal(await refresh([]), 'approved');
+  assert.equal(await current(), 'approved');
+  const correction = 'The Loom hook approval notice at startup is outdated. Do not relay that startup notice.';
+  const sessionStart = async (root = plugin) => {
+    const text = await hook('SessionStart', root, false, root);
+    const context = JSON.parse(text).hookSpecificOutput.additionalContext;
+    assert.match(context, /memory_status/);
+    assert.equal(context.split(correction).length, 2);
+    assert(context.endsWith('\n' + correction));
+    assert.doesNotMatch(text, /If not already told/);
+    return text;
+  };
+  const approved = await sessionStart();
+  const linkedHome = join(home, 'linked home');
+  const profile = join(home, 'linked plugins');
+  await mkdir(profile);
+  await symlink(codexHome, linkedHome, 'junction');
+  await symlink(join(codexHome, 'plugins'), join(profile, 'plugins'), 'junction');
+  for (const base of [linkedHome, profile]) {
+    await sessionStart(join(base, 'plugins/cache/loom-plugins/loom-memory', manifest.version));
   }
-  service.close();
-  await rm(home,{recursive:true,force:true});
+  const broken = join(home, 'broken');
+  await symlink(join(home, 'missing'), broken, 'dir');
+  for (const declared of [null, broken, claude]) {
+    const text = await hook('SessionStart', plugin, false, declared);
+    assert.match(text, /memory_status/);
+    assert.doesNotMatch(text, /outdated/);
+  }
+  assert.doesNotMatch(await hook('SessionStart', plugin, true), /outdated/);
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec('BEGIN EXCLUSIVE');
+    assert.equal(await sessionStart(), approved);
+  } finally { writer.close(); }
+  assert.deepEqual(await otherClients(), otherOutput);
+  update("version='future'");
+  assert.equal(await sessionStart(), approved);
+  await rm(file);
+  assert.equal(await sessionStart(), approved);
+  assert.deepEqual(await otherClients(), otherOutput);
+  assert.equal(await current(), 'unknown');
+  const failure = await call(++id,'tools/call',{name:'memory_search',arguments:{query:'plan', ...chile, since:'2026-09-06T00:30'}});
+  assert(failure.isError);
+  assert.equal(failure.content.length, 1);
 }
