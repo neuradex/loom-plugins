@@ -69,7 +69,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     const answer = () => console.log(JSON.stringify({id, result:{data:[{hooks, errors:[]}]}}));
     if (fs.existsSync('hold')) {
       fs.writeFileSync('waiting', '');
-      for (const row of hooks) if (row.eventName !== 'stop') row.trustStatus = 'trusted';
+      const blocked = JSON.parse(fs.readFileSync('hold', 'utf8'));
+      for (const row of hooks) if (!blocked.includes(row.eventName)) row.trustStatus = 'trusted';
       const timer = setInterval(() => {
         if (!fs.existsSync('hold')) { clearInterval(timer); answer(); }
       }, 10);
@@ -80,7 +81,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   await exercise({command:'node', args:['dist/cli.js','mcp'], cwd:'.'}, false);
   assert.equal(await readFile(probes,'utf8'), '', 'plain mcp must not run Codex');
   await exercise(manifest.mcpServers['loom-memory'], true);
-  assert.equal(await readFile(probes,'utf8'), 'app-server\napp-server\n');
+  assert.equal(await readFile(probes,'utf8'), 'app-server\n'.repeat(5));
   console.log('Installed bundle: plain and Codex MCP initialization, hook approval, seventeen tools, memory_status, session paging and dated search passed without node_modules or external services.');
 } finally {
   service.close();
@@ -201,7 +202,7 @@ async function checkTools(call, child, codex) {
   // Keep the same supervisor alive through a concurrent hook burst. The probe
   // cannot answer until the hooks have returned and the test releases it.
   const hold = join(codexHome, 'hold');
-  await writeFile(hold, '');
+  await writeFile(hold, JSON.stringify(['stop']));
   const hook = (event = 'UserPromptSubmit', root = plugin, grok = false) => new Promise((done, reject) => {
     const proc = spawn(process.execPath, [join(root,'dist/cli.js'),'hook'], {
       cwd: home, env: { HOME:home, PATH:home, LOOM_MEMORY_HOME:home }, timeout:5000,
@@ -222,19 +223,22 @@ async function checkTools(call, child, codex) {
   assert.match(pending, /memory_status[\s\S]*outdated/);
   assert.doesNotMatch(pending, /Loom skips saving/);
   assert.equal(await current(), 'unknown');
-  for (let i = 0; i < 100 && !(await readFile(join(codexHome, 'waiting')).catch(() => false)); i++) await delay(20);
-  await rm(hold);
-  let state = await current();
-  for (let i = 0; i < 100 && state === 'unknown'; i++) {
-    await delay(30);
-    state = await current();
-  }
+  const release = async () => {
+    const waiting = join(codexHome, 'waiting');
+    for (let i = 0; i < 100 && !(await readFile(waiting).catch(() => false)); i++) await delay(20);
+    await rm(waiting);
+    await rm(hold);
+    for (let i = 0; i < 100; i++) {
+      const state = await current();
+      if (state !== 'unknown') return state;
+      await delay(30);
+    }
+    assert.fail('The detached check did not finish');
+  };
+  const state = await release();
   assert.match(state, /skips saving at Stop pending/);
   assert.doesNotMatch(state, /Auto-recall/);
   assert.doesNotMatch(await hook(), /outdated/);
-  const updated = await hook('SessionStart');
-  assert.match(updated, /skips saving at Stop pending/);
-  assert.doesNotMatch(updated, /outdated/);
   const file = join(home, 'codex-approval-v1.sqlite');
   const claude = join(home, 'claude-plugin');
   await cp(join(plugin, 'dist'), join(claude, 'dist'), {recursive:true});
@@ -244,7 +248,31 @@ async function checkTools(call, child, codex) {
     const db = new DatabaseSync(file);
     try { db.exec('UPDATE observations SET ' + sql); } finally { db.close(); }
   };
-  update("state='approved', blocked='[]'");
+  // Keep this supervisor open even before Stop or a new MCP can correct a
+  // cached partial notice. Gate each reply to check both sides of the race.
+  const refresh = async blocked => {
+    await writeFile(hold, JSON.stringify(blocked));
+    const starts = await Promise.all([hook('SessionStart'), hook('SessionStart')]);
+    for (const text of starts) {
+      assert.match(text, /The Loom hook approval notice at startup is outdated\. Do not relay that startup notice\./);
+      assert.doesNotMatch(text, /Loom skips saving/);
+    }
+    assert.equal(await current(), 'unknown');
+    const search = () => call(++id,'tools/call',{name:'memory_search',arguments:{query:'plan', ...chile, since:'2026-09-06T00:30'}});
+    assert.equal((await search()).content.length, 1);
+    const latest = await release();
+    const error = await search();
+    assert(error.isError);
+    assert.deepEqual(error.content.slice(1), blocked.length ? [{type:'text', text:latest}] : []);
+    return latest;
+  };
+  assert.equal(await refresh([]), 'approved');
+  const six = ['PostToolUse','PreCompact','PreToolUse','SessionEnd','Stop','SubagentStop'];
+  update(`state='untrusted', blocked='${JSON.stringify(six)}'`);
+  const unchanged = await refresh(six.map(name => name[0].toLowerCase() + name.slice(1)));
+  assert(unchanged.includes('skips saving at ' + six.join(', ')));
+  assert.doesNotMatch(unchanged, /Auto-recall/);
+  assert.equal(await refresh([]), 'approved');
   assert.equal(await current(), 'approved');
   for (let i = 0; i < 2; i++) {
     const approved = JSON.parse(await hook('SessionStart'));

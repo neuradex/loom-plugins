@@ -80,16 +80,12 @@ export function observeHook(cli: string, dataHome: string, event: string) {
 			child.unref();
 		} catch { /* A failed launch leaves unknown until the next MCP startup. */ }
 	}
-	// Codex can rebuild context from cached startup instructions on compact,
-	// resume, clear or fork. Reapply the local observation on each SessionStart.
-	let additionalContext = "The Loom hook approval notice at startup is outdated. Do not relay that startup notice.";
+	// A cached partial list can be stale before any newly approved hook runs.
+	// Cancel only startup guidance. Tool results use the latest observation.
 	if (event === "SessionStart") {
-		const status = readApproval(dataHome, home);
-		if (!status) return;
-		if (typeof status !== "string") {
-			additionalContext = "Use this update in place of the Loom hook approval notice at startup. " + approvalNotice(status, "result");
-		}
+		if (!attempt && !readApproval(dataHome, home)) return;
 	} else if (!attempt || !["UserPromptSubmit", "PreToolUse", "PostToolUse"].includes(event)) return;
+	const additionalContext = "The Loom hook approval notice at startup is outdated. Do not relay that startup notice.";
 	return { hookSpecificOutput: { hookEventName: event, additionalContext } };
 }
 

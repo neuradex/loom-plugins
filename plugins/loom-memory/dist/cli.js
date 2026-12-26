@@ -47111,7 +47111,8 @@ function reserveCheck(home, codexHome) {
 function claimRecheck(home, codexHome, event) {
   if (!names.has(event)) return;
   const row = current(home, codexHome);
-  if (!row || typeof row.status === "string" || !row.status.skipped.includes(event)) return;
+  if (!row || typeof row.status === "string") return;
+  if (event !== "SessionStart" && !row.status.skipped.includes(event)) return;
   try {
     const attempt = randomUUID10();
     return observation(home, true, (db) => {
@@ -47203,14 +47204,10 @@ function observeHook(cli, dataHome2, event) {
     } catch {
     }
   }
-  let additionalContext = "The Loom hook approval notice at startup is outdated. Do not relay that startup notice.";
   if (event === "SessionStart") {
-    const status2 = readApproval(dataHome2, home);
-    if (!status2) return;
-    if (typeof status2 !== "string") {
-      additionalContext = "Use this update in place of the Loom hook approval notice at startup. " + approvalNotice(status2, "result");
-    }
+    if (!attempt && !readApproval(dataHome2, home)) return;
   } else if (!attempt || !["UserPromptSubmit", "PreToolUse", "PostToolUse"].includes(event)) return;
+  const additionalContext = "The Loom hook approval notice at startup is outdated. Do not relay that startup notice.";
   return { hookSpecificOutput: { hookEventName: event, additionalContext } };
 }
 async function recheck(cli, dataHome2, attempt) {

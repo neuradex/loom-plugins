@@ -89,12 +89,14 @@ export function reserveCheck(home: string, codexHome: string): (answer: HookAppr
 	} catch { return () => {}; }
 }
 
-/** Only a hook that disproves a specific observation can replace it. Compare
- * the validated row again in the UPDATE so a concurrent reservation wins. */
+/** SessionStart can follow a trust change even if it was already approved.
+ * Other events must contradict the blocked list. Compare the validated row
+ * again in the UPDATE so a concurrent reservation wins. */
 export function claimRecheck(home: string, codexHome: string, event: string): string | undefined {
 	if (!names.has(event)) return;
 	const row = current(home, codexHome);
-	if (!row || typeof row.status === "string" || !row.status.skipped.includes(event)) return;
+	if (!row || typeof row.status === "string") return;
+	if (event !== "SessionStart" && !row.status.skipped.includes(event)) return;
 	try {
 		const attempt = randomUUID();
 		return observation(home, true, db => {
