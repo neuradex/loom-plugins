@@ -205,13 +205,15 @@ async function checkTools(call, child, codex) {
   await writeFile(hold, JSON.stringify(['stop']));
   const hook = (event = 'UserPromptSubmit', root = plugin, grok = false) => new Promise((done, reject) => {
     const proc = spawn(process.execPath, [join(root,'dist/cli.js'),'hook'], {
-      cwd: home, env: { HOME:home, PATH:home, LOOM_MEMORY_HOME:home }, timeout:5000,
+      cwd: home, env: { HOME:home, PATH:home, LOOM_MEMORY_HOME:home, CLAUDE_PLUGIN_ROOT:root,
+        ...(root === plugin ? {PLUGIN_ROOT:root} : {}) }, timeout:5000,
     });
     let output = '';
     proc.stdout.on('data', chunk => { output += chunk; });
     proc.on('error', reject);
     proc.on('close', code => code === 0 ? done(output) : reject(new Error('Hook failed')));
-    proc.stdin.end(JSON.stringify(grok ? {hookEventName:event, sessionId:'synthetic', cwd:home} : {hook_event_name:event, session_id:'synthetic', cwd:home}));
+    proc.stdin.end(JSON.stringify({hook_event_name:event, session_id:'synthetic', cwd:home,
+      ...(grok ? {hookEventName:'session_start', sessionId:'synthetic'} : {})}));
   });
   const current = async () => {
     const answer = await call(++id,'tools/call',{name:'memory_status',arguments:{}});
@@ -240,10 +242,11 @@ async function checkTools(call, child, codex) {
   assert.doesNotMatch(state, /Auto-recall/);
   assert.doesNotMatch(await hook(), /outdated/);
   const file = join(home, 'codex-approval-v1.sqlite');
-  const claude = join(home, 'claude-plugin');
+  const claude = join(home, '.claude/plugins/cache/loom-plugins/loom-memory', manifest.version);
   await cp(join(plugin, 'dist'), join(claude, 'dist'), {recursive:true});
-  const otherClients = () => Promise.all([hook('SessionStart', claude), hook('SessionStart', plugin, true)]);
+  const otherClients = () => Promise.all([hook('SessionStart', claude), hook('SessionStart', claude, true)]);
   const otherOutput = await otherClients();
+  for (const text of otherOutput) assert.doesNotMatch(text, /outdated|If not already told/);
   const update = sql => {
     const db = new DatabaseSync(file);
     try { db.exec('UPDATE observations SET ' + sql); } finally { db.close(); }
@@ -274,17 +277,27 @@ async function checkTools(call, child, codex) {
   assert.doesNotMatch(unchanged, /Auto-recall/);
   assert.equal(await refresh([]), 'approved');
   assert.equal(await current(), 'approved');
-  for (let i = 0; i < 2; i++) {
-    const approved = JSON.parse(await hook('SessionStart'));
-    assert.match(approved.hookSpecificOutput.additionalContext, /memory_status[\s\S]*outdated/);
-    assert.doesNotMatch(JSON.stringify(approved), /If not already told/);
-  }
+  const correction = 'The Loom hook approval notice at startup is outdated. Do not relay that startup notice.';
+  const sessionStart = async () => {
+    const text = await hook('SessionStart');
+    const context = JSON.parse(text).hookSpecificOutput.additionalContext;
+    assert.match(context, /memory_status/);
+    assert.equal(context.split(correction).length, 2);
+    assert(context.endsWith('\n' + correction));
+    assert.doesNotMatch(text, /If not already told/);
+    return text;
+  };
+  const approved = await sessionStart();
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec('BEGIN EXCLUSIVE');
+    assert.equal(await sessionStart(), approved);
+  } finally { writer.close(); }
   assert.deepEqual(await otherClients(), otherOutput);
   update("version='future'");
-  const incompatible = await hook('SessionStart');
-  assert.doesNotMatch(incompatible, /outdated|If not already told/);
+  assert.equal(await sessionStart(), approved);
   await rm(file);
-  assert.equal(await hook('SessionStart'), incompatible);
+  assert.equal(await sessionStart(), approved);
   assert.deepEqual(await otherClients(), otherOutput);
   assert.equal(await current(), 'unknown');
   const failure = await call(++id,'tools/call',{name:'memory_search',arguments:{query:'plan', ...chile, since:'2026-09-06T00:30'}});

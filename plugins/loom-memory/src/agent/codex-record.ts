@@ -19,24 +19,18 @@ function profileKey(home: string) {
 	return createHash("sha256").update(`codex-home:${dev}:${ino}:${birthtimeNs}`).digest("hex");
 }
 
-function observation<T>(home: string, mode: "write" | "read" | "correction", action: (db: DatabaseSync) => T): T {
-	const write = mode === "write";
+function observation<T>(home: string, write: boolean, action: (db: DatabaseSync) => T): T {
 	if (write) mkdirSync(home, { recursive: true, mode: 0o700 });
 	const file = join(home, "codex-approval-v1.sqlite");
 	for (const suffix of ["", "-journal", "-wal", "-shm"]) {
 		const stat = lstatSync(file + suffix, { throwIfNoEntry: false });
-		// A concurrent claim creates a rollback journal. Only a correction may
-		// use the last committed snapshot, never a tool warning or another claim.
-		if (!write && (suffix ? stat : !stat) && !(mode === "correction" && suffix === "-journal")) {
-			throw new Error("Unavailable observation");
-		}
+		if (!write && (suffix ? stat : !stat)) throw new Error("Unavailable observation");
 		if (stat && (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024)) throw new Error("Invalid observation file");
 	}
 	const db = new DatabaseSync(file, { readOnly: !write });
 	try {
 		db.exec("PRAGMA trusted_schema=OFF");
 		if (write) db.exec("PRAGMA busy_timeout=250; BEGIN IMMEDIATE");
-		if (mode === "correction") db.exec("PRAGMA busy_timeout=50; BEGIN");
 		if (db.prepare("PRAGMA user_version").get()?.user_version !== 0) throw new Error("Unknown format");
 		const objects = db.prepare("SELECT type, name FROM sqlite_schema LIMIT 2").all();
 		if (objects.length && (objects.length !== 1 || objects[0]?.type !== "table" || objects[0].name !== "observations")) {
@@ -51,10 +45,10 @@ function observation<T>(home: string, mode: "write" | "read" | "correction", act
 	} finally { db.close(); }
 }
 
-function current(home: string, codexHome: string, mode: "read" | "correction" = "read") {
+function current(home: string, codexHome: string) {
 	try {
 		const profile = profileKey(codexHome);
-		const row = observation(home, mode, db => db.prepare("SELECT * FROM observations WHERE profile=?").get(profile));
+		const row = observation(home, false, db => db.prepare("SELECT * FROM observations WHERE profile=?").get(profile));
 		if (!row || Object.keys(row).length !== 6 || row.profile !== profile || row.version !== PLUGIN_VERSION) return;
 		const { checked, attempt, state, blocked } = row;
 		const now = Date.now();
@@ -70,10 +64,6 @@ function current(home: string, codexHome: string, mode: "read" | "correction" = 
 	} catch { return; }
 }
 
-export function hasObservation(home: string, codexHome: string): boolean {
-	return current(home, codexHome, "correction") !== undefined;
-}
-
 export function readApproval(home: string, codexHome: string): HookApproval | undefined {
 	return current(home, codexHome)?.status;
 }
@@ -84,7 +74,7 @@ export function reserveCheck(home: string, codexHome: string): (answer: HookAppr
 	try {
 		const profile = profileKey(codexHome);
 		const attempt = randomUUID();
-		observation(home, "write", db => {
+		observation(home, true, db => {
 			const now = Date.now();
 			db.prepare("DELETE FROM observations WHERE checked <= ?").run(now - week);
 			db.prepare("INSERT OR REPLACE INTO observations VALUES (?,?,?,?,'unknown','[]')")
@@ -109,7 +99,7 @@ export function claimRecheck(home: string, codexHome: string, event: string): st
 	if (event !== "SessionStart" && !row.status.skipped.includes(event)) return;
 	try {
 		const attempt = randomUUID();
-		return observation(home, "write", db => {
+		return observation(home, true, db => {
 			const now = Date.now();
 			const result = db.prepare(`UPDATE observations SET attempt=?, checked=?, state='unknown', blocked='[]'
 				WHERE profile=? AND version=? AND attempt=? AND state=? AND blocked=? AND checked=? AND checked>? AND checked<=?`)
@@ -130,7 +120,7 @@ export function publish(home: string, codexHome: string, attempt: string, answer
 	const blocked = answer === "approved" ? [] : answer.skipped;
 	try {
 		const profile = profileKey(codexHome);
-		observation(home, "write", db => {
+		observation(home, true, db => {
 			db.prepare("UPDATE observations SET state=?, blocked=? WHERE profile=? AND attempt=? AND version=? AND state='unknown'")
 				.run(state, JSON.stringify(blocked), profile, attempt, PLUGIN_VERSION);
 		});
