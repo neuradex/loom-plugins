@@ -182,13 +182,14 @@ it.each([
 
 it("keeps the SessionStart correction while a sibling is committing its claim", () => {
 	const { home, profile, file } = fixture();
-	const cli = join(profile, "plugins/cache/loom-plugins/loom-memory/1/dist/cli.js");
+	const root = join(profile, "plugins/cache/loom-plugins/loom-memory/1");
+	vi.stubEnv("PLUGIN_ROOT", root);
+	const cli = join(root, "dist/cli.js");
 	reserveCheck(home, profile)({ ...blocked, skipped: ["Stop"] });
 	const writer = new DatabaseSync(file);
 	try {
 		writer.exec("BEGIN IMMEDIATE; UPDATE observations SET state='unknown', blocked='[]'");
-		// Tool results must stay silent during the update. Only the existence
-		// of a valid observation is needed to cancel the old startup instruction.
+		// Tool results must stay silent during the update. SessionStart still corrects the cached instruction.
 		expect(readApproval(home, profile)).toBeUndefined();
 		expect(observeHook(cli, home, "SessionStart")?.hookSpecificOutput.additionalContext)
 			.toBe("The Loom hook approval notice at startup is outdated. Do not relay that startup notice.");
