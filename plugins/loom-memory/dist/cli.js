@@ -47014,6 +47014,7 @@ var StdioClientTransport = class {
 };
 
 // plugins/loom-memory/src/agent/codex-hooks.ts
+import { lstatSync as lstatSync3 } from "node:fs";
 import { spawn as spawn4 } from "node:child_process";
 import { dirname as dirname4, join as join14, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
@@ -47187,14 +47188,21 @@ function marketplaceHome(cli) {
   const home = resolvePath(root, "../../../../..");
   if (dirname4(root) === join14(home, "plugins/cache/loom-plugins/loom-memory")) return home;
 }
-function currentApproval(cli, dataHome2) {
+function configuredHome(cli) {
   const home = marketplaceHome(cli);
+  if (!home) return;
+  try {
+    if (lstatSync3(join14(home, "config.toml")).isFile()) return home;
+  } catch {
+  }
+}
+function currentApproval(cli, dataHome2) {
+  const home = configuredHome(cli);
   return home ? readApproval(dataHome2, home) ?? "unknown" : "unknown";
 }
 function observeHook(cli, dataHome2, event) {
-  const home = marketplaceHome(cli);
-  if (!home) return;
-  const attempt = claimRecheck(dataHome2, home, event);
+  const home = configuredHome(cli);
+  const attempt = home && claimRecheck(dataHome2, home, event);
   if (attempt) {
     try {
       const child = spawn4(process.execPath, [cli, "codex-recheck", attempt], { detached: true, stdio: "ignore" });
@@ -47205,19 +47213,19 @@ function observeHook(cli, dataHome2, event) {
     }
   }
   if (event === "SessionStart") {
-    if (process.env.PLUGIN_ROOT !== dirname4(dirname4(cli))) return;
+    if (!marketplaceHome(cli) || process.env.PLUGIN_ROOT !== dirname4(dirname4(cli))) return;
   } else if (!attempt || !["UserPromptSubmit", "PreToolUse", "PostToolUse"].includes(event)) return;
   const additionalContext = "The Loom hook approval notice at startup is outdated. Do not relay that startup notice.";
   return { hookSpecificOutput: { hookEventName: event, additionalContext } };
 }
 async function recheck(cli, dataHome2, attempt) {
-  const home = marketplaceHome(cli);
+  const home = configuredHome(cli);
   if (!home || !pending(dataHome2, home, attempt)) return;
   publish2(dataHome2, home, attempt, await checkCodexHooks(cli));
 }
 async function checkCodexHooks(cli, dataHome2) {
   const root = dirname4(dirname4(cli));
-  const home = marketplaceHome(cli);
+  const home = configuredHome(cli);
   if (!home) return "unknown";
   const finishCheck = dataHome2 ? reserveCheck(dataHome2, home) : void 0;
   const result = await new Promise((resolveStatus) => {

@@ -4,6 +4,10 @@
 
 The Codex marketplace launch (`mcp --codex`) asks a short-lived Codex app-server for `hooks/list`. Loom never grants trust. The probe opens no chat. Codex itself can update local state and try to sync its marketplace. A different Codex binary on PATH can give a different answer.
 
+The marketplace launcher infers the Codex home from the resolved plugin cache path. Before looking up, reserving or rechecking approval, Loom checks only that `config.toml` is a regular file in that directory. It does not open the file or follow a link at that filename. If the check fails, Loom skips the probe and leaves existing observations untouched. The SessionStart correction is independent of this check.
+
+Linking the entire Codex home preserves the layout. Linking only `plugins` can point the probe at the target's parent instead. If that directory is another configured Codex home with no Loom installation, the result is unknown. If **both homes have Loom**, the notice can report the other home's approval. The file check cannot distinguish the two installations.
+
 Loom keeps one row per Codex home in `codex-approval-v1.sqlite` in its data directory. The fields are a hash of directory device, inode and creation time, a random attempt ID, start time in milliseconds, plugin version, state and blocked event names. No paths, commands or account identifiers are stored. Aliases and named profiles sharing one home share a row. Directory metadata can be correlated locally and can be reused, especially if creation time is unavailable. A recreated home can get a new identity.
 
 A short transaction reserves an unknown row before each startup probe. Reservation order breaks timestamp ties. Only that attempt can complete its pending row. Reads ignore future, malformed, unfamiliar, wrong-version and seven-day-old records. New startup reservations prune expired rows. An inaccessible store can prevent a reservation and leave a previous observation on disk. Close clients and remove the file to clear the observations without changing hook trust or recorded sessions.

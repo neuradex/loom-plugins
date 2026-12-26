@@ -1,3 +1,4 @@
+import { lstatSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
@@ -62,17 +63,26 @@ function marketplaceHome(cli: string): string | undefined {
 	if (dirname(root) === join(home, "plugins/cache/loom-plugins/loom-memory")) return home;
 }
 
-export function currentApproval(cli: string, dataHome: string): HookApproval {
+// The resolved cache can belong to a linked plugins directory. Do not
+// let app-server initialize its parent just because the layout matches.
+function configuredHome(cli: string): string | undefined {
 	const home = marketplaceHome(cli);
+	if (!home) return;
+	try {
+		if (lstatSync(join(home, "config.toml")).isFile()) return home;
+	} catch { /* A missing or inaccessible configuration gives no evidence of a home. */ }
+}
+
+export function currentApproval(cli: string, dataHome: string): HookApproval {
+	const home = configuredHome(cli);
 	return home ? readApproval(dataHome, home) ?? "unknown" : "unknown";
 }
 
 /** The winning hook invalidates the stale record synchronously. Its detached
  * child uses that reservation, never a new one. Only some events carry context. */
 export function observeHook(cli: string, dataHome: string, event: string) {
-	const home = marketplaceHome(cli);
-	if (!home) return;
-	const attempt = claimRecheck(dataHome, home, event);
+	const home = configuredHome(cli);
+	const attempt = home && claimRecheck(dataHome, home, event);
 	if (attempt) {
 		try {
 			const child = spawn(process.execPath, [cli, "codex-recheck", attempt], { detached: true, stdio: "ignore" });
@@ -83,21 +93,21 @@ export function observeHook(cli: string, dataHome: string, event: string) {
 	// Codex supplies PLUGIN_ROOT alongside the Claude-compatible variable.
 	// Cancel cached guidance even when SQLite is unavailable.
 	if (event === "SessionStart") {
-		if (process.env.PLUGIN_ROOT !== dirname(dirname(cli))) return;
+		if (!marketplaceHome(cli) || process.env.PLUGIN_ROOT !== dirname(dirname(cli))) return;
 	} else if (!attempt || !["UserPromptSubmit", "PreToolUse", "PostToolUse"].includes(event)) return;
 	const additionalContext = "The Loom hook approval notice at startup is outdated. Do not relay that startup notice.";
 	return { hookSpecificOutput: { hookEventName: event, additionalContext } };
 }
 
 export async function recheck(cli: string, dataHome: string, attempt: string) {
-	const home = marketplaceHome(cli);
+	const home = configuredHome(cli);
 	if (!home || !pending(dataHome, home, attempt)) return;
 	publish(dataHome, home, attempt, await checkCodexHooks(cli));
 }
 
 export async function checkCodexHooks(cli: string, dataHome?: string): Promise<HookApproval> {
 	const root = dirname(dirname(cli));
-	const home = marketplaceHome(cli);
+	const home = configuredHome(cli);
 	if (!home) return "unknown";
 	const finishCheck = dataHome ? reserveCheck(dataHome, home) : undefined;
 	const result = await new Promise<HookApproval>(resolveStatus => {

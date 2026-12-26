@@ -1,10 +1,10 @@
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
-import { approvalStatus, checkCodexHooks, observeHook } from "../src/agent/codex-hooks.js";
+import { approvalStatus, checkCodexHooks, currentApproval, observeHook, recheck } from "../src/agent/codex-hooks.js";
 import { claimRecheck, pending, publish, readApproval, reserveCheck } from "../src/agent/codex-record.js";
 
 const dirs: string[] = [];
@@ -75,6 +75,7 @@ it("records only anonymous fields, follows directory aliases and clears a warnin
 	expect(readdirSync(home)).toEqual(["codex-approval-v1.sqlite"]);
 	expect(readFileSync(file).includes("private-profile")).toBe(false);
 	reserveCheck(home, profile)(blocked);
+	writeFileSync(join(profile, "config.toml"), "");
 	vi.stubEnv("PATH", root);
 	expect(await checkCodexHooks(join(profile, "plugins/cache/loom-plugins/loom-memory/1/dist/cli.js"), home)).toBe("unknown");
 	expect(readApproval(home, profile)).toBe("unknown");
@@ -183,6 +184,7 @@ it.each([
 it("keeps the SessionStart correction while a sibling is committing its claim", () => {
 	const { home, profile, file } = fixture();
 	const root = join(profile, "plugins/cache/loom-plugins/loom-memory/1");
+	writeFileSync(join(profile, "config.toml"), "");
 	vi.stubEnv("PLUGIN_ROOT", root);
 	const cli = join(root, "dist/cli.js");
 	reserveCheck(home, profile)({ ...blocked, skipped: ["Stop"] });
@@ -194,4 +196,66 @@ it("keeps the SessionStart correction while a sibling is committing its claim", 
 		expect(observeHook(cli, home, "SessionStart")?.hookSpecificOutput.additionalContext)
 			.toBe("The Loom hook approval notice at startup is outdated. Do not relay that startup notice.");
 	} finally { writer.close(); }
+});
+
+const invalidConfigs = ["missing", "directory", "link"];
+if (process.getuid?.() !== 0 && process.platform !== "win32") invalidConfigs.push("inaccessible");
+
+it.each(invalidConfigs)("skips a %s configuration without losing the startup correction", async kind => {
+	const { root, home, profile, file } = fixture();
+	const plugin = join(profile, "plugins/cache/loom-plugins/loom-memory/1");
+	const cli = join(plugin, "dist/cli.js");
+	mkdirSync(plugin, { recursive: true });
+	vi.stubEnv("PLUGIN_ROOT", plugin);
+	vi.stubEnv("PATH", root);
+	const config = join(profile, "config.toml");
+	if (kind === "directory") mkdirSync(config);
+	if (kind === "link") {
+		writeFileSync(join(root, "other"), "");
+		symlinkSync(join(root, "other"), config);
+	}
+	if (kind === "inaccessible") {
+		writeFileSync(config, "");
+		chmodSync(profile, 0o000);
+	}
+	try {
+		expect(await checkCodexHooks(cli, home)).toBe("unknown");
+		expect(existsSync(file)).toBe(false);
+		if (kind !== "inaccessible") {
+			expect(observeHook(cli, home, "SessionStart")?.hookSpecificOutput.additionalContext).toContain("outdated");
+		}
+	} finally { chmodSync(profile, 0o700); }
+});
+
+it("skips stale observations and detached probes until the configuration returns", async () => {
+	const { root, home, profile } = fixture();
+	const plugin = join(profile, "plugins/cache/loom-plugins/loom-memory/1");
+	const cli = join(plugin, "dist/cli.js");
+	const config = join(profile, "config.toml");
+	const marker = join(root, "ran");
+	mkdirSync(plugin, { recursive: true });
+	vi.stubEnv("PATH", root);
+	vi.stubEnv("PLUGIN_ROOT", plugin);
+	writeFileSync(join(root, "codex"), `#!${process.execPath}
+require("node:fs").appendFileSync(${JSON.stringify(marker)}, "probe");
+process.exit(0);`, { mode: 0o700 });
+	writeFileSync(config, "");
+	reserveCheck(home, profile)(blocked);
+	expect(currentApproval(cli, home)).toEqual(blocked);
+	rmSync(config);
+	expect(currentApproval(cli, home)).toBe("unknown");
+	expect(await checkCodexHooks(cli, home)).toBe("unknown");
+	expect(observeHook(cli, home, "UserPromptSubmit")).toBeUndefined();
+	expect(observeHook(cli, home, "SessionStart")?.hookSpecificOutput.additionalContext).toContain("outdated");
+	expect(readApproval(home, profile)).toEqual(blocked);
+	writeFileSync(config, "");
+	const attempt = claimRecheck(home, profile, "SessionStart")!;
+	expect(attempt).toBeDefined();
+	rmSync(config);
+	await recheck(cli, home, attempt);
+	expect(pending(home, profile, attempt)).toBe(true);
+	expect(existsSync(marker)).toBe(false);
+	writeFileSync(config, "");
+	await recheck(cli, home, attempt);
+	expect(readFileSync(marker, "utf8")).toBe("probe");
 });
