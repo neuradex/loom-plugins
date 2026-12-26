@@ -50,6 +50,7 @@ try {
   await new Promise((resolve,reject) => service.once('error',reject).listen(0,'127.0.0.1',resolve));
   await writeFile(join(home,'.loom.yml'),'graph: acme/smoke\n');
   await cp(sourcePlugin, plugin, {recursive:true});
+  await writeFile(join(codexHome, 'config.toml'), '');
   await writeFile(join(home, 'config.json'), JSON.stringify({token:'synthetic-smoke-token',url:`http://127.0.0.1:${service.address().port}`,capture:false,recall:false}), {mode:0o600});
   // Both launches use the same installation. Only the manifest launch may probe.
   await writeFile(probes, '');

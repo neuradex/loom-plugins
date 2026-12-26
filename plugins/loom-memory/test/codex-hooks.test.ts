@@ -77,7 +77,10 @@ it("bounds failed probes and isolates concurrent cache roots", async () => {
 		vi.stubEnv("PATH", dir);
 		expect(await checkCodexHooks("manual")).toBe("unknown");
 		expect(await checkCodexHooks(cli("missing"))).toBe("unknown");
-		for (const id of ["a", "b", "slow"]) mkdirSync(join(dir, id));
+		for (const id of ["a", "b", "slow"]) {
+			mkdirSync(join(dir, id));
+			writeFileSync(join(dir, id, "config.toml"), "", { mode: 0o000 });
+		}
 		writeFileSync(bin, "denied");
 		expect(await checkCodexHooks(cli("a"))).toBe("unknown");
 		rmSync(bin);

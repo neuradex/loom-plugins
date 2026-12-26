@@ -47014,7 +47014,7 @@ var StdioClientTransport = class {
 };
 
 // plugins/loom-memory/src/agent/codex-hooks.ts
-import { realpathSync as realpathSync2 } from "node:fs";
+import { lstatSync as lstatSync3, realpathSync as realpathSync2 } from "node:fs";
 import { spawn as spawn4 } from "node:child_process";
 import { dirname as dirname4, join as join14, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
@@ -47188,12 +47188,20 @@ function marketplaceHome(cli) {
   const home = resolvePath(root, "../../../../..");
   if (dirname4(root) === join14(home, "plugins/cache/loom-plugins/loom-memory")) return home;
 }
-function currentApproval(cli, dataHome2) {
+function configuredHome(cli) {
   const home = marketplaceHome(cli);
+  if (!home) return;
+  try {
+    if (lstatSync3(join14(home, "config.toml")).isFile()) return home;
+  } catch {
+  }
+}
+function currentApproval(cli, dataHome2) {
+  const home = configuredHome(cli);
   return home ? readApproval(dataHome2, home) ?? "unknown" : "unknown";
 }
 function observeHook(cli, dataHome2, event) {
-  const home = marketplaceHome(cli);
+  const home = configuredHome(cli);
   const attempt = home && claimRecheck(dataHome2, home, event);
   if (attempt) {
     try {
@@ -47206,7 +47214,7 @@ function observeHook(cli, dataHome2, event) {
   }
   if (event === "SessionStart") {
     const root = process.env.PLUGIN_ROOT;
-    if (!root || !home && !marketplaceHome(join14(root, "dist/cli.js"))) return;
+    if (!root || !marketplaceHome(cli) && !marketplaceHome(join14(root, "dist/cli.js"))) return;
     try {
       if (realpathSync2(root) !== dirname4(dirname4(cli))) return;
     } catch {
@@ -47217,13 +47225,13 @@ function observeHook(cli, dataHome2, event) {
   return { hookSpecificOutput: { hookEventName: event, additionalContext } };
 }
 async function recheck(cli, dataHome2, attempt) {
-  const home = marketplaceHome(cli);
+  const home = configuredHome(cli);
   if (!home || !pending(dataHome2, home, attempt)) return;
   publish2(dataHome2, home, attempt, await checkCodexHooks(cli));
 }
 async function checkCodexHooks(cli, dataHome2) {
   const root = dirname4(dirname4(cli));
-  const home = marketplaceHome(cli);
+  const home = configuredHome(cli);
   if (!home) return "unknown";
   const finishCheck = dataHome2 ? reserveCheck(dataHome2, home) : void 0;
   const result = await new Promise((resolveStatus) => {
