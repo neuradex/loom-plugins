@@ -1,4 +1,4 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
@@ -93,7 +93,13 @@ export function observeHook(cli: string, dataHome: string, event: string) {
 	// Codex supplies PLUGIN_ROOT alongside the Claude-compatible variable.
 	// Cancel cached guidance even when SQLite is unavailable.
 	if (event === "SessionStart") {
-		if (!marketplaceHome(cli) || process.env.PLUGIN_ROOT !== dirname(dirname(cli))) return;
+		const root = process.env.PLUGIN_ROOT;
+		// Node resolves the entry point. A linked plugins directory can also
+		// move it outside the cache layout, so verify the declared path too.
+		if (!root || (!marketplaceHome(cli) && !marketplaceHome(join(root, "dist/cli.js")))) return;
+		try {
+			if (realpathSync(root) !== dirname(dirname(cli))) return;
+		} catch { return; }
 	} else if (!attempt || !["UserPromptSubmit", "PreToolUse", "PostToolUse"].includes(event)) return;
 	const additionalContext = "The Loom hook approval notice at startup is outdated. Do not relay that startup notice.";
 	return { hookSpecificOutput: { hookEventName: event, additionalContext } };

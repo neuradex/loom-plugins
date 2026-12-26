@@ -1,7 +1,7 @@
 // Exercise an installed, standalone bundle without repository dependencies or credentials.
 import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
-import { cp, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, symlink, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -208,10 +208,10 @@ async function checkTools(call, child, codex) {
   // cannot answer until the hooks have returned and the test releases it.
   const hold = join(codexHome, 'hold');
   await writeFile(hold, JSON.stringify(['stop']));
-  const hook = (event = 'UserPromptSubmit', root = plugin, grok = false) => new Promise((done, reject) => {
+  const hook = (event = 'UserPromptSubmit', root = plugin, grok = false, declaredRoot = root === plugin ? root : undefined) => new Promise((done, reject) => {
     const proc = spawn(process.execPath, [join(root,'dist/cli.js'),'hook'], {
       cwd: home, env: { HOME:home, PATH:home, LOOM_MEMORY_HOME:home, CLAUDE_PLUGIN_ROOT:root,
-        ...(root === plugin ? {PLUGIN_ROOT:root} : {}) }, timeout:5000,
+        ...(declaredRoot ? {PLUGIN_ROOT:declaredRoot} : {}) }, timeout:5000,
     });
     let output = '';
     proc.stdout.on('data', chunk => { output += chunk; });
@@ -283,8 +283,8 @@ async function checkTools(call, child, codex) {
   assert.equal(await refresh([]), 'approved');
   assert.equal(await current(), 'approved');
   const correction = 'The Loom hook approval notice at startup is outdated. Do not relay that startup notice.';
-  const sessionStart = async () => {
-    const text = await hook('SessionStart');
+  const sessionStart = async (root = plugin) => {
+    const text = await hook('SessionStart', root, false, root);
     const context = JSON.parse(text).hookSpecificOutput.additionalContext;
     assert.match(context, /memory_status/);
     assert.equal(context.split(correction).length, 2);
@@ -293,6 +293,22 @@ async function checkTools(call, child, codex) {
     return text;
   };
   const approved = await sessionStart();
+  const linkedHome = join(home, 'linked home');
+  const profile = join(home, 'linked plugins');
+  await mkdir(profile);
+  await symlink(codexHome, linkedHome, 'junction');
+  await symlink(join(codexHome, 'plugins'), join(profile, 'plugins'), 'junction');
+  for (const base of [linkedHome, profile]) {
+    await sessionStart(join(base, 'plugins/cache/loom-plugins/loom-memory', manifest.version));
+  }
+  const broken = join(home, 'broken');
+  await symlink(join(home, 'missing'), broken, 'dir');
+  for (const declared of [null, broken, claude]) {
+    const text = await hook('SessionStart', plugin, false, declared);
+    assert.match(text, /memory_status/);
+    assert.doesNotMatch(text, /outdated/);
+  }
+  assert.doesNotMatch(await hook('SessionStart', plugin, true), /outdated/);
   const writer = new DatabaseSync(file);
   try {
     writer.exec('BEGIN EXCLUSIVE');

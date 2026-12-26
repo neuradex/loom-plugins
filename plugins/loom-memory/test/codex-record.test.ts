@@ -184,6 +184,7 @@ it.each([
 it("keeps the SessionStart correction while a sibling is committing its claim", () => {
 	const { home, profile, file } = fixture();
 	const root = join(profile, "plugins/cache/loom-plugins/loom-memory/1");
+	mkdirSync(root, { recursive: true });
 	writeFileSync(join(profile, "config.toml"), "");
 	vi.stubEnv("PLUGIN_ROOT", root);
 	const cli = join(root, "dist/cli.js");
@@ -196,6 +197,19 @@ it("keeps the SessionStart correction while a sibling is committing its claim", 
 		expect(observeHook(cli, home, "SessionStart")?.hookSpecificOutput.additionalContext)
 			.toBe("The Loom hook approval notice at startup is outdated. Do not relay that startup notice.");
 	} finally { writer.close(); }
+});
+
+it("recognizes a linked plugins directory whose target has a different name", () => {
+	const { home, profile, root } = fixture();
+	const suffix = "cache/loom-plugins/loom-memory/1";
+	const target = join(root, "dotfiles", "extensions");
+	mkdirSync(join(target, suffix), { recursive: true });
+	symlinkSync(target, join(profile, "plugins"), "junction");
+	const cli = join(target, suffix, "dist/cli.js");
+	vi.stubEnv("PLUGIN_ROOT", join(profile, "plugins", suffix));
+	expect(observeHook(cli, home, "SessionStart")?.hookSpecificOutput.additionalContext).toContain("outdated");
+	vi.stubEnv("PLUGIN_ROOT", join(target, suffix));
+	expect(observeHook(cli, home, "SessionStart")).toBeUndefined();
 });
 
 const invalidConfigs = ["missing", "directory", "link"];
