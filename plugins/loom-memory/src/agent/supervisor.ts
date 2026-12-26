@@ -66,7 +66,7 @@ interface Worker {
 	stopping?: Promise<void>;
 }
 interface Options {
-	codexHooks?: HookApproval;
+	codexHooks?: () => HookApproval;
 	requestTimeoutMs?: number;
 	healthTimeoutMs?: number;
 	heartbeatMs?: number;
@@ -85,7 +85,7 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 	const healthTimeout = options.healthTimeoutMs ?? 15_000;
 	const idleMs = options.idleMs ?? WORKER_IDLE_MS;
 	const server = new Server({ name: "loom-memory", version: PLUGIN_VERSION }, {
-		capabilities: { tools: {} }, instructions: approvalNotice(options.codexHooks) + SERVER_INSTRUCTIONS,
+		capabilities: { tools: {} }, instructions: approvalNotice(options.codexHooks?.()) + SERVER_INSTRUCTIONS,
 	});
 	let worker: Worker | undefined;
 	let starting: Promise<Worker> | undefined;
@@ -254,19 +254,20 @@ export function createSupervisedServer(workerPath: string, options: Options = {}
 		try { return await request(client => client.listTools(message.params, { timeout, maxTotalTimeout: timeout, signal: extra.signal })); }
 		catch { throw new McpError(ErrorCode.InternalError, RECOVERY_MESSAGE); }
 	});
-	const notice = approvalNotice(options.codexHooks, "result");
 	server.setRequestHandler(CallToolRequestSchema, async (message, extra) => {
 		const result = await request(client => client.callTool(message.params, undefined, { timeout, maxTotalTimeout: timeout, signal: extra.signal }))
 			.catch(() => ({ isError: true, content: [{ type: "text" as const, text: RECOVERY_MESSAGE }] }));
+		const approval = options.codexHooks?.();
+		const notice = approvalNotice(approval, "result");
 		// Keep the first block (including plain-text errors) intact for existing
 		// callers. Status already has a dedicated field, so use it only once.
-		if (message.params.name === "memory_status" && options.codexHooks && !result.isError) {
+		if (message.params.name === "memory_status" && approval && !result.isError) {
 			const item = Array.isArray(result.content) && result.content[0];
 			if (item?.type === "text") {
 				try {
 					const data = JSON.parse(item.text);
 					if (data && typeof data === "object" && !Array.isArray(data)) {
-						item.text = JSON.stringify({ ...data, codex_hook_approval_at_start: notice || options.codexHooks });
+						item.text = JSON.stringify({ ...data, codex_hook_approval_at_start: notice || approval });
 						return result;
 					}
 				} catch { /* Keep an unexpected non-JSON response intact. */ }

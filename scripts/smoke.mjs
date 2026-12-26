@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { cp, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 const sourcePlugin = resolve(process.argv[2] ?? 'plugins/loom-memory');
@@ -63,13 +65,22 @@ const hooks = ['sessionStart','userPromptSubmit','stop','sessionEnd','preToolUse
 require('node:readline').createInterface({input:process.stdin}).on('line', line => {
   const {id, method} = JSON.parse(line);
   if (method === 'initialize') console.log(JSON.stringify({id, result:{}}));
-  if (method === 'hooks/list') console.log(JSON.stringify({id, result:{data:[{hooks, errors:[]}]}}));
+  if (method === 'hooks/list') {
+    const answer = () => console.log(JSON.stringify({id, result:{data:[{hooks, errors:[]}]}}));
+    if (fs.existsSync('hold')) {
+      fs.writeFileSync('waiting', '');
+      for (const row of hooks) if (row.eventName !== 'stop') row.trustStatus = 'trusted';
+      const timer = setInterval(() => {
+        if (!fs.existsSync('hold')) { clearInterval(timer); answer(); }
+      }, 10);
+    } else answer();
+  }
 });
 `, {mode:0o700});
   await exercise({command:'node', args:['dist/cli.js','mcp'], cwd:'.'}, false);
   assert.equal(await readFile(probes,'utf8'), '', 'plain mcp must not run Codex');
   await exercise(manifest.mcpServers['loom-memory'], true);
-  assert.equal(await readFile(probes,'utf8'), 'app-server\n');
+  assert.equal(await readFile(probes,'utf8'), 'app-server\napp-server\n');
   console.log('Installed bundle: plain and Codex MCP initialization, hook approval, seventeen tools, memory_status, session paging and dated search passed without node_modules or external services.');
 } finally {
   service.close();
@@ -186,4 +197,69 @@ async function checkTools(call, child, codex) {
   const denied = await tool('list_sessions',{kind:'meeting', query:'DENIED_CANARY'},true);
   assert.match(denied.error,/403/);
   assert.doesNotMatch(JSON.stringify(denied),/CANARY|synthetic-smoke-token/);
+
+  // Keep the same supervisor alive through a concurrent hook burst. The probe
+  // cannot answer until the hooks have returned and the test releases it.
+  const hold = join(codexHome, 'hold');
+  await writeFile(hold, '');
+  const hook = (event = 'UserPromptSubmit', root = plugin, grok = false) => new Promise((done, reject) => {
+    const proc = spawn(process.execPath, [join(root,'dist/cli.js'),'hook'], {
+      cwd: home, env: { HOME:home, PATH:home, LOOM_MEMORY_HOME:home }, timeout:5000,
+    });
+    let output = '';
+    proc.stdout.on('data', chunk => { output += chunk; });
+    proc.on('error', reject);
+    proc.on('close', code => code === 0 ? done(output) : reject(new Error('Hook failed')));
+    proc.stdin.end(JSON.stringify(grok ? {hookEventName:event, sessionId:'synthetic', cwd:home} : {hook_event_name:event, session_id:'synthetic', cwd:home}));
+  });
+  const current = async () => {
+    const answer = await call(++id,'tools/call',{name:'memory_status',arguments:{}});
+    return JSON.parse(answer.content[0].text).codex_hook_approval_at_start;
+  };
+  const outputs = await Promise.all([hook(), hook(), hook()]);
+  assert.equal(outputs.filter(text => text.includes('outdated')).length, 1);
+  const pending = JSON.parse(await hook('SessionStart')).hookSpecificOutput.additionalContext;
+  assert.match(pending, /memory_status[\s\S]*outdated/);
+  assert.doesNotMatch(pending, /Loom skips saving/);
+  assert.equal(await current(), 'unknown');
+  for (let i = 0; i < 100 && !(await readFile(join(codexHome, 'waiting')).catch(() => false)); i++) await delay(20);
+  await rm(hold);
+  let state = await current();
+  for (let i = 0; i < 100 && state === 'unknown'; i++) {
+    await delay(30);
+    state = await current();
+  }
+  assert.match(state, /skips saving at Stop pending/);
+  assert.doesNotMatch(state, /Auto-recall/);
+  assert.doesNotMatch(await hook(), /outdated/);
+  const updated = await hook('SessionStart');
+  assert.match(updated, /skips saving at Stop pending/);
+  assert.doesNotMatch(updated, /outdated/);
+  const file = join(home, 'codex-approval-v1.sqlite');
+  const claude = join(home, 'claude-plugin');
+  await cp(join(plugin, 'dist'), join(claude, 'dist'), {recursive:true});
+  const otherClients = () => Promise.all([hook('SessionStart', claude), hook('SessionStart', plugin, true)]);
+  const otherOutput = await otherClients();
+  const update = sql => {
+    const db = new DatabaseSync(file);
+    try { db.exec('UPDATE observations SET ' + sql); } finally { db.close(); }
+  };
+  update("state='approved', blocked='[]'");
+  assert.equal(await current(), 'approved');
+  for (let i = 0; i < 2; i++) {
+    const approved = JSON.parse(await hook('SessionStart'));
+    assert.match(approved.hookSpecificOutput.additionalContext, /memory_status[\s\S]*outdated/);
+    assert.doesNotMatch(JSON.stringify(approved), /If not already told/);
+  }
+  assert.deepEqual(await otherClients(), otherOutput);
+  update("version='future'");
+  const incompatible = await hook('SessionStart');
+  assert.doesNotMatch(incompatible, /outdated|If not already told/);
+  await rm(file);
+  assert.equal(await hook('SessionStart'), incompatible);
+  assert.deepEqual(await otherClients(), otherOutput);
+  assert.equal(await current(), 'unknown');
+  const failure = await call(++id,'tools/call',{name:'memory_search',arguments:{query:'plan', ...chile, since:'2026-09-06T00:30'}});
+  assert(failure.isError);
+  assert.equal(failure.content.length, 1);
 }

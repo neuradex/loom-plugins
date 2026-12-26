@@ -7417,10 +7417,10 @@ var require_code = __commonJS({
       }
       get names() {
         var _a3;
-        return (_a3 = this._names) !== null && _a3 !== void 0 ? _a3 : this._names = this._items.reduce((names, c) => {
+        return (_a3 = this._names) !== null && _a3 !== void 0 ? _a3 : this._names = this._items.reduce((names2, c) => {
           if (c instanceof Name)
-            names[c.str] = (names[c.str] || 0) + 1;
-          return names;
+            names2[c.str] = (names2[c.str] || 0) + 1;
+          return names2;
         }, {});
       }
     };
@@ -7746,11 +7746,11 @@ var require_codegen = __commonJS({
         const rhs = this.rhs === void 0 ? "" : ` = ${this.rhs}`;
         return `${varKind} ${this.name}${rhs};` + _n;
       }
-      optimizeNames(names, constants3) {
-        if (!names[this.name.str])
+      optimizeNames(names2, constants3) {
+        if (!names2[this.name.str])
           return;
         if (this.rhs)
-          this.rhs = optimizeExpr(this.rhs, names, constants3);
+          this.rhs = optimizeExpr(this.rhs, names2, constants3);
         return this;
       }
       get names() {
@@ -7767,15 +7767,15 @@ var require_codegen = __commonJS({
       render({ _n }) {
         return `${this.lhs} = ${this.rhs};` + _n;
       }
-      optimizeNames(names, constants3) {
-        if (this.lhs instanceof code_1.Name && !names[this.lhs.str] && !this.sideEffects)
+      optimizeNames(names2, constants3) {
+        if (this.lhs instanceof code_1.Name && !names2[this.lhs.str] && !this.sideEffects)
           return;
-        this.rhs = optimizeExpr(this.rhs, names, constants3);
+        this.rhs = optimizeExpr(this.rhs, names2, constants3);
         return this;
       }
       get names() {
-        const names = this.lhs instanceof code_1.Name ? {} : { ...this.lhs.names };
-        return addExprNames(names, this.rhs);
+        const names2 = this.lhs instanceof code_1.Name ? {} : { ...this.lhs.names };
+        return addExprNames(names2, this.rhs);
       }
     };
     var AssignOp = class extends Assign {
@@ -7831,8 +7831,8 @@ var require_codegen = __commonJS({
       optimizeNodes() {
         return `${this.code}` ? this : void 0;
       }
-      optimizeNames(names, constants3) {
-        this.code = optimizeExpr(this.code, names, constants3);
+      optimizeNames(names2, constants3) {
+        this.code = optimizeExpr(this.code, names2, constants3);
         return this;
       }
       get names() {
@@ -7861,20 +7861,20 @@ var require_codegen = __commonJS({
         }
         return nodes.length > 0 ? this : void 0;
       }
-      optimizeNames(names, constants3) {
+      optimizeNames(names2, constants3) {
         const { nodes } = this;
         let i = nodes.length;
         while (i--) {
           const n = nodes[i];
-          if (n.optimizeNames(names, constants3))
+          if (n.optimizeNames(names2, constants3))
             continue;
-          subtractNames(names, n.names);
+          subtractNames(names2, n.names);
           nodes.splice(i, 1);
         }
         return nodes.length > 0 ? this : void 0;
       }
       get names() {
-        return this.nodes.reduce((names, n) => addNames(names, n.names), {});
+        return this.nodes.reduce((names2, n) => addNames(names2, n.names), {});
       }
     };
     var BlockNode = class extends ParentNode {
@@ -7919,20 +7919,20 @@ var require_codegen = __commonJS({
           return void 0;
         return this;
       }
-      optimizeNames(names, constants3) {
+      optimizeNames(names2, constants3) {
         var _a3;
-        this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants3);
-        if (!(super.optimizeNames(names, constants3) || this.else))
+        this.else = (_a3 = this.else) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names2, constants3);
+        if (!(super.optimizeNames(names2, constants3) || this.else))
           return;
-        this.condition = optimizeExpr(this.condition, names, constants3);
+        this.condition = optimizeExpr(this.condition, names2, constants3);
         return this;
       }
       get names() {
-        const names = super.names;
-        addExprNames(names, this.condition);
+        const names2 = super.names;
+        addExprNames(names2, this.condition);
         if (this.else)
-          addNames(names, this.else.names);
-        return names;
+          addNames(names2, this.else.names);
+        return names2;
       }
     };
     If.kind = "if";
@@ -7947,10 +7947,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.iteration})` + super.render(opts);
       }
-      optimizeNames(names, constants3) {
-        if (!super.optimizeNames(names, constants3))
+      optimizeNames(names2, constants3) {
+        if (!super.optimizeNames(names2, constants3))
           return;
-        this.iteration = optimizeExpr(this.iteration, names, constants3);
+        this.iteration = optimizeExpr(this.iteration, names2, constants3);
         return this;
       }
       get names() {
@@ -7971,8 +7971,8 @@ var require_codegen = __commonJS({
         return `for(${varKind} ${name}=${from}; ${name}<${to}; ${name}++)` + super.render(opts);
       }
       get names() {
-        const names = addExprNames(super.names, this.from);
-        return addExprNames(names, this.to);
+        const names2 = addExprNames(super.names, this.from);
+        return addExprNames(names2, this.to);
       }
     };
     var ForIter = class extends For {
@@ -7986,10 +7986,10 @@ var require_codegen = __commonJS({
       render(opts) {
         return `for(${this.varKind} ${this.name} ${this.loop} ${this.iterable})` + super.render(opts);
       }
-      optimizeNames(names, constants3) {
-        if (!super.optimizeNames(names, constants3))
+      optimizeNames(names2, constants3) {
+        if (!super.optimizeNames(names2, constants3))
           return;
-        this.iterable = optimizeExpr(this.iterable, names, constants3);
+        this.iterable = optimizeExpr(this.iterable, names2, constants3);
         return this;
       }
       get names() {
@@ -8031,20 +8031,20 @@ var require_codegen = __commonJS({
         (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNodes();
         return this;
       }
-      optimizeNames(names, constants3) {
+      optimizeNames(names2, constants3) {
         var _a3, _b;
-        super.optimizeNames(names, constants3);
-        (_a3 = this.catch) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names, constants3);
-        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names, constants3);
+        super.optimizeNames(names2, constants3);
+        (_a3 = this.catch) === null || _a3 === void 0 ? void 0 : _a3.optimizeNames(names2, constants3);
+        (_b = this.finally) === null || _b === void 0 ? void 0 : _b.optimizeNames(names2, constants3);
         return this;
       }
       get names() {
-        const names = super.names;
+        const names2 = super.names;
         if (this.catch)
-          addNames(names, this.catch.names);
+          addNames(names2, this.catch.names);
         if (this.finally)
-          addNames(names, this.finally.names);
-        return names;
+          addNames(names2, this.finally.names);
+        return names2;
       }
     };
     var Catch = class extends BlockNode {
@@ -8328,15 +8328,15 @@ var require_codegen = __commonJS({
       }
     };
     exports.CodeGen = CodeGen;
-    function addNames(names, from) {
+    function addNames(names2, from) {
       for (const n in from)
-        names[n] = (names[n] || 0) + (from[n] || 0);
-      return names;
+        names2[n] = (names2[n] || 0) + (from[n] || 0);
+      return names2;
     }
-    function addExprNames(names, from) {
-      return from instanceof code_1._CodeOrName ? addNames(names, from.names) : names;
+    function addExprNames(names2, from) {
+      return from instanceof code_1._CodeOrName ? addNames(names2, from.names) : names2;
     }
-    function optimizeExpr(expr, names, constants3) {
+    function optimizeExpr(expr, names2, constants3) {
       if (expr instanceof code_1.Name)
         return replaceName(expr);
       if (!canOptimize(expr))
@@ -8352,18 +8352,18 @@ var require_codegen = __commonJS({
       }, []));
       function replaceName(n) {
         const c = constants3[n.str];
-        if (c === void 0 || names[n.str] !== 1)
+        if (c === void 0 || names2[n.str] !== 1)
           return n;
-        delete names[n.str];
+        delete names2[n.str];
         return c;
       }
       function canOptimize(e) {
-        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names[c.str] === 1 && constants3[c.str] !== void 0);
+        return e instanceof code_1._Code && e._items.some((c) => c instanceof code_1.Name && names2[c.str] === 1 && constants3[c.str] !== void 0);
       }
     }
-    function subtractNames(names, from) {
+    function subtractNames(names2, from) {
       for (const n in from)
-        names[n] = (names[n] || 0) - (from[n] || 0);
+        names2[n] = (names2[n] || 0) - (from[n] || 0);
     }
     function not(x) {
       return typeof x == "boolean" || typeof x == "number" || x === null ? !x : (0, code_1._)`!${par(x)}`;
@@ -8561,7 +8561,7 @@ var require_names = __commonJS({
     "use strict";
     Object.defineProperty(exports, "__esModule", { value: true });
     var codegen_1 = require_codegen();
-    var names = {
+    var names2 = {
       // validation function arguments
       data: new codegen_1.Name("data"),
       // data passed to validation function
@@ -8590,7 +8590,7 @@ var require_names = __commonJS({
       jsonLen: new codegen_1.Name("jsonLen"),
       jsonPart: new codegen_1.Name("jsonPart")
     };
-    exports.default = names;
+    exports.default = names2;
   }
 });
 
@@ -15033,7 +15033,7 @@ var require_cross_spawn = __commonJS({
 });
 
 // plugins/loom-memory/src/agent/cli.ts
-import { randomUUID as randomUUID10 } from "node:crypto";
+import { randomUUID as randomUUID11 } from "node:crypto";
 
 // plugins/loom-memory/src/agent/auth.ts
 import { access, lstat, mkdir as mkdir2, open, readFile as readFile2, realpath, rename as rename2, rm as rm2, stat, writeFile as writeFile2 } from "node:fs/promises";
@@ -31495,11 +31495,11 @@ async function authLock(home, fn, waitMs = 1e4) {
           throw new AuthLockFaultError(path);
         }
         if (published) {
-          const current = await readFile2(join2(path, "owner"), "utf8").catch((error51) => {
+          const current2 = await readFile2(join2(path, "owner"), "utf8").catch((error51) => {
             if (code(error51) === "ENOENT") return void 0;
             throw error51;
           });
-          if (current === void 0) {
+          if (current2 === void 0) {
             if (mine === void 0) {
               settled = true;
               return;
@@ -31513,7 +31513,7 @@ async function authLock(home, fn, waitMs = 1e4) {
             }
             throw new Error("The lock's owner file was missing.");
           }
-          if (current !== owner) {
+          if (current2 !== owner) {
             settled = true;
             return;
           }
@@ -31653,22 +31653,22 @@ async function mountPoint(path) {
 }
 async function connectionRequest(home = dataHome(), lockWaitMs) {
   return authLock(home, async () => {
-    let pending;
+    let pending2;
     try {
-      pending = JSON.parse(await readFile2(join2(home, "connection.json"), "utf8"));
+      pending2 = JSON.parse(await readFile2(join2(home, "connection.json"), "utf8"));
     } catch {
     }
-    if (!pending || pending.expiresAt < Date.now()) {
+    if (!pending2 || pending2.expiresAt < Date.now()) {
       const keys = await generateKeyPair("ECDH-ES", { extractable: true });
-      pending = {
+      pending2 = {
         nonce: randomBytes(32).toString("base64url"),
         public_key: await exportJWK(keys.publicKey),
         private_key: await exportJWK(keys.privateKey),
         expiresAt: Date.now() + 6e5
       };
-      await atomicJson(join2(home, "connection.json"), pending);
+      await atomicJson(join2(home, "connection.json"), pending2);
     }
-    return { nonce: pending.nonce, public_key: pending.public_key };
+    return { nonce: pending2.nonce, public_key: pending2.public_key };
   }, lockWaitMs);
 }
 var tokensSchema = external_exports.object({
@@ -31753,27 +31753,27 @@ async function enroll(home, tokens, userId, fetcher = fetch, issuer) {
   });
 }
 async function completeConnection(encrypted, home = dataHome(), fetcher = fetch) {
-  let pending;
+  let pending2;
   try {
-    pending = JSON.parse(await readFile2(join2(home, "connection.json"), "utf8"));
+    pending2 = JSON.parse(await readFile2(join2(home, "connection.json"), "utf8"));
   } catch {
     throw new Error("No pending Loom connection. Read memory_status to start one.");
   }
-  if (pending.expiresAt < Date.now()) throw new Error("Loom connection request expired. Read memory_status and connect again.");
-  const key = await importJWK(pending.private_key, "ECDH-ES");
+  if (pending2.expiresAt < Date.now()) throw new Error("Loom connection request expired. Read memory_status and connect again.");
+  const key = await importJWK(pending2.private_key, "ECDH-ES");
   const { plaintext } = await compactDecrypt(encrypted, key, { keyManagementAlgorithms: ["ECDH-ES"], contentEncryptionAlgorithms: ["A256GCM"] });
-  const payload = external_exports.object({ nonce: external_exports.literal(pending.nonce), user_id: external_exports.string().uuid(), expires_at: external_exports.number() }).and(tokensSchema).parse(JSON.parse(new TextDecoder().decode(plaintext)));
+  const payload = external_exports.object({ nonce: external_exports.literal(pending2.nonce), user_id: external_exports.string().uuid(), expires_at: external_exports.number() }).and(tokensSchema).parse(JSON.parse(new TextDecoder().decode(plaintext)));
   if (payload.expires_at < Date.now() || payload.expires_at > Date.now() + 18e4) throw new Error("Loom connection response expired.");
   return enroll(home, payload, payload.user_id, fetcher);
 }
-async function accessToken(home, current, fetcher = fetch, rejectedToken) {
-  if (!current.oauth) return current.token;
+async function accessToken(home, current2, fetcher = fetch, rejectedToken) {
+  if (!current2.oauth) return current2.token;
   return authLock(home, async () => {
     const latest = await readConfig(home);
-    if (credentialKey(latest) !== credentialKey(current) || !latest.oauth) throw new Error("Loom account changed; the old queue remains isolated.");
+    if (credentialKey(latest) !== credentialKey(current2) || !latest.oauth) throw new Error("Loom account changed; the old queue remains isolated.");
     if (latest.oauth.needsReconnect) throw new NotConnectedError();
     if (latest.oauth.expiresAt > Date.now() + 6e4 && (!rejectedToken || latest.token !== rejectedToken)) {
-      Object.assign(current, { ...latest, graph: current.graph });
+      Object.assign(current2, { ...latest, graph: current2.graph });
       return latest.token;
     }
     const response = await fetcher(`${latest.url}/oauth/token`, {
@@ -31799,7 +31799,7 @@ async function accessToken(home, current, fetcher = fetch, rejectedToken) {
       oauth: { refreshToken: tokens.refresh_token, expiresAt: Date.now() + tokens.expires_in * 1e3 }
     };
     await saveConfig(updated, home);
-    Object.assign(current, { ...updated, graph: current.graph });
+    Object.assign(current2, { ...updated, graph: current2.graph });
     return updated.token;
   });
 }
@@ -31883,8 +31883,8 @@ async function captureLock(home, fn, options = {}) {
   try {
     return await fn();
   } finally {
-    const current = await readFile3(join3(path, "owner"), "utf8").catch(() => void 0);
-    if (current === owner) await rm3(path, { recursive: true, force: true });
+    const current2 = await readFile3(join3(path, "owner"), "utf8").catch(() => void 0);
+    if (current2 === owner) await rm3(path, { recursive: true, force: true });
   }
 }
 
@@ -34364,12 +34364,12 @@ var Store = class _Store {
     }
     const body = JSON.stringify({ ...event, session_id: source.segment });
     const bytes = Buffer.byteLength(body);
-    const pending = this.get("queueBytes", 0);
-    if (pending + bytes > this.config.maxQueueBytes) {
+    const pending2 = this.get("queueBytes", 0);
+    if (pending2 + bytes > this.config.maxQueueBytes) {
       throw new Error("Capture queue is full. Source cursor retained; free disk space or restore uploads, then flush. No event was sampled away.");
     }
     this.db.prepare("INSERT OR IGNORE INTO outbox(id,segment,body,bytes) VALUES (?,?,?,?)").run(event.idempotency_key, source.segment, body, bytes);
-    this.set("queueBytes", pending + bytes);
+    this.set("queueBytes", pending2 + bytes);
     const identity = event.metadata.session_identity;
     if (identity) this.db.prepare("UPDATE segments SET session_identity=? WHERE id=?").run(JSON.stringify(identity), source.segment);
     this.db.prepare("UPDATE sources SET last_seen=?,error=NULL WHERE id=?").run(Date.now(), source.id);
@@ -34950,7 +34950,7 @@ function decodeLabel(value2) {
 }
 function episodeLabel(attrs) {
   const attribute = /\s+([A-Za-z_:][-\w:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
-  const names = [];
+  const names2 = [];
   const values = [];
   let at = 0;
   let start = 0;
@@ -34958,15 +34958,15 @@ function episodeLabel(attrs) {
     attribute.lastIndex = at;
     const m = attribute.exec(attrs);
     if (!m) break;
-    names.push(m[1]);
+    names2.push(m[1]);
     values.push(m[2] ?? m[3]);
     start = m.index;
     at = attribute.lastIndex;
   }
   if (!/^\s*$/.test(attrs.slice(at))) return void 0;
-  const once = (name) => names.filter((n) => n === name).length === 1;
-  if (!once("id") || !once("role") || !once("label") || names.at(-1) !== "label") return void 0;
-  return { label: values.at(-1), start, role: values[names.indexOf("role")] };
+  const once = (name) => names2.filter((n) => n === name).length === 1;
+  if (!once("id") || !once("role") || !once("label") || names2.at(-1) !== "label") return void 0;
+  return { label: values.at(-1), start, role: values[names2.indexOf("role")] };
 }
 function squash(s) {
   return s.replace(/\s+/g, " ").trim();
@@ -35199,13 +35199,13 @@ function migrate(scope, session) {
   }
   if (best) {
     ledger.current = best.turn;
-    const pending = best.state.pending;
-    if (pending?.turn === best.turn && typeof pending.context === "string" && typeof pending.at === "number") {
+    const pending2 = best.state.pending;
+    if (pending2?.turn === best.turn && typeof pending2.context === "string" && typeof pending2.at === "number") {
       ledger.pending = {
         turn: best.turn,
-        at: pending.at,
-        context: pending.context,
-        ...typeof pending.systemMessage === "string" ? { systemMessage: pending.systemMessage } : {}
+        at: pending2.at,
+        context: pending2.context,
+        ...typeof pending2.systemMessage === "string" ? { systemMessage: pending2.systemMessage } : {}
       };
     }
   }
@@ -35257,8 +35257,8 @@ function beginTurn(scope, session, input, receipt) {
     const turn = turnOf(input);
     if (ledger.turns[turn]) return "replay";
     const order = orderOf(input.timestamp);
-    const current = ledger.current ? ledger.turns[ledger.current] : void 0;
-    if (current && !(order !== null && current.order !== null && order > current.order)) {
+    const current2 = ledger.current ? ledger.turns[ledger.current] : void 0;
+    if (current2 && !(order !== null && current2.order !== null && order > current2.order)) {
       ledger.turns[turn] = { order, ended: "late" };
       return "late";
     }
@@ -35297,11 +35297,11 @@ function noteTool(scope, session, input) {
   change(scope, session, (ledger) => {
     const key = toolKey(session, id);
     if (scope.home.get(key, null)) return;
-    const current = ledger.current ? ledger.turns[ledger.current] : void 0;
+    const current2 = ledger.current ? ledger.turns[ledger.current] : void 0;
     const at = orderOf(input.timestamp);
-    const since = current?.floor ?? current?.order;
+    const since = current2?.floor ?? current2?.order;
     const stale = at !== null && since != null && at < since;
-    scope.home.set(key, { turn: ledger.current && current && !current.ended && !stale ? ledger.current : "" });
+    scope.home.set(key, { turn: ledger.current && current2 && !current2.ended && !stale ? ledger.current : "" });
   });
 }
 function takeCard(scope, session, toolUseId) {
@@ -35311,10 +35311,10 @@ function takeCard(scope, session, toolUseId) {
     const owner = scope.home.get(key, null);
     if (!owner || owner.done) return void 0;
     scope.home.set(key, { ...owner, done: true });
-    const pending = ledger.pending;
-    if (!owner.turn || !pending || pending.turn !== owner.turn || ledger.current !== owner.turn || ledger.turns[owner.turn]?.ended) return void 0;
+    const pending2 = ledger.pending;
+    if (!owner.turn || !pending2 || pending2.turn !== owner.turn || ledger.current !== owner.turn || ledger.turns[owner.turn]?.ended) return void 0;
     delete ledger.pending;
-    return Date.now() - pending.at < PENDING_TTL_MS ? pending : void 0;
+    return Date.now() - pending2.at < PENDING_TTL_MS ? pending2 : void 0;
   });
 }
 function endTurn(scope, session, input, how) {
@@ -35440,14 +35440,14 @@ function writeBoard(home, session, board) {
   prune(dir, path);
 }
 function prune(dir, keep) {
-  let names;
+  let names2;
   try {
-    names = readdirSync(dir);
+    names2 = readdirSync(dir);
   } catch {
     return;
   }
   const cutoff = Date.now() - BOARD_TTL_MS;
-  for (const name of names) {
+  for (const name of names2) {
     const path = join8(dir, name);
     if (path === keep) continue;
     try {
@@ -35691,8 +35691,8 @@ function captureHook(store, input, receipt, scope = soleScope(store)) {
         captureError = "Loom capture is waiting for recovery. Run memory_status for the source/queue state.";
       }
       if (grokToolResult) {
-        const observation = grokToolObservation(input);
-        const eventKey = typeof input.tool_use_id === "string" && input.tool_use_id ? `${event}:${input.tool_use_id}` : `${event}:${digest2(JSON.stringify(observation))}`;
+        const observation2 = grokToolObservation(input);
+        const eventKey = typeof input.tool_use_id === "string" && input.tool_use_id ? `${event}:${input.tool_use_id}` : `${event}:${digest2(JSON.stringify(observation2))}`;
         const parts = `agent:${recordIdOf(source, "hook", eventKey)}:`;
         const queued = scope.stores.some((each) => each.db.prepare("SELECT 1 FROM outbox WHERE id>=? AND id<? LIMIT 1").get(parts, `${parts.slice(0, -1)};`));
         if (!seenResult(scope, session, eventKey) && !queued) {
@@ -35701,7 +35701,7 @@ function captureHook(store, input, receipt, scope = soleScope(store)) {
               appendRecord(store, source, JSON.stringify({
                 type: "hook_observation",
                 ...typeof input.timestamp === "string" ? {} : { timestamp: (/* @__PURE__ */ new Date()).toISOString() },
-                ...observation
+                ...observation2
               }), Date.now(), "hook", eventKey);
               if (scope.home === store) markResult(scope.home, session, eventKey);
             };
@@ -35785,11 +35785,11 @@ async function recallReply(store, input, fetcher, projectFile, captureError, tur
   if (!session) return {};
   const grok = isGrokHook(input);
   if (grok && ["PostToolUse", "PostToolUseFailure"].includes(event) && !isGrokSubagent(input)) {
-    const pending = takeCard(scope, session, input.tool_use_id);
-    const systemMessage = [captureError, pending?.systemMessage].filter(Boolean).join("\n");
+    const pending2 = takeCard(scope, session, input.tool_use_id);
+    const systemMessage = [captureError, pending2?.systemMessage].filter(Boolean).join("\n");
     return {
       ...systemMessage ? { systemMessage } : {},
-      ...pending ? { hookSpecificOutput: { hookEventName: event, additionalContext: pending.context } } : {}
+      ...pending2 ? { hookSpecificOutput: { hookEventName: event, additionalContext: pending2.context } } : {}
     };
   }
   if (event !== "UserPromptSubmit" || !store.config.recall || typeof input.prompt !== "string" || !input.prompt.trim() || grok && isGrokSubagent(input)) {
@@ -35840,10 +35840,10 @@ ${lines.length ? lines.join("\n") : "No memories were offered on this turn."}`;
       turn.receipt = receipt;
     } else {
       const open3 = await captureLock(store.home, () => store.transaction(() => {
-        const current = currentTurn(store, session) === receipt;
-        store.db.prepare("INSERT INTO receipts(id,session,context,offered,state) VALUES (?,?,?,?,?)").run(receipt, session, prompt.slice(0, 4e3), JSON.stringify(offered), current ? "open" : "unknown");
+        const current2 = currentTurn(store, session) === receipt;
+        store.db.prepare("INSERT INTO receipts(id,session,context,offered,state) VALUES (?,?,?,?,?)").run(receipt, session, prompt.slice(0, 4e3), JSON.stringify(offered), current2 ? "open" : "unknown");
         store.set(`recallSession:${receipt}`, remoteSession);
-        return current;
+        return current2;
       }), { waitMs: RECEIPT_LOCK_WAIT_MS });
       if (open3) turn.receipt = receipt;
     }
@@ -36546,7 +36546,7 @@ var Routing = class {
       const { binding, existing } = this.binding(base, session, scope.cwd);
       if (!binding.cwd && scope.cwd) Object.assign(binding, resolveProject(scope.cwd), { cwd: ledgerKey2(scope.cwd) });
       if (!binding.cwd) throw new Error("Pass the absolute project cwd to establish .loom.yml before switching.");
-      const current = await this.opening({ ...base.config, graph: binding.graph ?? void 0 }, proceed);
+      const current2 = await this.opening({ ...base.config, graph: binding.graph ?? void 0 }, proceed);
       const file2 = binding.file ?? join10(binding.cwd, ".loom.yml");
       const unchanged = () => {
         proceed();
@@ -36575,7 +36575,7 @@ var Routing = class {
         }
         return { switched: false, graph: graph ?? "personal", file: file2, ...this.envNote(binding.cwd) };
       }
-      const sources = current.sources().filter((source) => !source.sealed && source.session === session);
+      const sources = current2.sources().filter((source) => !source.sealed && source.session === session);
       let bound = existing;
       if (!bound && sources.length) {
         await base.writeTransaction(() => {
@@ -36587,8 +36587,8 @@ var Routing = class {
         for (let i = 0; ; i++) {
           await new Promise((resolve4) => setImmediate(resolve4));
           proceed();
-          await collectWaiting(current, source.id, proceed);
-          if (caughtUp(current, source, i)) break;
+          await collectWaiting(current2, source.id, proceed);
+          if (caughtUp(current2, source, i)) break;
         }
       }
       await base.writeTransaction(() => {
@@ -45632,7 +45632,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
     resolveEnd = resolve4;
   });
   const ours = async () => (await readLogin(home, null))?.id === id;
-  const publish2 = () => authLock(home, async () => {
+  const publish3 = () => authLock(home, async () => {
     if (!await ours()) return false;
     await atomicJson(join11(home, LOGIN_FILE), record2());
     return true;
@@ -45641,7 +45641,7 @@ async function runLoginListener(home = dataHome(), options = {}) {
     const capped = Math.min(until, startedAt + maxLifetime);
     if (capped > expiresAt) {
       expiresAt = capped;
-      await publish2();
+      await publish3();
     }
   };
   const client = () => registration ??= (async () => {
@@ -45941,9 +45941,9 @@ var loginLine = (link) => shown2(link) ? `Loom memory is off until you sign in: 
 // plugins/loom-memory/src/agent/runtime.ts
 var HEARTBEAT_LOCK_WAIT_MS = 2e3;
 async function adoptEnrollment(routing) {
-  for (const pending of await routing.all()) {
-    pending.set("delivery", { retryAt: 0, failures: 0, lastSuccess: 0 });
-    pending.set("usageRetryAt", 0);
+  for (const pending2 of await routing.all()) {
+    pending2.set("delivery", { retryAt: 0, failures: 0, lastSuccess: 0 });
+    pending2.set("usageRetryAt", 0);
   }
 }
 function graphSource(project) {
@@ -45995,18 +45995,18 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
           return ambiguous(base, error51, start);
         }
       }
-      const current = selected.store;
-      if (current.config.oauth?.needsReconnect) return { ...current.status(), connection: "authentication_required", ...await signIn(start) };
+      const current2 = selected.store;
+      if (current2.config.oauth?.needsReconnect) return { ...current2.status(), connection: "authentication_required", ...await signIn(start) };
       return {
-        ...current.status(),
+        ...current2.status(),
         ...readSettings(home, selected.project?.file),
         project: selected.project,
         ...graphSource(selected.project),
         pendingSwitches: base.db.prepare("SELECT session FROM graph_switches").all(),
         graphs: (await routing.all()).map((store) => ({ graph: store.config.graph ?? "personal", ...store.status() })),
         connection: "connected",
-        account: current.config.userId,
-        graph: current.config.graph ?? "personal"
+        account: current2.config.userId,
+        graph: current2.config.graph ?? "personal"
       };
     } catch (error51) {
       if (error51 instanceof NotConnectedError) return { connection: "authentication_required", capture: false, ...await signIn(start) };
@@ -46047,8 +46047,8 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
     const done = async (note, adopt = true) => {
       let detail = {};
       try {
-        const current = await routing.base();
-        detail = { capture: current.config.capture, recall: current.config.recall, graph: current.config.graph ?? "personal" };
+        const current2 = await routing.base();
+        detail = { capture: current2.config.capture, recall: current2.config.recall, graph: current2.config.graph ?? "personal" };
         if (adopt) await adoptEnrollment(routing);
       } catch {
         console.error("Loom Memory: signed in, but starting local capture failed; it is retried on the next pass.");
@@ -46086,9 +46086,9 @@ function createRuntime(home = dataHome(), fetcher = fetch, options = {}) {
       busy2 = true;
       try {
         await captureLock(home, () => routing.recover());
-        for (const current of await routing.all()) {
-          await drain(current, fetcher, force);
-          await deliverUsage(current, fetcher);
+        for (const current2 of await routing.all()) {
+          await drain(current2, fetcher, force);
+          await deliverUsage(current2, fetcher);
         }
       } catch (error51) {
         if (!(error51 instanceof NotConnectedError)) console.error("Loom collector is waiting for recovery; queued experience is retained.");
@@ -46171,8 +46171,8 @@ function mergeHookOutput(output, extra) {
 
 // plugins/loom-memory/src/agent/supervisor.ts
 import { existsSync as existsSync5, readdirSync as readdirSync2, readFileSync as readFileSync5 } from "node:fs";
-import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
-import { join as join14 } from "node:path";
+import { DatabaseSync as DatabaseSync4 } from "node:sqlite";
+import { join as join15 } from "node:path";
 
 // node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/client.js
 var ExperimentalClientTasks = class {
@@ -47015,8 +47015,14 @@ var StdioClientTransport = class {
 
 // plugins/loom-memory/src/agent/codex-hooks.ts
 import { spawn as spawn4 } from "node:child_process";
-import { dirname as dirname4, join as join13, resolve as resolvePath } from "node:path";
+import { dirname as dirname4, join as join14, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
+
+// plugins/loom-memory/src/agent/codex-record.ts
+import { createHash as createHash4, randomUUID as randomUUID10 } from "node:crypto";
+import { lstatSync as lstatSync2, mkdirSync as mkdirSync3, statSync as statSync7 } from "node:fs";
+import { join as join13 } from "node:path";
+import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
 var events = {
   sessionStart: "SessionStart",
   userPromptSubmit: "UserPromptSubmit",
@@ -47027,6 +47033,115 @@ var events = {
   preCompact: "PreCompact",
   subagentStop: "SubagentStop"
 };
+var names = new Set(Object.values(events));
+var week = 7 * 864e5;
+function profileKey(home) {
+  const { dev, ino, birthtimeNs } = statSync7(home, { bigint: true });
+  if (!ino) throw new Error("No directory identity");
+  return createHash4("sha256").update(`codex-home:${dev}:${ino}:${birthtimeNs}`).digest("hex");
+}
+function observation(home, write2, action) {
+  if (write2) mkdirSync3(home, { recursive: true, mode: 448 });
+  const file2 = join13(home, "codex-approval-v1.sqlite");
+  for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+    const stat4 = lstatSync2(file2 + suffix, { throwIfNoEntry: false });
+    if (!write2 && (suffix ? stat4 : !stat4)) throw new Error("Unavailable observation");
+    if (stat4 && (!stat4.isFile() || stat4.nlink !== 1 || stat4.size > 1024 * 1024)) throw new Error("Invalid observation file");
+  }
+  const db = new DatabaseSync3(file2, { readOnly: !write2 });
+  try {
+    db.exec("PRAGMA trusted_schema=OFF");
+    if (write2) db.exec("PRAGMA busy_timeout=250; BEGIN IMMEDIATE");
+    if (db.prepare("PRAGMA user_version").get()?.user_version !== 0) throw new Error("Unknown format");
+    const objects = db.prepare("SELECT type, name FROM sqlite_schema LIMIT 2").all();
+    if (objects.length && (objects.length !== 1 || objects[0]?.type !== "table" || objects[0].name !== "observations")) {
+      throw new Error("Unknown schema");
+    }
+    if (write2) db.exec(`CREATE TABLE IF NOT EXISTS observations(
+			profile TEXT PRIMARY KEY, attempt TEXT, checked INTEGER, version TEXT, state TEXT, blocked TEXT
+		) STRICT, WITHOUT ROWID`);
+    const result = action(db);
+    if (write2) db.exec("COMMIT");
+    return result;
+  } finally {
+    db.close();
+  }
+}
+function current(home, codexHome) {
+  try {
+    const profile = profileKey(codexHome);
+    const row = observation(home, false, (db) => db.prepare("SELECT * FROM observations WHERE profile=?").get(profile));
+    if (!row || Object.keys(row).length !== 6 || row.profile !== profile || row.version !== PLUGIN_VERSION) return;
+    const { checked, attempt, state, blocked } = row;
+    const now = Date.now();
+    if (typeof checked !== "number" || !Number.isSafeInteger(checked) || checked <= 0 || checked > now || now - checked >= week || typeof attempt !== "string" || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(attempt) || typeof blocked !== "string" || blocked.length > 256) return;
+    const skipped = JSON.parse(blocked);
+    if (!Array.isArray(skipped) || skipped.some((event) => !names.has(event)) || new Set(skipped).size !== skipped.length) return;
+    if (state !== "approved" && state !== "untrusted" && state !== "modified" && state !== "unknown") return;
+    if ((state === "approved" || state === "unknown") !== (skipped.length === 0)) return;
+    const status2 = state === "approved" || state === "unknown" ? state : { state, skipped };
+    return { profile, attempt, checked, state, blocked, status: status2 };
+  } catch {
+    return;
+  }
+}
+function readApproval(home, codexHome) {
+  return current(home, codexHome)?.status;
+}
+function reserveCheck(home, codexHome) {
+  try {
+    const profile = profileKey(codexHome);
+    const attempt = randomUUID10();
+    observation(home, true, (db) => {
+      const now = Date.now();
+      db.prepare("DELETE FROM observations WHERE checked <= ?").run(now - week);
+      db.prepare("INSERT OR REPLACE INTO observations VALUES (?,?,?,?,'unknown','[]')").run(profile, attempt, now, PLUGIN_VERSION);
+    });
+    let finished = false;
+    return (answer) => {
+      if (finished) return;
+      finished = true;
+      publish2(home, codexHome, attempt, answer);
+    };
+  } catch {
+    return () => {
+    };
+  }
+}
+function claimRecheck(home, codexHome, event) {
+  if (!names.has(event)) return;
+  const row = current(home, codexHome);
+  if (!row || typeof row.status === "string" || !row.status.skipped.includes(event)) return;
+  try {
+    const attempt = randomUUID10();
+    return observation(home, true, (db) => {
+      const now = Date.now();
+      const result = db.prepare(`UPDATE observations SET attempt=?, checked=?, state='unknown', blocked='[]'
+				WHERE profile=? AND version=? AND attempt=? AND state=? AND blocked=? AND checked=? AND checked>? AND checked<=?`).run(attempt, now, row.profile, PLUGIN_VERSION, row.attempt, row.state, row.blocked, row.checked, now - week, now);
+      return result.changes === 1 ? attempt : void 0;
+    });
+  } catch {
+    return;
+  }
+}
+function pending(home, codexHome, attempt) {
+  const row = current(home, codexHome);
+  return row?.state === "unknown" && row.attempt === attempt;
+}
+function publish2(home, codexHome, attempt, answer) {
+  if (answer === "unknown") return;
+  const state = answer === "approved" ? answer : answer.state;
+  const blocked = answer === "approved" ? [] : answer.skipped;
+  try {
+    const profile = profileKey(codexHome);
+    observation(home, true, (db) => {
+      db.prepare("UPDATE observations SET state=?, blocked=? WHERE profile=? AND attempt=? AND version=? AND state='unknown'").run(state, JSON.stringify(blocked), profile, attempt, PLUGIN_VERSION);
+    });
+  } catch {
+  }
+}
+
+// plugins/loom-memory/src/agent/codex-hooks.ts
 var hook = external_exports.object({
   source: external_exports.literal("plugin"),
   handlerType: external_exports.literal("command"),
@@ -47042,13 +47157,16 @@ function approvalStatus(value2, root) {
   const parsed = entry.safeParse(value2);
   if (!parsed.success) return "unknown";
   const own = parsed.data.hooks.filter((item) => item.pluginId === "loom-memory@loom-plugins");
-  if (own.some((item) => item.sourcePath !== join13(root, "hooks/hooks.json"))) return "unknown";
+  if (own.some((item) => item.sourcePath !== join14(root, "hooks/hooks.json"))) return "unknown";
   const rows = external_exports.array(hook).safeParse(own);
   const count = Object.keys(events).length;
   if (!rows.success || rows.data.length !== count || new Set(rows.data.map((row) => row.eventName)).size !== count) return "unknown";
   const blocked = rows.data.filter((row) => row.trustStatus === "untrusted" || row.trustStatus === "modified");
   if (!blocked.length) return "approved";
-  return { skipped: blocked.map((row) => events[row.eventName]).sort() };
+  return {
+    state: blocked.every((row) => row.trustStatus === "modified") ? "modified" : "untrusted",
+    skipped: blocked.map((row) => events[row.eventName]).sort()
+  };
 }
 var steps = "In Codex CLI (same profile), review and approve Loom hooks in /hooks. Start a new chat.";
 function approvalNotice(status2, target = "startup") {
@@ -47063,11 +47181,49 @@ function approvalNotice(status2, target = "startup") {
   const impact = all ? "Loom session saving and automatic memory recall are off because Codex needs hook approval." : "Loom skips saving at " + skipped.join(", ") + " pending hook approval. Other hooks can still save the session." + recall;
   return "If not already told in this conversation, tell the user now in their language, including every step: \u201C" + impact + " " + steps + "\u201D";
 }
-async function checkCodexHooks(cli) {
+function marketplaceHome(cli) {
   const root = dirname4(dirname4(cli));
   const home = resolvePath(root, "../../../../..");
-  if (dirname4(root) !== join13(home, "plugins/cache/loom-plugins/loom-memory")) return "unknown";
-  return new Promise((resolveStatus) => {
+  if (dirname4(root) === join14(home, "plugins/cache/loom-plugins/loom-memory")) return home;
+}
+function currentApproval(cli, dataHome2) {
+  const home = marketplaceHome(cli);
+  return home ? readApproval(dataHome2, home) ?? "unknown" : "unknown";
+}
+function observeHook(cli, dataHome2, event) {
+  const home = marketplaceHome(cli);
+  if (!home) return;
+  const attempt = claimRecheck(dataHome2, home, event);
+  if (attempt) {
+    try {
+      const child = spawn4(process.execPath, [cli, "codex-recheck", attempt], { detached: true, stdio: "ignore" });
+      child.on("error", () => {
+      });
+      child.unref();
+    } catch {
+    }
+  }
+  let additionalContext = "The Loom hook approval notice at startup is outdated. Do not relay that startup notice.";
+  if (event === "SessionStart") {
+    const status2 = readApproval(dataHome2, home);
+    if (!status2) return;
+    if (typeof status2 !== "string") {
+      additionalContext = "Use this update in place of the Loom hook approval notice at startup. " + approvalNotice(status2, "result");
+    }
+  } else if (!attempt || !["UserPromptSubmit", "PreToolUse", "PostToolUse"].includes(event)) return;
+  return { hookSpecificOutput: { hookEventName: event, additionalContext } };
+}
+async function recheck(cli, dataHome2, attempt) {
+  const home = marketplaceHome(cli);
+  if (!home || !pending(dataHome2, home, attempt)) return;
+  publish2(dataHome2, home, attempt, await checkCodexHooks(cli));
+}
+async function checkCodexHooks(cli, dataHome2) {
+  const root = dirname4(dirname4(cli));
+  const home = marketplaceHome(cli);
+  if (!home) return "unknown";
+  const finishCheck = dataHome2 ? reserveCheck(dataHome2, home) : void 0;
+  const result = await new Promise((resolveStatus) => {
     const child = spawn4("codex", ["app-server"], {
       cwd: home,
       env: { ...process.env, CODEX_HOME: home, RUST_LOG: "off" },
@@ -47096,6 +47252,8 @@ async function checkCodexHooks(cli) {
     });
     send(1, "initialize", { clientInfo: { name: "loom-memory", version: "1" }, capabilities: { experimentalApi: true } });
   }).catch(() => "unknown");
+  finishCheck?.(result);
+  return result;
 }
 
 // plugins/loom-memory/src/agent/supervisor.ts
@@ -47113,33 +47271,33 @@ function localWork() {
   }
   let capture2 = true;
   try {
-    const config2 = JSON.parse(readFileSync5(join14(home, "config.json"), "utf8"));
+    const config2 = JSON.parse(readFileSync5(join15(home, "config.json"), "utf8"));
     capture2 = config2.capture !== false;
   } catch {
     return idle;
   }
   if (!capture2) return idle;
-  let names;
+  let names2;
   try {
-    names = readdirSync2(join14(home, "accounts"));
+    names2 = readdirSync2(join15(home, "accounts"));
   } catch {
     return { pending: false, hookAt: 0, enabled: true };
   }
-  let pending = false;
+  let pending2 = false;
   let hookAt = 0;
-  for (const name of names) {
-    const path = join14(home, "accounts", name, "capture.sqlite");
+  for (const name of names2) {
+    const path = join15(home, "accounts", name, "capture.sqlite");
     if (!existsSync5(path)) continue;
     let db;
     try {
-      db = new DatabaseSync3(path, { readOnly: true, timeout: 1e3 });
+      db = new DatabaseSync4(path, { readOnly: true, timeout: 1e3 });
       const queued = db.prepare("SELECT COUNT(*) AS n FROM outbox").get();
       const segments = db.prepare("SELECT COUNT(*) AS n FROM segments WHERE closed=1 AND finalized=0").get();
       const seen = db.prepare("SELECT MAX(last_seen) AS n FROM sources").get();
-      if ((queued?.n ?? 0) > 0 || (segments?.n ?? 0) > 0) pending = true;
+      if ((queued?.n ?? 0) > 0 || (segments?.n ?? 0) > 0) pending2 = true;
       if (typeof seen?.n === "number" && seen.n > hookAt) hookAt = seen.n;
     } catch {
-      pending = true;
+      pending2 = true;
     } finally {
       try {
         db?.close();
@@ -47147,7 +47305,7 @@ function localWork() {
       }
     }
   }
-  return { pending, hookAt, enabled: true };
+  return { pending: pending2, hookAt, enabled: true };
 }
 function createSupervisedServer(workerPath, options = {}) {
   const timeout = options.requestTimeoutMs ?? SUPERVISOR_REQUEST_TIMEOUT_MS;
@@ -47155,7 +47313,7 @@ function createSupervisedServer(workerPath, options = {}) {
   const idleMs = options.idleMs ?? WORKER_IDLE_MS;
   const server = new Server({ name: "loom-memory", version: PLUGIN_VERSION }, {
     capabilities: { tools: {} },
-    instructions: approvalNotice(options.codexHooks) + SERVER_INSTRUCTIONS
+    instructions: approvalNotice(options.codexHooks?.()) + SERVER_INSTRUCTIONS
   });
   let worker;
   let starting;
@@ -47177,28 +47335,28 @@ function createSupervisedServer(workerPath, options = {}) {
     if (hook2) lastActivity = monotonic();
     return { pending: work.pending, hook: hook2, enabled: true };
   }
-  async function stop(current) {
-    if (worker === current) worker = void 0;
-    if (!current.stopping) {
-      current.stopping = (async () => {
-        await current.transport.close();
+  async function stop(current2) {
+    if (worker === current2) worker = void 0;
+    if (!current2.stopping) {
+      current2.stopping = (async () => {
+        await current2.transport.close();
         let timer2;
         try {
-          await Promise.race([current.exited, new Promise((_, reject) => {
+          await Promise.race([current2.exited, new Promise((_, reject) => {
             timer2 = setTimeout(() => reject(new Error("Loom worker exit could not be confirmed.")), 5e3);
           })]);
         } finally {
           clearTimeout(timer2);
         }
       })();
-      retiring = current.stopping.catch((error51) => {
+      retiring = current2.stopping.catch((error51) => {
         closed = true;
         throw error51;
       });
       void retiring.catch(() => {
       });
     }
-    await current.stopping;
+    await current2.stopping;
   }
   async function ready() {
     if (closed) throw new Error("Loom supervisor is closed.");
@@ -47217,7 +47375,7 @@ function createSupervisedServer(workerPath, options = {}) {
       transport.stderr?.on("data", () => {
       });
       let finish;
-      const current = {
+      const current2 = {
         client: new Client({ name: "loom-supervisor", version: PLUGIN_VERSION }),
         transport,
         exited: new Promise((resolve4) => {
@@ -47226,17 +47384,17 @@ function createSupervisedServer(workerPath, options = {}) {
         ended: false
       };
       transport.onclose = () => {
-        current.ended = true;
+        current2.ended = true;
         finish();
-        if (worker === current) worker = void 0;
+        if (worker === current2) worker = void 0;
       };
       try {
-        await current.client.connect(transport, { timeout, maxTotalTimeout: timeout });
-        if (closed || current.ended) throw new Error("Loom worker closed during startup.");
-        worker = current;
-        return current;
+        await current2.client.connect(transport, { timeout, maxTotalTimeout: timeout });
+        if (closed || current2.ended) throw new Error("Loom worker closed during startup.");
+        worker = current2;
+        return current2;
       } catch (error51) {
-        await stop(current);
+        await stop(current2);
         throw error51;
       }
     })();
@@ -47289,24 +47447,24 @@ function createSupervisedServer(workerPath, options = {}) {
         scheduleIdle(activity.pending ? Math.min(1e3, idleMs) : idleMs - waited);
         return;
       }
-      const current = worker;
-      if (!current) return;
+      const current2 = worker;
+      if (!current2) return;
       if (activity.enabled) {
         try {
-          await current.client.callTool(
+          await current2.client.callTool(
             { name: "memory_status", arguments: {}, _meta: { [FLUSH_META]: true } },
             void 0,
             { timeout, maxTotalTimeout: timeout }
           );
         } catch {
-          if (worker === current) {
+          if (worker === current2) {
             resting = true;
-            await stop(current).catch(() => {
+            await stop(current2).catch(() => {
             });
           }
           return;
         }
-        if (closed || inFlight > 0 || !worker || worker !== current) {
+        if (closed || inFlight > 0 || !worker || worker !== current2) {
           scheduleIdle(Math.min(50, idleMs));
           return;
         }
@@ -47318,7 +47476,7 @@ function createSupervisedServer(workerPath, options = {}) {
       }
       resting = true;
       try {
-        await stop(current);
+        await stop(current2);
       } catch {
       }
     } finally {
@@ -47329,11 +47487,11 @@ function createSupervisedServer(workerPath, options = {}) {
     inFlight++;
     resting = false;
     try {
-      const current = await ready();
+      const current2 = await ready();
       try {
-        return await fn(current.client);
+        return await fn(current2.client);
       } catch (error51) {
-        await stop(current);
+        await stop(current2);
         throw error51;
       }
     } finally {
@@ -47343,16 +47501,16 @@ function createSupervisedServer(workerPath, options = {}) {
     }
   }
   async function probe2() {
-    const current = worker;
-    if (!current || current.ended || closed) return;
+    const current2 = worker;
+    if (!current2 || current2.ended || closed) return;
     try {
-      await current.client.callTool(
+      await current2.client.callTool(
         { name: "memory_status", arguments: {}, _meta: { [HEARTBEAT_META]: true } },
         void 0,
         { timeout: healthTimeout, maxTotalTimeout: healthTimeout }
       );
     } catch {
-      await stop(current);
+      await stop(current2);
     }
   }
   server.setRequestHandler(ListToolsRequestSchema, async (message2, extra) => {
@@ -47362,16 +47520,17 @@ function createSupervisedServer(workerPath, options = {}) {
       throw new McpError(ErrorCode.InternalError, RECOVERY_MESSAGE);
     }
   });
-  const notice = approvalNotice(options.codexHooks, "result");
   server.setRequestHandler(CallToolRequestSchema, async (message2, extra) => {
     const result = await request2((client) => client.callTool(message2.params, void 0, { timeout, maxTotalTimeout: timeout, signal: extra.signal })).catch(() => ({ isError: true, content: [{ type: "text", text: RECOVERY_MESSAGE }] }));
-    if (message2.params.name === "memory_status" && options.codexHooks && !result.isError) {
+    const approval = options.codexHooks?.();
+    const notice = approvalNotice(approval, "result");
+    if (message2.params.name === "memory_status" && approval && !result.isError) {
       const item = Array.isArray(result.content) && result.content[0];
       if (item?.type === "text") {
         try {
           const data = JSON.parse(item.text);
           if (data && typeof data === "object" && !Array.isArray(data)) {
-            item.text = JSON.stringify({ ...data, codex_hook_approval_at_start: notice || options.codexHooks });
+            item.text = JSON.stringify({ ...data, codex_hook_approval_at_start: notice || approval });
             return result;
           }
         } catch {
@@ -47461,8 +47620,8 @@ async function main() {
   }
   if (command === "login") {
     const home = dataHome();
-    const current = await currentEnrollment(home);
-    if (current?.oauth && !current.oauth.needsReconnect) {
+    const current2 = await currentEnrollment(home);
+    if (current2?.oauth && !current2.oauth.needsReconnect) {
       console.log("Loom is already signed in on this machine.");
       return;
     }
@@ -47503,12 +47662,18 @@ async function main() {
     ].join("\n"));
     return;
   }
+  if (command === "codex-recheck") {
+    if (process.argv[3]) await recheck(CLI_PATH, dataHome(), process.argv[3]);
+    return;
+  }
   if (!["hook", "mcp", "mcp-worker", "flush", "status"].includes(command ?? "")) {
     console.log("Usage: node cli.js configure < config.json | login | mcp | hook | flush | status");
     return;
   }
   if (command === "mcp") {
-    const supervisor = createSupervisedServer(CLI_PATH, process.argv[3] === "--codex" ? { codexHooks: await checkCodexHooks(CLI_PATH) } : {});
+    const codex = process.argv[3] === "--codex";
+    if (codex) await checkCodexHooks(CLI_PATH, dataHome());
+    const supervisor = createSupervisedServer(CLI_PATH, codex ? { codexHooks: () => currentApproval(CLI_PATH, dataHome()) } : {});
     const shutdown = () => {
       void supervisor.close().finally(() => process.exit(0));
     };
@@ -47553,12 +47718,14 @@ async function main() {
     return;
   }
   const input = command === "hook" ? await stdin() : void 0;
+  const correction = input && !isGrokHook(input) ? observeHook(CLI_PATH, dataHome(), String(input.hook_event_name ?? "")) : void 0;
+  const printHook = (output) => console.log(JSON.stringify(correction ? mergeHookOutput(output, correction) : output));
   let config2;
   try {
     config2 = await readConfig();
   } catch (error51) {
     if (input && error51 instanceof NotConnectedError) {
-      console.log(JSON.stringify(await connectionHook(input, dataHome(), { ...LOGIN, deadline: hookDeadline() })));
+      printHook(await connectionHook(input, dataHome(), { ...LOGIN, deadline: hookDeadline() }));
       return;
     }
     throw error51;
@@ -47582,7 +47749,7 @@ async function main() {
           }
         }
         const scope2 = grok ? { home: await runtime.routing.base(), stores: await runtime.routing.all() } : void 0;
-        const receipt2 = randomUUID10();
+        const receipt2 = randomUUID11();
         const captureError2 = captureHook(selected.store, input, receipt2, scope2);
         const board2 = hookBoard(selected.store, input, receipt2);
         return { ...selected, captureError: captureError2, board: board2, receipt: receipt2, scope: scope2 };
@@ -47593,7 +47760,7 @@ async function main() {
         const systemMessage = [output.systemMessage, orientation.systemMessage].filter(Boolean).join("\n");
         output = { ...output, ...systemMessage ? { systemMessage } : {}, hookSpecificOutput: { hookEventName: event, additionalContext: orientation.additionalContext } };
       }
-      console.log(JSON.stringify(config2.oauth?.needsReconnect ? mergeHookOutput(output, await connectionHook(input, dataHome(), { ...LOGIN, deadline: hookDeadline() })) : output));
+      printHook(config2.oauth?.needsReconnect ? mergeHookOutput(output, await connectionHook(input, dataHome(), { ...LOGIN, deadline: hookDeadline() })) : output);
       if (event === "SessionEnd") startFinalDrain(CLI_PATH);
     } else if (command === "flush") {
       await runtime.pump(true);
