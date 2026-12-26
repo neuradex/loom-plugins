@@ -136,16 +136,20 @@ async function checkTools(call, child, codex) {
   assert.equal(status.queue.events, 0);
   const message = 'Loom session saving and automatic memory recall are off because Codex needs hook approval.';
   if (!codex) {
-    assert.doesNotMatch(init.instructions, /First reply only|hook approval|\/hooks/);
+    assert.doesNotMatch(init.instructions, /First reply only|hook approval|Review hooks/);
     assert(!Object.hasOwn(status, 'codex_hook_approval_at_start'));
     return;
   }
   const notice = status.codex_hook_approval_at_start;
-  assert.match(init.instructions, /^Loom memory search.*First reply only.*hook approval.*\/hooks.*new chat/);
+  const steps = "Restart Codex CLI (same profile), choose Review hooks at startup, approve Loom. Start a new chat.";
+  const listing = '- mcp__loom_memory: ' + init.instructions.split('\n')[0];
+  assert.match(listing, /^- mcp__loom_memory: Loom search\. First reply only.*hook approval/);
+  assert(listing.endsWith(steps + '”'));
+  assert(listing.length <= 250);
   assert.equal(result.content.length, 1);
   assert.match(notice, /If not already told in this conversation/);
   assert(notice.includes(message));
-  assert.match(notice, /same profile.*approve Loom hooks in \/hooks.*new chat/);
+  assert(notice.includes(steps));
   let id = 3;
   const tool = async (name, args, failed = false) => {
     const answer = await call(++id, 'tools/call', {name, arguments:{cwd:home, ...args}});

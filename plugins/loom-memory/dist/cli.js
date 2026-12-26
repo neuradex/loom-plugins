@@ -47169,7 +47169,7 @@ function approvalStatus(value2, root) {
     skipped: blocked.map((row) => events[row.eventName]).sort()
   };
 }
-var steps = "In Codex CLI (same profile), review and approve Loom hooks in /hooks. Start a new chat.";
+var steps = "Restart Codex CLI (same profile), choose Review hooks at startup, approve Loom. Start a new chat.";
 function approvalNotice(status2, target = "startup") {
   if (!status2 || typeof status2 === "string") return "";
   const { skipped } = status2;
@@ -47177,7 +47177,7 @@ function approvalNotice(status2, target = "startup") {
   const recall = skipped.includes("UserPromptSubmit") ? " Auto-recall is off." : "";
   if (target === "startup") {
     const impact2 = all ? "Loom session saving and auto-recall are off pending hook approval." : "Unapproved hooks skip saving. Other hooks can save." + recall;
-    return "Loom memory search. First reply only, say in the user's language: \u201C" + impact2 + " " + steps + "\u201D\n";
+    return "Loom search. First reply only, say in the user's language: \u201C" + impact2 + " " + steps + "\u201D\n";
   }
   const impact = all ? "Loom session saving and automatic memory recall are off because Codex needs hook approval." : "Loom skips saving at " + skipped.join(", ") + " pending hook approval. Other hooks can still save the session." + recall;
   return "If not already told in this conversation, tell the user now in their language, including every step: \u201C" + impact + " " + steps + "\u201D";
