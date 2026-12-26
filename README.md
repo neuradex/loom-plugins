@@ -107,7 +107,7 @@ More detail is in [Privacy and sign-in](docs/PRIVACY.md).
 | **Claude Code** | `claude plugin marketplace update loom-plugins`<br>`claude plugin update loom-memory@loom-plugins` | `claude plugin uninstall loom-memory@loom-plugins` |
 | **Codex** | `codex plugin marketplace upgrade loom-plugins` | `codex plugin remove loom-memory@loom-plugins` |
 
-After updating Loom, Codex may require fresh approval even if the hook commands stayed the same. Exit Codex CLI and restart it with the same profile. If no review prompt appears after restarting, no hooks need approval. Otherwise, choose **Review hooks**. Open each event with **Enter**, check the source (`loom-memory@loom-plugins`) and command, then press **t** only in the hook details to trust that hook. On the event list, **t** can trust all hooks. Start a new conversation after approving Loom.
+After updating Loom, Codex may require fresh approval even if the hook commands stayed the same. Exit Codex CLI and restart it with the same profile. In our tests with Codex CLI 0.177.4, no startup prompt appeared when all hooks were approved. If you see no prompt, check hook approval in the Loom panel or with `memory_status`. If prompted, choose **Review hooks**. Open each event with **Enter**, check the source (`loom-memory@loom-plugins`) and command, then press **t** only in the hook details to trust that hook. On the event list, **t** can trust all hooks. Start a new conversation after approving Loom.
 
 The remove command leaves a [manual Codex setup](docs/HOSTS.md#codex-without-the-marketplace) in place, and it keeps recording. Grok follows Claude Code. See the [changelog](CHANGELOG.md) for what changed.
 

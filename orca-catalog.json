@@ -15,6 +15,45 @@
       },
       "releases": [
         {
+          "version": "1.0.3",
+          "commit": "824780d439c79029745a16f1a003f63c8c46306d",
+          "contentHash": "c8a1d07b376efa0f48013a84f85bca32e816e89ae331b81971cf0ef715c19cd4",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.259",
+          "name": "Loom",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Loom"
+            },
+            {
+              "kind": "commands",
+              "name": "Loom: Show or hide the right sidebar"
+            },
+            {
+              "kind": "commands",
+              "name": "Loom: Show status"
+            },
+            {
+              "kind": "events",
+              "name": "workspace.changed"
+            },
+            {
+              "kind": "hooks",
+              "name": "agent.launch.before"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Loom"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "workspace:read"
+          ]
+        },
+        {
           "version": "1.0.2",
           "commit": "2c633cd5cc8c14cdc5d5e5aa241c3a3322cf077e",
           "contentHash": "0c3f77ba7782fb464ce8bbf6b76a6ce596d0a591fae5c666a4cf85ba9212eb1a",
