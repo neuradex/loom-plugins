@@ -4,9 +4,10 @@ What changed for users of the `loom-memory` plugin, newest first. To update, see
 
 Dates are when the version reached `main`. Versions up to 0.3.1 also have [GitHub releases](https://github.com/neuradex/loom-plugins/releases). A change that was merged without a new version number is listed under the next version.
 
-## Unreleased
+## 0.7.1
 
-- The Codex marketplace plugin now asks the agent to flag skipped Loom hooks once per conversation and explain how to approve them, including after updates.
+- Codex explains how to approve skipped Loom hooks. After you approve them and start a new chat, Loom tells Codex to ignore the old warning, including when your Codex home or plugins folder is a symbolic link.
+- `list_sessions` now lists only meetings and conversations. Documents no longer appear when you ask for all sessions.
 
 ## 0.7.0 (2026-12-24)
 

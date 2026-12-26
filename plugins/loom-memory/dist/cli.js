@@ -44809,7 +44809,7 @@ import { arch, platform, release } from "node:os";
 // plugins/loom-memory/.claude-plugin/plugin.json
 var plugin_default = {
   name: "loom-memory",
-  version: "0.7.0",
+  version: "0.7.1",
   description: "Automatically capture coding experiences and recall Loom memory.",
   author: {
     name: "Neuradex"
@@ -47014,6 +47014,7 @@ var StdioClientTransport = class {
 };
 
 // plugins/loom-memory/src/agent/codex-hooks.ts
+import { realpathSync as realpathSync2 } from "node:fs";
 import { spawn as spawn4 } from "node:child_process";
 import { dirname as dirname4, join as join14, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
@@ -47193,8 +47194,7 @@ function currentApproval(cli, dataHome2) {
 }
 function observeHook(cli, dataHome2, event) {
   const home = marketplaceHome(cli);
-  if (!home) return;
-  const attempt = claimRecheck(dataHome2, home, event);
+  const attempt = home && claimRecheck(dataHome2, home, event);
   if (attempt) {
     try {
       const child = spawn4(process.execPath, [cli, "codex-recheck", attempt], { detached: true, stdio: "ignore" });
@@ -47205,7 +47205,13 @@ function observeHook(cli, dataHome2, event) {
     }
   }
   if (event === "SessionStart") {
-    if (process.env.PLUGIN_ROOT !== dirname4(dirname4(cli))) return;
+    const root = process.env.PLUGIN_ROOT;
+    if (!root || !home && !marketplaceHome(join14(root, "dist/cli.js"))) return;
+    try {
+      if (realpathSync2(root) !== dirname4(dirname4(cli))) return;
+    } catch {
+      return;
+    }
   } else if (!attempt || !["UserPromptSubmit", "PreToolUse", "PostToolUse"].includes(event)) return;
   const additionalContext = "The Loom hook approval notice at startup is outdated. Do not relay that startup notice.";
   return { hookSpecificOutput: { hookEventName: event, additionalContext } };

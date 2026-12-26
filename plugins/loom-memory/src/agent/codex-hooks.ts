@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
@@ -71,8 +72,7 @@ export function currentApproval(cli: string, dataHome: string): HookApproval {
  * child uses that reservation, never a new one. Only some events carry context. */
 export function observeHook(cli: string, dataHome: string, event: string) {
 	const home = marketplaceHome(cli);
-	if (!home) return;
-	const attempt = claimRecheck(dataHome, home, event);
+	const attempt = home && claimRecheck(dataHome, home, event);
 	if (attempt) {
 		try {
 			const child = spawn(process.execPath, [cli, "codex-recheck", attempt], { detached: true, stdio: "ignore" });
@@ -83,7 +83,13 @@ export function observeHook(cli: string, dataHome: string, event: string) {
 	// Codex supplies PLUGIN_ROOT alongside the Claude-compatible variable.
 	// Cancel cached guidance even when SQLite is unavailable.
 	if (event === "SessionStart") {
-		if (process.env.PLUGIN_ROOT !== dirname(dirname(cli))) return;
+		const root = process.env.PLUGIN_ROOT;
+		// Node resolves the entry point. A linked plugins directory can also
+		// move it outside the cache layout, so verify the declared path too.
+		if (!root || (!home && !marketplaceHome(join(root, "dist/cli.js")))) return;
+		try {
+			if (realpathSync(root) !== dirname(dirname(cli))) return;
+		} catch { return; }
 	} else if (!attempt || !["UserPromptSubmit", "PreToolUse", "PostToolUse"].includes(event)) return;
 	const additionalContext = "The Loom hook approval notice at startup is outdated. Do not relay that startup notice.";
 	return { hookSpecificOutput: { hookEventName: event, additionalContext } };

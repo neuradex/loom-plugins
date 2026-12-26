@@ -253,7 +253,7 @@ test('the panel leaves launch internals and the data directory out of the graph 
   assert.ok(readme.includes('empty string'))
   assert.ok(readme.includes('read those variables and chose Personal'))
   assert.ok(readme.includes('both variables were absent'))
-  assert.equal(JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8')).version, '1.0.2')
+  assert.equal(JSON.parse(readFileSync(join(root, 'orca-plugin.json'), 'utf8')).version, '1.0.3')
 })
 
 /** Whole labels from the other two languages. A label that is also inside this language's own line is skipped. */
