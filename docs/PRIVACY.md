@@ -5,7 +5,7 @@ What the plugin records and sends, what it removes first, where data is kept, an
 ## What is recorded
 
 - Only sessions whose hooks run are recorded. The plugin does not search your disk for old sessions.
-- Nothing is recorded or uploaded before you sign in.
+- Loom records and uploads session content only after sign-in. The Codex marketplace plugin can save a [local hook approval check](CODEX_PANEL.md) before sign-in. This check stays on the machine.
 - A session is read from the start of its transcript. If you sign in during a session, or resume an old one later, everything already in that transcript is uploaded.
 - Records are uploaded as the agent wrote them: messages, tool calls with full inputs and results, errors, context compaction, exposed reasoning, and record types the plugin does not know. Nothing is sampled or judged for importance.
 - Subagent sessions are included when the agent tells the plugin where their transcript is.

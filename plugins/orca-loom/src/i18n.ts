@@ -38,10 +38,6 @@ export function runtimeLocale(): string {
   }
 }
 
-/** What a real Orca launch of commit c7d3a9e1 showed: Personal, and no pick. */
-export const LAUNCH_OBSERVED =
-  'On a real launch of commit c7d3a9e1, Personal set LOOM_MEMORY_GRAPH to an empty string and LOOM_MEMORY_GRAPH_ROOT to the workspace path, and loom-memory read those variables and chose Personal. With no pick, both variables were absent.'
-
 /** What repairs a refused sign-in. The panel follows by itself. */
 export const REJECTED_HELP =
   'Loom refused the saved sign-in. loom-memory renews it, or asks for a new sign-in, the next time an agent uses Loom (start any agent session); this panel follows by itself, and Log in appears here if a new sign-in is needed.'
@@ -52,10 +48,6 @@ export const CONFIG_HELP =
 /** Shown with Log in. A sign-in here can retire the token family another computer still uses. */
 export const OTHER_COMPUTER_NOTE =
   'Signing in here can make an existing sign-in on another computer need to sign in again.'
-
-const modeEnvEn =
-  'Should start new agents here with LOOM_MEMORY_GRAPH set, and LOOM_MEMORY_GRAPH_ROOT to this workspace\u2019s real path. loom-memory 0.6.0 uses the graph inside that folder. ' +
-  LAUNCH_OBSERVED
 
 /** Codes the worker puts in status, pick replies and login errors. The values are the codes. */
 export const code = {
@@ -101,8 +93,7 @@ export const code = {
   pickReplaced: 'pick.replaced',
   pickNotKept: 'pick.notKept',
   pickStuck: 'pick.stuck',
-  pickFailed: 'pick.failed',
-  pickSaved: 'pick.saved'
+  pickFailed: 'pick.failed'
 } as const
 
 const en = {
@@ -155,9 +146,15 @@ const en = {
   'button.use': 'Use for this workspace',
   'button.clear': 'Clear pick',
   'mode.off': 'Graph selection is off in Settings.',
-  'mode.env': modeEnvEn,
-  'launch.observed': LAUNCH_OBSERVED,
-  'note.readFrom': 'Read from {home}',
+  'codex.approved': 'Loom approved in Codex',
+  'codex.all': 'Saving and automatic recall are off in Codex',
+  'codex.recall': 'Automatic recall is off in Codex',
+  'codex.modified': 'Loom was updated and needs your approval again.',
+  'codex.waiting': 'Codex is waiting for your approval.',
+  'codex.run': 'Run {command} in a terminal',
+  'codex.review': 'Open {command}, review the Loom entries and approve them',
+  'codex.start': 'Start a new conversation',
+  'codex.asOf': 'As of a Codex conversation started {when}',
   'bar.ok': 'Loom: {account} \u00b7 {where}',
   'bar.signedIn': 'signed in',
   'bar.expired': 'Loom: the access token has expired; it renews the next time an agent uses Loom.',
@@ -215,9 +212,7 @@ const en = {
   [code.pickNotKept]: 'The Loom sign-in changed while the pick was saved; the pick was not kept.',
   [code.pickStuck]:
     'The Loom sign-in changed while the pick was saved, and the pick could not be removed; it will not be used while it matches a credential.',
-  [code.pickFailed]: 'The pick could not be saved; nothing was changed.',
-  [code.pickSaved]:
-    "New agents in this workspace should start with LOOM_MEMORY_GRAPH set to the picked graph and LOOM_MEMORY_GRAPH_ROOT to this workspace's real path. loom-memory 0.6.0 captures to that graph inside the workspace."
+  [code.pickFailed]: 'The pick could not be saved; nothing was changed.'
 }
 
 type Key = keyof typeof en
@@ -273,11 +268,15 @@ const ko: Record<Key, string> = {
   'button.use': '이 작업 공간에 쓰기',
   'button.clear': '선택 지우기',
   'mode.off': '설정에서 그래프 선택이 꺼져 있습니다.',
-  'mode.env':
-    '여기서 새 에이전트는 LOOM_MEMORY_GRAPH와, 이 작업 공간의 실제 경로인 LOOM_MEMORY_GRAPH_ROOT로 시작합니다. loom-memory 0.6.0은 그 폴더 안에서 이 그래프를 씁니다. 커밋 c7d3a9e1의 실제 실행에서 개인은 LOOM_MEMORY_GRAPH를 빈 문자열로, LOOM_MEMORY_GRAPH_ROOT를 작업 공간 경로로 넣었고, loom-memory는 그 변수를 읽어 개인을 골랐습니다. 선택이 없으면 두 변수 모두 없었습니다.',
-  'launch.observed':
-    '커밋 c7d3a9e1의 실제 실행에서 개인은 LOOM_MEMORY_GRAPH를 빈 문자열로, LOOM_MEMORY_GRAPH_ROOT를 작업 공간 경로로 넣었고, loom-memory는 그 변수를 읽어 개인을 골랐습니다. 선택이 없으면 두 변수 모두 없었습니다.',
-  'note.readFrom': '{home}에서 읽음',
+  'codex.approved': 'Codex에서 Loom 승인됨',
+  'codex.all': 'Codex에서 저장과 자동 기억 찾기가 꺼져 있습니다',
+  'codex.recall': 'Codex에서 자동 기억 찾기가 꺼져 있습니다',
+  'codex.modified': 'Loom이 업데이트되어 다시 승인해야 합니다.',
+  'codex.waiting': 'Codex가 승인을 기다리고 있습니다.',
+  'codex.run': '터미널에서 {command} 를 실행합니다',
+  'codex.review': '{command} 를 열어 Loom 항목을 확인하고 승인합니다',
+  'codex.start': '새 대화를 시작합니다',
+  'codex.asOf': '{when}에 시작한 Codex 대화 기준',
   'bar.ok': 'Loom: {account} \u00b7 {where}',
   'bar.signedIn': '로그인됨',
   'bar.expired': 'Loom: 액세스 토큰이 만료되었습니다. 에이전트가 다음에 Loom을 쓰면 갱신됩니다.',
@@ -332,9 +331,7 @@ const ko: Record<Key, string> = {
   [code.pickReplaced]: '선택을 저장하는 동안 Loom 로그인이 바뀌었고, 이 작업 공간의 더 새로운 선택이 대신 들어갔습니다.',
   [code.pickNotKept]: '선택을 저장하는 동안 Loom 로그인이 바뀌어, 선택은 보관되지 않았습니다.',
   [code.pickStuck]: '선택을 저장하는 동안 Loom 로그인이 바뀌었고, 선택을 지우지 못했습니다. 자격 증명과 일치하는 동안은 쓰이지 않습니다.',
-  [code.pickFailed]: '선택을 저장하지 못했습니다. 바뀐 것은 없습니다.',
-  [code.pickSaved]:
-    '이 작업 공간의 새 에이전트는 LOOM_MEMORY_GRAPH에 고른 그래프를, LOOM_MEMORY_GRAPH_ROOT에 이 작업 공간의 실제 경로를 넣고 시작합니다. loom-memory 0.6.0은 작업 공간 안에서 그 그래프에 기록합니다.'
+  [code.pickFailed]: '선택을 저장하지 못했습니다. 바뀐 것은 없습니다.'
 }
 
 const ja: Record<Key, string> = {
@@ -388,11 +385,15 @@ const ja: Record<Key, string> = {
   'button.use': 'このワークスペースで使う',
   'button.clear': '選択を解除',
   'mode.off': '設定でグラフ選択がオフです。',
-  'mode.env':
-    'ここでの新しいエージェントは LOOM_MEMORY_GRAPH と、このワークスペースの実パスである LOOM_MEMORY_GRAPH_ROOT で始まります。loom-memory 0.6.0 はそのフォルダの中でこのグラフを使います。コミット c7d3a9e1 の実際の起動では、個人は LOOM_MEMORY_GRAPH を空文字に、LOOM_MEMORY_GRAPH_ROOT をワークスペースのパスにし、loom-memory はその変数を読んで個人を選びました。選択がなければ両方の変数はありませんでした。',
-  'launch.observed':
-    'コミット c7d3a9e1 の実際の起動では、個人は LOOM_MEMORY_GRAPH を空文字に、LOOM_MEMORY_GRAPH_ROOT をワークスペースのパスにし、loom-memory はその変数を読んで個人を選びました。選択がなければ両方の変数はありませんでした。',
-  'note.readFrom': '{home} から読んだ',
+  'codex.approved': 'Codex で Loom を承認済み',
+  'codex.all': 'Codex で保存と記憶の自動検索がオフになっています',
+  'codex.recall': 'Codex で記憶の自動検索がオフになっています',
+  'codex.modified': 'Loom が更新されたため、もう一度承認が必要です。',
+  'codex.waiting': 'Codex が承認を待っています。',
+  'codex.run': 'ターミナルで {command} を実行します',
+  'codex.review': '{command} を開き、Loom の項目を確認して承認します',
+  'codex.start': '新しい会話を始めます',
+  'codex.asOf': '{when}に開始した Codex の会話時点',
   'bar.ok': 'Loom: {account} \u00b7 {where}',
   'bar.signedIn': 'ログイン中',
   'bar.expired': 'Loom: アクセストークンの期限が切れました。エージェントが次にLoomを使うと更新されます。',
@@ -447,9 +448,7 @@ const ja: Record<Key, string> = {
   [code.pickReplaced]: '選択の保存中に Loom のログインが変わり、このワークスペースのより新しい選択が代わりに入りました。',
   [code.pickNotKept]: '選択の保存中に Loom のログインが変わったため、選択は保存されませんでした。',
   [code.pickStuck]: '選択の保存中に Loom のログインが変わり、選択を消せませんでした。資格情報と一致する間は使われません。',
-  [code.pickFailed]: '選択を保存できませんでした。変更はありません。',
-  [code.pickSaved]:
-    'このワークスペースの新しいエージェントは、LOOM_MEMORY_GRAPH に選んだグラフ、LOOM_MEMORY_GRAPH_ROOT にこのワークスペースの実パスを入れて始まります。loom-memory 0.6.0 はワークスペースの中でそのグラフに記録します。'
+  [code.pickFailed]: '選択を保存できませんでした。変更はありません。'
 }
 
 const copy: Record<Lang, Record<Key, string>> = { en, ko, ja }

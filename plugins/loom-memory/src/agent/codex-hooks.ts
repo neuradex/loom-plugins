@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
+import { reserveCheck } from "./codex-record.js";
 
 const events = {
 	sessionStart: "SessionStart", userPromptSubmit: "UserPromptSubmit", stop: "Stop", sessionEnd: "SessionEnd",
@@ -16,7 +17,7 @@ const entry = z.object({ errors: z.array(z.unknown()).length(0), hooks: z.array(
 	pluginId: z.string().nullable(), sourcePath: z.string(),
 }).passthrough()) });
 
-export type HookApproval = "unknown" | "approved" | { skipped: string[] };
+export type HookApproval = "unknown" | "approved" | { state: "modified" | "untrusted"; skipped: string[] };
 
 /** Only report a complete snapshot of this installation. Never quote hook commands,
  * config values, paths or diagnostics in the model context. */
@@ -30,7 +31,10 @@ export function approvalStatus(value: unknown, root: string): HookApproval {
 	if (!rows.success || rows.data.length !== count || new Set(rows.data.map(row => row.eventName)).size !== count) return "unknown";
 	const blocked = rows.data.filter(row => row.trustStatus === "untrusted" || row.trustStatus === "modified");
 	if (!blocked.length) return "approved";
-	return { skipped: blocked.map(row => events[row.eventName]).sort() };
+	return {
+		state: blocked.every(row => row.trustStatus === "modified") ? "modified" : "untrusted",
+		skipped: blocked.map(row => events[row.eventName]).sort(),
+	};
 }
 
 const steps = "In Codex CLI (same profile), review and approve Loom hooks in /hooks. Start a new chat.";
@@ -57,11 +61,12 @@ export function approvalNotice(status?: HookApproval, target: "startup" | "resul
 /** Codex filters the MCP environment, including CODEX_HOME. Recover it only
  * from the marketplace cache layout. Ask Codex itself to evaluate both hashes.
  * No threads, config reads via RPC, trust edits or model requests. */
-export async function checkCodexHooks(cli: string): Promise<HookApproval> {
+export async function checkCodexHooks(cli: string, dataHome?: string): Promise<HookApproval> {
 	const root = dirname(dirname(cli));
 	const home = resolvePath(root, "../../../../..");
 	if (dirname(root) !== join(home, "plugins/cache/loom-plugins/loom-memory")) return "unknown";
-	return new Promise<HookApproval>(resolveStatus => {
+	const publish = dataHome ? reserveCheck(dataHome, home) : undefined;
+	const result = await new Promise<HookApproval>(resolveStatus => {
 		const child = spawn("codex", ["app-server"], {
 			cwd: home, env: { ...process.env, CODEX_HOME: home, RUST_LOG: "off" }, stdio: ["pipe", "pipe", "ignore"],
 		});
@@ -87,4 +92,6 @@ export async function checkCodexHooks(cli: string): Promise<HookApproval> {
 		});
 		send(1, "initialize", { clientInfo: { name: "loom-memory", version: "1" }, capabilities: { experimentalApi: true } });
 	}).catch(() => "unknown" as const);
+	publish?.(result);
+	return result;
 }

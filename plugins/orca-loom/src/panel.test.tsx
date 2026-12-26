@@ -1,13 +1,14 @@
 import type { PluginRequests } from 'orca'
 import { afterEach, assert, hostError, mockHost, mount, mountWorker, test, type TestPanel, type TestWorker } from 'orca/testing'
 import { readFileSync, realpathSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { fakeLoom, makeHome } from './fixtures/home.ts'
 import { EXPIRED, REMOTE, SIGNED_IN, SIGNED_OUT } from './fixtures/status.ts'
 import * as panel from './panel.tsx'
 import { say, relativeTime, type Lang } from './i18n.ts'
-import { CONFIG_HELP, LAUNCH_OBSERVED, OTHER_COMPUTER_NOTE, PERSONAL, REJECTED_HELP } from './panel.tsx'
+import { CONFIG_HELP, OTHER_COMPUTER_NOTE, PERSONAL, REJECTED_HELP } from './panel.tsx'
 import * as main from './worker.ts'
 
 let view: TestPanel | undefined
@@ -233,10 +234,11 @@ function japaneseDefaultLocale(): () => void {
   }
 }
 
-test('the panel states the two checked launches and no longer says a launch is unchecked', async () => {
+test('the panel leaves launch internals and the data directory out of the graph controls', async () => {
   view = await mount(panel, { host: mockHost({ requests: { 'loom.status': () => SIGNED_IN } }) })
   const tree = JSON.stringify(view.tree())
-  assert.ok(tree.includes(LAUNCH_OBSERVED), tree)
+  assert.ok(!tree.includes('c7d3a9e1') && !tree.includes('LOOM_MEMORY_GRAPH'), tree)
+  assert.ok(!tree.includes(SIGNED_IN.home), tree)
   assert.ok(!tree.includes('not yet checked'), tree)
   assert.ok(!tree.includes('has not been checked'), tree)
   const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -446,6 +448,29 @@ test('the language setting overrides Orca without opening the settings screen', 
   assert.ok(!JSON.stringify(view.tree()).includes('Not signed in'))
 })
 
+for (const [locale, line] of [
+  ['ko', '2분 전에 시작한 Codex 대화 기준'],
+  ['en', 'As of a Codex conversation started 2 minutes ago'],
+  ['ja', '2 分前に開始した Codex の会話時点']
+] as const) {
+  test(`Codex approval and elapsed time in ${locale}`, async () => {
+    const checked = Date.now() - 120_000
+    const codex = { kind: 'all', modified: true, checked } as const
+    view = await mount(panel, { locale, host: mockHost({ requests: { 'loom.status': () => ({ ...SIGNED_IN, codex }) } }) })
+    for (const text of [line, 'codex', '/hooks', '1.', '2.', '3.', say(locale, 'codex.all'), say(locale, 'codex.modified'), say(locale, 'codex.start')]) {
+      assert.ok(shows(view, text), text)
+    }
+    await view.post('loom.status', { ...SIGNED_IN, seq: 3, codex: { kind: 'recall', modified: false, checked: checked - 60_000 } })
+    assert.ok(shows(view, say(locale, 'codex.recall')))
+    assert.ok(shows(view, say(locale, 'codex.waiting')))
+    assert.ok(!shows(view, line))
+    await view.post('loom.status', { ...SIGNED_IN, seq: 4, codex: { ...codex, checked: checked - 7 * 86_400_000 } })
+    assert.ok(!shows(view, '/hooks'))
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+  })
+}
+
 test('against the real worker: signed in, picks a graph, the launch gets it', async () => {
   const { home, workspace } = makeHome()
   process.env.LOOM_MEMORY_HOME = home
@@ -463,8 +488,23 @@ test('against the real worker: signed in, picks a graph, the launch gets it', as
   worker = await mountWorker(main, { host })
   view = await mount(panel, { host })
   assert.ok(shows(view, 'someone@example.com'), 'the panel did not get the worker’s status')
+  const db = new DatabaseSync(join(home, 'codex-approval-v1.sqlite'))
+  try {
+    db.exec('CREATE TABLE observations(profile, attempt, checked, version, state, blocked)')
+    db.prepare('INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?)').run(
+      'a'.repeat(64), '11111111-2222-4333-8444-555555555555', Date.now(), '0.7.0', 'untrusted', '["UserPromptSubmit"]'
+    )
+    await view.press({ label: 'Refresh' })
+    assert.ok(shows(view, 'Automatic recall is off in Codex'))
+    assert.ok(!JSON.stringify(view.tree()).includes('a'.repeat(64)))
+    db.exec("UPDATE observations SET state='approved', blocked='[]'")
+    await view.press({ label: 'Refresh' })
+    assert.ok(!shows(view, '/hooks'))
+    assert.ok(shows(view, 'Loom approved in Codex'))
+  } finally { db.close() }
   await view.select({ label: 'Graph' }, 'acme')
   await view.press({ role: 'button', text: 'Use for this workspace' })
+  assert.ok(!JSON.stringify(view.tree()).includes('LOOM_MEMORY_GRAPH'))
   const decision = await worker.hooks.fire('agent.launch.before', {
     agent: 'claude', workspaceId: 'wt-1', workspaceKind: 'worktree', command: 'claude', env: {}
   })

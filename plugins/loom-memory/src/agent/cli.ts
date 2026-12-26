@@ -95,7 +95,7 @@ async function main(): Promise<void> {
 	}
 	if (command === "mcp") {
 		const supervisor = createSupervisedServer(CLI_PATH, process.argv[3] === "--codex"
-			? { codexHooks: await checkCodexHooks(CLI_PATH) } : {});
+			? { codexHooks: await checkCodexHooks(CLI_PATH, dataHome()) } : {});
 		const shutdown = () => { void supervisor.close().finally(() => process.exit(0)); };
 		// The SDK's stdio transport does not close itself on stdin EOF. Without
 		// this, the heartbeat keeps an orphaned supervisor and worker alive.

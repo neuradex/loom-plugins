@@ -375,7 +375,7 @@ it("keeps worker lifetime consistent across random tool-call and idle waits", as
 }, 60_000);
 
 it("includes one recovery notice per affected result while keeping plain and approved clients quiet", async () => {
-	const partial = { skipped: ["UserPromptSubmit"] };
+	const partial = { state: "untrusted" as const, skipped: ["UserPromptSubmit"] };
 	for (const state of [undefined, "unknown", "approved", partial] as const) {
 		const { client } = await fixture(state ? { codexHooks: state } : {});
 		const count = state === partial ? 1 : 0;
@@ -394,7 +394,7 @@ it("includes one recovery notice per affected result while keeping plain and app
 }, 15000);
 
 it("keeps the supervisor recovery error and the notice when a worker times out", async () => {
-	const codexHooks = { skipped: ["Stop"] };
+	const codexHooks = { state: "untrusted" as const, skipped: ["Stop"] };
 	const f = await fixture({ capture: true, codexHooks });
 	holdCaptureLock(f.home, f.supervisor.workerPid!, f.config);
 	const failed = await f.client.callTool({ name: "memory_status", arguments: {} });

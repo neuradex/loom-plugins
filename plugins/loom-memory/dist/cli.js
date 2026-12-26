@@ -15033,7 +15033,7 @@ var require_cross_spawn = __commonJS({
 });
 
 // plugins/loom-memory/src/agent/cli.ts
-import { randomUUID as randomUUID10 } from "node:crypto";
+import { randomUUID as randomUUID11 } from "node:crypto";
 
 // plugins/loom-memory/src/agent/auth.ts
 import { access, lstat, mkdir as mkdir2, open, readFile as readFile2, realpath, rename as rename2, rm as rm2, stat, writeFile as writeFile2 } from "node:fs/promises";
@@ -46171,8 +46171,8 @@ function mergeHookOutput(output, extra) {
 
 // plugins/loom-memory/src/agent/supervisor.ts
 import { existsSync as existsSync5, readdirSync as readdirSync2, readFileSync as readFileSync5 } from "node:fs";
-import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
-import { join as join14 } from "node:path";
+import { DatabaseSync as DatabaseSync4 } from "node:sqlite";
+import { join as join15 } from "node:path";
 
 // node_modules/@modelcontextprotocol/sdk/dist/esm/experimental/tasks/client.js
 var ExperimentalClientTasks = class {
@@ -47015,8 +47015,73 @@ var StdioClientTransport = class {
 
 // plugins/loom-memory/src/agent/codex-hooks.ts
 import { spawn as spawn4 } from "node:child_process";
-import { dirname as dirname4, join as join13, resolve as resolvePath } from "node:path";
+import { dirname as dirname4, join as join14, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
+
+// plugins/loom-memory/src/agent/codex-record.ts
+import { createHash as createHash4, randomUUID as randomUUID10 } from "node:crypto";
+import { lstatSync as lstatSync2, mkdirSync as mkdirSync3, statSync as statSync7 } from "node:fs";
+import { join as join13 } from "node:path";
+import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
+function profileKey(home) {
+  const { dev, ino, birthtimeNs } = statSync7(home, { bigint: true });
+  if (!ino) throw new Error("No directory identity");
+  return createHash4("sha256").update(`codex-home:${dev}:${ino}:${birthtimeNs}`).digest("hex");
+}
+function writeObservation(home, action) {
+  mkdirSync3(home, { recursive: true, mode: 448 });
+  const file2 = join13(home, "codex-approval-v1.sqlite");
+  for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+    const stat4 = lstatSync2(file2 + suffix, { throwIfNoEntry: false });
+    if (stat4 && (!stat4.isFile() || stat4.nlink !== 1 || stat4.size > 1024 * 1024)) throw new Error("Invalid observation file");
+  }
+  const db = new DatabaseSync3(file2);
+  try {
+    db.exec("PRAGMA busy_timeout=250; PRAGMA trusted_schema=OFF; BEGIN IMMEDIATE");
+    if (db.prepare("PRAGMA user_version").get()?.user_version !== 0) throw new Error("Unknown format");
+    const objects = db.prepare("SELECT type, name FROM sqlite_schema LIMIT 2").all();
+    if (objects.length && (objects.length !== 1 || objects[0]?.type !== "table" || objects[0].name !== "observations")) {
+      throw new Error("Unknown schema");
+    }
+    db.exec(`CREATE TABLE IF NOT EXISTS observations(
+			profile TEXT PRIMARY KEY, attempt TEXT, checked INTEGER, version TEXT, state TEXT, blocked TEXT
+		) STRICT, WITHOUT ROWID`);
+    action(db);
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+  }
+}
+function reserveCheck(home, codexHome) {
+  try {
+    const profile = profileKey(codexHome);
+    const attempt = randomUUID10();
+    writeObservation(home, (db) => {
+      const now = Date.now();
+      db.prepare("DELETE FROM observations WHERE checked <= ?").run(now - 7 * 864e5);
+      db.prepare("INSERT OR REPLACE INTO observations VALUES (?,?,?,?,'unknown','[]')").run(profile, attempt, now, PLUGIN_VERSION);
+    });
+    let finished = false;
+    return (answer) => {
+      if (finished) return;
+      finished = true;
+      if (answer === "unknown") return;
+      const state = answer === "approved" ? answer : answer.state;
+      const blocked = answer === "approved" ? [] : answer.skipped;
+      try {
+        writeObservation(home, (db) => {
+          db.prepare("UPDATE observations SET state=?, blocked=? WHERE profile=? AND attempt=? AND state='unknown'").run(state, JSON.stringify(blocked), profile, attempt);
+        });
+      } catch {
+      }
+    };
+  } catch {
+    return () => {
+    };
+  }
+}
+
+// plugins/loom-memory/src/agent/codex-hooks.ts
 var events = {
   sessionStart: "SessionStart",
   userPromptSubmit: "UserPromptSubmit",
@@ -47042,13 +47107,16 @@ function approvalStatus(value2, root) {
   const parsed = entry.safeParse(value2);
   if (!parsed.success) return "unknown";
   const own = parsed.data.hooks.filter((item) => item.pluginId === "loom-memory@loom-plugins");
-  if (own.some((item) => item.sourcePath !== join13(root, "hooks/hooks.json"))) return "unknown";
+  if (own.some((item) => item.sourcePath !== join14(root, "hooks/hooks.json"))) return "unknown";
   const rows = external_exports.array(hook).safeParse(own);
   const count = Object.keys(events).length;
   if (!rows.success || rows.data.length !== count || new Set(rows.data.map((row) => row.eventName)).size !== count) return "unknown";
   const blocked = rows.data.filter((row) => row.trustStatus === "untrusted" || row.trustStatus === "modified");
   if (!blocked.length) return "approved";
-  return { skipped: blocked.map((row) => events[row.eventName]).sort() };
+  return {
+    state: blocked.every((row) => row.trustStatus === "modified") ? "modified" : "untrusted",
+    skipped: blocked.map((row) => events[row.eventName]).sort()
+  };
 }
 var steps = "In Codex CLI (same profile), review and approve Loom hooks in /hooks. Start a new chat.";
 function approvalNotice(status2, target = "startup") {
@@ -47063,11 +47131,12 @@ function approvalNotice(status2, target = "startup") {
   const impact = all ? "Loom session saving and automatic memory recall are off because Codex needs hook approval." : "Loom skips saving at " + skipped.join(", ") + " pending hook approval. Other hooks can still save the session." + recall;
   return "If not already told in this conversation, tell the user now in their language, including every step: \u201C" + impact + " " + steps + "\u201D";
 }
-async function checkCodexHooks(cli) {
+async function checkCodexHooks(cli, dataHome2) {
   const root = dirname4(dirname4(cli));
   const home = resolvePath(root, "../../../../..");
-  if (dirname4(root) !== join13(home, "plugins/cache/loom-plugins/loom-memory")) return "unknown";
-  return new Promise((resolveStatus) => {
+  if (dirname4(root) !== join14(home, "plugins/cache/loom-plugins/loom-memory")) return "unknown";
+  const publish2 = dataHome2 ? reserveCheck(dataHome2, home) : void 0;
+  const result = await new Promise((resolveStatus) => {
     const child = spawn4("codex", ["app-server"], {
       cwd: home,
       env: { ...process.env, CODEX_HOME: home, RUST_LOG: "off" },
@@ -47096,6 +47165,8 @@ async function checkCodexHooks(cli) {
     });
     send(1, "initialize", { clientInfo: { name: "loom-memory", version: "1" }, capabilities: { experimentalApi: true } });
   }).catch(() => "unknown");
+  publish2?.(result);
+  return result;
 }
 
 // plugins/loom-memory/src/agent/supervisor.ts
@@ -47113,7 +47184,7 @@ function localWork() {
   }
   let capture2 = true;
   try {
-    const config2 = JSON.parse(readFileSync5(join14(home, "config.json"), "utf8"));
+    const config2 = JSON.parse(readFileSync5(join15(home, "config.json"), "utf8"));
     capture2 = config2.capture !== false;
   } catch {
     return idle;
@@ -47121,18 +47192,18 @@ function localWork() {
   if (!capture2) return idle;
   let names;
   try {
-    names = readdirSync2(join14(home, "accounts"));
+    names = readdirSync2(join15(home, "accounts"));
   } catch {
     return { pending: false, hookAt: 0, enabled: true };
   }
   let pending = false;
   let hookAt = 0;
   for (const name of names) {
-    const path = join14(home, "accounts", name, "capture.sqlite");
+    const path = join15(home, "accounts", name, "capture.sqlite");
     if (!existsSync5(path)) continue;
     let db;
     try {
-      db = new DatabaseSync3(path, { readOnly: true, timeout: 1e3 });
+      db = new DatabaseSync4(path, { readOnly: true, timeout: 1e3 });
       const queued = db.prepare("SELECT COUNT(*) AS n FROM outbox").get();
       const segments = db.prepare("SELECT COUNT(*) AS n FROM segments WHERE closed=1 AND finalized=0").get();
       const seen = db.prepare("SELECT MAX(last_seen) AS n FROM sources").get();
@@ -47508,7 +47579,7 @@ async function main() {
     return;
   }
   if (command === "mcp") {
-    const supervisor = createSupervisedServer(CLI_PATH, process.argv[3] === "--codex" ? { codexHooks: await checkCodexHooks(CLI_PATH) } : {});
+    const supervisor = createSupervisedServer(CLI_PATH, process.argv[3] === "--codex" ? { codexHooks: await checkCodexHooks(CLI_PATH, dataHome()) } : {});
     const shutdown = () => {
       void supervisor.close().finally(() => process.exit(0));
     };
@@ -47582,7 +47653,7 @@ async function main() {
           }
         }
         const scope2 = grok ? { home: await runtime.routing.base(), stores: await runtime.routing.all() } : void 0;
-        const receipt2 = randomUUID10();
+        const receipt2 = randomUUID11();
         const captureError2 = captureHook(selected.store, input, receipt2, scope2);
         const board2 = hookBoard(selected.store, input, receipt2);
         return { ...selected, captureError: captureError2, board: board2, receipt: receipt2, scope: scope2 };
