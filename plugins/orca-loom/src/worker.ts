@@ -8,6 +8,7 @@
 // language the panel reported, else the language that panel chose. This process's locale is
 // not an input. Orca does not give its UI language to the worker.
 import type { OrcaWorkerApi } from 'orca/worker'
+import { readCodex } from './codex.ts'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, lstatSync, readlinkSync, statSync, watch, type FSWatcher } from 'node:fs'
 import { realpath } from 'node:fs/promises'
@@ -504,6 +505,7 @@ export default function activate(orca: OrcaWorkerApi): Promise<void> {
     const result: LoomStatus = {
       seq: mine,
       checkedAt: Date.now(),
+      codex: await readCodex(home),
       home,
       connection,
       accountName: listed?.accountName ?? null,

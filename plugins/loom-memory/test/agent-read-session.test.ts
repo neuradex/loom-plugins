@@ -427,6 +427,29 @@ describe("memory_search points at read_session", () => {
 
 describe("session discovery", () => {
 	const recall = Response.json({ candidate_lines: ['<knowledge id="1">A decision</knowledge>'], candidates: [{ ref: "kn:1", label: "A decision" }] });
+	it.each([
+		{ kind: "any", kinds: ["meeting", "conversation"], ids: ["chat", "meeting:m"] },
+		{ kind: "meeting", kinds: ["meeting"], ids: ["meeting:m"] },
+		{ kind: "conversation", kinds: ["conversation"], ids: ["chat"] },
+	])("list_sessions filters $kind on the server", async ({ kind, kinds, ids }) => {
+		const row = { title: null, participants: [], topics: [], readable: true, ended_at: null };
+		const rows = [
+			{ ...row, kind: "conversation", session_id: "chat", started_at: "2026-01-03T00:00:00Z" },
+			{ ...row, kind: "document", session_id: "doc", started_at: "2026-01-02T00:00:00Z" },
+			{ ...row, kind: "meeting", session_id: "meeting:m", started_at: "2026-01-01T00:00:00Z" },
+		];
+		const { call, requests } = await fixture({
+			"/retrieve/sessions": body => Response.json({
+				sessions: body.kinds === undefined ? rows : rows.filter(r => body.kinds.includes(r.kind)),
+				next_cursor: null,
+			}),
+		});
+		const result = await call("list_sessions", { kind });
+		expect(result.isError).toBe(false);
+		expect.soft(requests.map(r => r.body)).toEqual([{ kinds, limit: 20 }]);
+		expect(result.json.sessions.map((s: { session_id: string }) => s.session_id)).toEqual(ids);
+	});
+
 	it("scoped calls expose only visible topic refs and keep names on readable meetings", async () => {
 		const row = { kind: "meeting", session_id: "meeting:m", title: "Plan\nA", participants: ["A\u202eB"], started_at: "2026-01-01T00:00:00Z",
 			ended_at: "2026-01-01T00:10:00Z", topics: [{ ref: "tp:7", title: "Topic", extra: "hidden" }], readable: true };
@@ -446,7 +469,7 @@ describe("session discovery", () => {
 		const request = requests.at(-1)!;
 		expect(request.headers.get("authorization")).toBe("Bearer test-token");
 		expect(request.headers.get("x-loom-graph")).toBe("acme/team");
-		expect(request.body).toEqual({ query: "Plan", limit: 50 });
+		expect(request.body).toEqual({ kinds: ["meeting", "conversation"], query: "Plan", limit: 50 });
 		expect((await call("list_sessions", { kind: "meeting", receipt: "00000000-0000-4000-8000-000000000000" })).isError).toBe(true);
 		expect(requests.filter(r => r.path === "/retrieve/sessions")).toHaveLength(1);
 	});

@@ -98,7 +98,7 @@ export async function listSessions(memory: MemoryClient, auth: MemoryAuth, args:
 	const period = parsePeriod(args, defaultTimezone);
 	const timezone = args.timezone?.trim() || defaultTimezone;
 	const page = await memory.sessions(auth, {
-		...(args.kind === "any" ? {} : { kinds: [args.kind] }),
+		kinds: args.kind === "any" ? ["meeting", "conversation"] : [args.kind],
 		...period?.scope,
 		...(args.query ? { query: args.query } : {}),
 		limit: args.limit ?? LIST_DEFAULT_LIMIT,

@@ -3,8 +3,10 @@
 // Visible sentences come from src/i18n.ts. The worker's own text is a stable code, drawn here.
 import {
   atom,
+  Box,
   Button,
   Callout,
+  Code,
   env,
   Heading,
   IconButton,
@@ -24,7 +26,6 @@ import {
 } from 'orca'
 import {
   CONFIG_HELP,
-  LAUNCH_OBSERVED,
   OTHER_COMPUTER_NOTE,
   REJECTED_HELP,
   relativeTime,
@@ -34,7 +35,7 @@ import {
   type Lang
 } from './i18n.ts'
 
-export { CONFIG_HELP, LAUNCH_OBSERVED, OTHER_COMPUTER_NOTE, REJECTED_HELP }
+export { CONFIG_HELP, OTHER_COMPUTER_NOTE, REJECTED_HELP }
 
 /** The Select value for personal memory. Graph slugs never contain ':', so none can be it. */
 export const PERSONAL = ':personal'
@@ -110,7 +111,7 @@ async function pick(clear = false): Promise<void> {
   try {
     const answer = await plugin.request('loom.pickGraph', { workspaceId, graph: fromValue(selectedValue(s)), clear })
     accept(answer.status)
-    set(message, answer.message)
+    set(message, answer.message === 'pick.saved' ? null : answer.message)
     set(choice, null)
   } catch {
     set(message, 'panel.pickFailed')
@@ -198,8 +199,48 @@ function connectionText(lang: Lang, s: LoomStatus): { text: string; tone: 'succe
   }
 }
 
-function modeText(lang: Lang, s: LoomStatus): string {
-  return say(lang, s.graphMode === 'env' ? 'mode.env' : 'mode.off')
+function approval(lang: Lang, notice: LoomStatus['codex']) {
+  if (!notice) return null
+  const { kind, modified, checked } = notice
+  const now = Date.now()
+  if (checked > now || now - checked >= 7 * 86_400_000) return null
+  // Orca does not expose word-break. Join Korean syllables only while drawing
+  // this notice, leaving the command strings and translation catalog untouched.
+  const label = (key: string, vars?: Record<string, string>) => {
+    const text = say(lang, key, vars)
+    return lang === 'ko' ? text.replace(/(?<=[가-힣A-Za-z])(?=[가-힣])/g, '\u2060') : text
+  }
+  if (kind === 'approved') {
+    return (
+      <Row gap="xs">
+        <Text size="xs" tone="success">✓</Text>
+        <Text size="xs" muted>{label('codex.approved')}</Text>
+      </Row>
+    )
+  }
+  const step = (number: string, key: string, command?: string) => {
+    const [before, after] = label(key).split('{command}')
+    return (
+      <Row align="start" gap="xs">
+        <Box shrink={false}><Text>{number}</Text></Box>
+        <Text>{before}{command ? <Code>{command}</Code> : null}{after}</Text>
+      </Row>
+    )
+  }
+  return (
+    <Callout tone="warning" title={label(kind === 'all' ? 'codex.all' : 'codex.recall')}>
+      <Stack gap="xs">
+        <Text>{label(modified ? 'codex.modified' : 'codex.waiting')}</Text>
+        <Stack gap="none">
+          {step('1.', 'codex.run', 'codex')}
+          {/* Keep the startup menu name together in Orca's inline Code. */}
+          {step('2.', 'codex.review', 'Review\u00a0hooks')}
+          {step('3.', 'codex.start')}
+        </Stack>
+        <Text muted size="xs">{label('codex.asOf', { when: relativeTime(checked, now, lang) })}</Text>
+      </Stack>
+    </Callout>
+  )
 }
 
 export default function Panel() {
@@ -238,6 +279,8 @@ export default function Panel() {
         <Heading>Loom</Heading>
         <IconButton icon="refresh" label={say(lang, 'refresh')} variant="ghost" onPress={() => load(true)} />
       </Row>
+
+      {approval(lang, s.codex)}
 
       {!signedIn ? (
         <Callout tone={connection.tone === 'danger' ? 'danger' : 'warning'} title={connection.text}>
@@ -304,7 +347,7 @@ export default function Panel() {
           {say(lang, s.destination.reason)}
         </Text>
       ) : null}
-      <Row gap="xs">
+      <Row gap="xs" wrap>
         <Text muted size="sm">
           {say(lang, 'field.lastHere')}
         </Text>
@@ -318,7 +361,7 @@ export default function Panel() {
           <Text size="sm">{say(lang, 'word.noneYet')}</Text>
         )}
       </Row>
-      <Row gap="xs">
+      <Row gap="xs" wrap>
         <Text muted size="sm">
           {say(lang, 'field.lastAny')}
         </Text>
@@ -368,9 +411,7 @@ export default function Panel() {
               </Button>
             ) : null}
           </Row>
-          <Text muted size="xs">
-            {modeText(lang, s)}
-          </Text>
+          {s.graphMode === 'off' ? <Text muted size="xs">{say(lang, 'mode.off')}</Text> : null}
         </Stack>
       ) : s.graphsError ? (
         <Text tone="warning" size="sm">
@@ -379,9 +420,6 @@ export default function Panel() {
       ) : null}
 
       {note ? <Text size="sm">{say(lang, note)}</Text> : null}
-      <Text muted size="xs">
-        {say(lang, 'note.readFrom', { home: s.home })}
-      </Text>
     </Stack>
   )
 }
