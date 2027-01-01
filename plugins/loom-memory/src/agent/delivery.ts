@@ -28,16 +28,18 @@ function deadUploader(pid: unknown): boolean {
 }
 
 export async function api<T>(store: Store, path: string, body: unknown, fetcher = fetch, timeoutMs = 10_000): Promise<T> {
+	// Automatic recall has one turn budget, including a possible 401 refresh.
+	const deadline = path === "/retrieve" ? AbortSignal.timeout(timeoutMs) : undefined;
 	const credential = async (rejected?: string) => {
-		try { return await accessToken(store.home, store.config, fetcher, rejected); }
-		catch { throw new CredentialUnavailableError(); }
+		try { return await accessToken(store.home, store.config, fetcher, rejected, deadline); }
+		catch { deadline?.throwIfAborted(); throw new CredentialUnavailableError(); }
 	};
 	const token = await credential();
 	const send = (credential: string) => fetcher(`${store.config.url}${path}`, {
 		method: "POST", headers: {
 			authorization: `Bearer ${credential}`, "content-type": "application/json",
 			...(store.config.graph ? { "x-loom-graph": store.config.graph } : {}),
-		}, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs), redirect: "error",
+		}, body: JSON.stringify(body), signal: deadline ?? AbortSignal.timeout(timeoutMs), redirect: "error",
 	});
 	let response = await send(token);
 	// An explicit 401 means the request was rejected before ingestion, so one

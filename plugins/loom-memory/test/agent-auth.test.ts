@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { CompactEncrypt, importJWK } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { accessToken, completeConnection, connectionRequest } from "../src/agent/auth.js";
+import { accessToken, authLock, completeConnection, connectionRequest } from "../src/agent/auth.js";
 import { accountKey, readConfig, saveConfig } from "../src/agent/config.js";
 import { createRuntime, connectionHook } from "../src/agent/runtime.js";
 import { Store } from "../src/agent/store.js";
@@ -139,6 +139,31 @@ describe("refresh and outbox ownership", () => {
 		}) as typeof fetch;
 		expect(await api(store, "/ingest/picks", {}, fetcher)).toEqual({ ok: true });
 		expect([tries, refreshes]).toEqual([2, 1]);
+	});
+	it("reports a recall timeout without fetching while another process holds the authentication lock", async () => {
+		const f = await fixture(); const { config } = await f.connect();
+		const store = new Store(f.home, config); cleanup.push(() => store.close());
+		let sent = false;
+		await authLock(f.home, async () => {
+			await expect(api(store, "/retrieve", {}, async () => { sent = true; return Response.json({}); }, 50))
+				.rejects.toMatchObject({ name: "TimeoutError" });
+		});
+		expect(sent).toBe(false);
+	});
+	it("shares the recall deadline across one refresh and stops at a second 401", async () => {
+		const f = await fixture(); const { config } = await f.connect();
+		const store = new Store(f.home, config); cleanup.push(() => store.close());
+		const paths: string[] = [], signals = new Set<AbortSignal>();
+		const fetcher: typeof fetch = async (input, init) => {
+			const path = new URL(String(input)).pathname;
+			paths.push(path); signals.add(init!.signal!);
+			return path === "/oauth/token"
+				? Response.json({ access_token: f.token, refresh_token: "rotated", expires_in: 3600, scope: "memory:read memory:write" })
+				: new Response(null, { status: 401 });
+		};
+		await expect(api(store, "/retrieve", {}, fetcher, 6000)).rejects.toMatchObject({ status: 401 });
+		expect(paths).toEqual(["/retrieve", "/oauth/token", "/retrieve"]);
+		expect(signals.size).toBe(1);
 	});
 	it("keeps expired grants queued, signals reconnect, and never repeatedly rotates a revoked token", async () => {
 		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
