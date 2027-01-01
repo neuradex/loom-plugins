@@ -8,7 +8,7 @@ import { atomicJson, digest } from "./config.js";
 
 function eligible(url: URL): boolean {
 	return url.protocol === "https:" && !url.username && !url.password && !addressFamily(url.hostname)
-		&& !url.hostname.startsWith("[") && !Object.keys(process.env).some(key => /^(https?|all|no)_proxy$|^node_use_env_proxy$/i.test(key));
+		&& !url.hostname.startsWith("[") && !Object.keys(process.env).some(key => /^(https?|all)_proxy$/i.test(key) && process.env[key]);
 }
 
 function addressFile(home: string, origin: string): string {

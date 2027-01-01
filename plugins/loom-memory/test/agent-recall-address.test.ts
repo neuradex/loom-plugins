@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TLSSocket } from "node:tls";
 import fc from "fast-check";
-import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { digest } from "../src/agent/config.js";
 import { observeConnections, recallFetch, recentAddress } from "../src/agent/recall-address.js";
 
@@ -27,16 +27,17 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllEnvs(); vi.useRealTimers(); });
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 
+beforeAll(() => observeConnections(home));
+const publish = (authorized: boolean) => channel("undici:client:connected").publish({
+	connectParams: { protocol: url.protocol, host: url.host },
+	socket: Object.create(TLSSocket.prototype, {
+		authorized: { value: authorized }, remotePort: { value: Number(url.port) }, remoteAddress: { value: address },
+	}),
+});
+
 it("records only authorized worker connections in a private file scoped to the origin", async () => {
-	observeConnections(home);
-	const publish = (authorized: boolean) => channel("undici:client:connected").publish({
-		connectParams: { protocol: url.protocol, host: url.host },
-		socket: Object.create(TLSSocket.prototype, {
-			authorized: { value: authorized }, remotePort: { value: Number(url.port) }, remoteAddress: { value: address },
-		}),
-	});
 	publish(false);
-	vi.stubEnv("HTTPS_PROXY", "");
+	vi.stubEnv("HTTPS_PROXY", "http://localhost:8080");
 	publish(true);
 	vi.stubEnv("HTTPS_PROXY", undefined);
 	await new Promise(resolve => setTimeout(resolve, 40));
@@ -45,6 +46,28 @@ it("records only authorized worker connections in a private file scoped to the o
 	await vi.waitFor(() => expect(recentAddress(home, url)).toBe(address));
 	expect(statSync(path(url)).mode & 0o777).toBe(0o600);
 	expect(recentAddress(home, new URL("https://cards.test"))).toBeUndefined();
+});
+
+it.each([
+	["NO_PROXY", "localhost,127.0.0.1,::1"],
+	["no_proxy", "*"],
+	["NODE_USE_ENV_PROXY", "1"],
+	["HTTPS_PROXY", ""],
+	["http_proxy", ""],
+	["All_Proxy", ""],
+])("records and reads a verified address with %s=%s", async (key, value) => {
+	vi.stubEnv(key, value);
+	publish(true);
+	await vi.waitFor(() => expect(recentAddress(home, url)).toBe(address));
+});
+
+it.each(["HTTP_PROXY", "https_proxy", "All_Proxy"])("uses ordinary fetch with a nonempty %s even with NO_PROXY", async key => {
+	save();
+	vi.stubEnv("NO_PROXY", "cards.test");
+	vi.stubEnv(key, "http://localhost:8080");
+	expect(recentAddress(home, url)).toBeUndefined();
+	await recallFetch(home, url.origin, fallback)(url.origin + "/retrieve", post);
+	expect(fallback).toHaveBeenCalledOnce();
 });
 
 it("rejects foreign, future, expired and damaged entries", () => {
@@ -62,7 +85,7 @@ it("rejects foreign, future, expired and damaged entries", () => {
 		}));
 });
 
-it("keeps normal fetch for misses, HTTP, proxies and OAuth", async () => {
+it("keeps normal fetch for misses, HTTP and OAuth", async () => {
 	const send = recallFetch(home, url.origin, fallback);
 	const target = url.origin + "/retrieve";
 	await send(target, post);
@@ -73,12 +96,7 @@ it("keeps normal fetch for misses, HTTP, proxies and OAuth", async () => {
 	await recallFetch(home, http.origin, fallback)(http.origin + "/retrieve", post);
 	save();
 	await send(url.origin + "/oauth/token", post);
-	for (const key of ["HTTP_PROXY", "https_proxy", "All_Proxy", "no_proxy", "NODE_USE_ENV_PROXY"]) {
-		vi.stubEnv(key, "");
-		await send(target, post);
-		vi.stubEnv(key, undefined);
-	}
-	expect(fallback).toHaveBeenCalledTimes(9);
+	expect(fallback).toHaveBeenCalledTimes(4);
 });
 
 // Trust just the ephemeral test certificate on these requests.

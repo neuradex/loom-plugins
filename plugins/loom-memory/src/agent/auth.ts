@@ -178,12 +178,11 @@ const RELEASE_WAIT_MS = 2_000;
  * filesystem call) does not take the lock: the clock is checked before every attempt and
  * again, after the last await, immediately before `fn`. A lock taken too late is released
  * unused. */
-export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 10_000, signal?: AbortSignal): Promise<T> {
+export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 10_000): Promise<T> {
 	const deadline = Date.now() + waitMs;
 	await mkdir(home, { recursive: true, mode: 0o700 });
 	const path = join(home, "auth.lock");
 	for (;;) {
-		signal?.throwIfAborted();
 		if (Date.now() >= deadline) throw new AuthBusyError();
 		try { await mkdir(path, { mode: 0o700 }); break; }
 		catch (error) {
@@ -202,7 +201,6 @@ export async function authLock<T>(home: string, fn: () => Promise<T>, waitMs = 1
 		.then(() => writeFile(join(path, "owner"), owner)).then(() => true, () => false);
 	let result: T;
 	try {
-		signal?.throwIfAborted();
 		if (Date.now() >= deadline) throw new AuthBusyError();
 		result = await fn();
 	} catch (error) {
@@ -501,7 +499,7 @@ export async function completeConnection(encrypted: string, home = dataHome(), f
 }
 
 /** Never race two rotating refreshes or replay a queue under a newly signed-in user. */
-export async function accessToken(home: string, current: Config, fetcher = fetch, rejectedToken?: string, deadline?: AbortSignal): Promise<string> {
+export async function accessToken(home: string, current: Config, fetcher = fetch, rejectedToken?: string): Promise<string> {
 	if (!current.oauth) return current.token;
 	return authLock(home, async () => {
 		const latest = await readConfig(home);
@@ -513,7 +511,7 @@ export async function accessToken(home: string, current: Config, fetcher = fetch
 		const response = await fetcher(`${latest.url}/oauth/token`, {
 			method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
 			body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: latest.oauth.refreshToken }),
-			redirect: "error", signal: deadline ?? AbortSignal.timeout(8000),
+			redirect: "error", signal: AbortSignal.timeout(8000),
 		});
 		if (!response.ok) {
 			if (response.status === 400 || response.status === 401) {
@@ -527,5 +525,5 @@ export async function accessToken(home: string, current: Config, fetcher = fetch
 		const updated = { ...latest, token: tokens.access_token,
 			oauth: { refreshToken: tokens.refresh_token, expiresAt: Date.now() + tokens.expires_in * 1000 } };
 		await saveConfig(updated, home); Object.assign(current, { ...updated, graph: current.graph }); return updated.token;
-	}, undefined, deadline);
+	});
 }

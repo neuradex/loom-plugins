@@ -31446,12 +31446,11 @@ async function released(path) {
 }
 var LOCK_SLACK_MS = 20;
 var RELEASE_WAIT_MS = 2e3;
-async function authLock(home, fn, waitMs = 1e4, signal) {
+async function authLock(home, fn, waitMs = 1e4) {
   const deadline = Date.now() + waitMs;
   await mkdir2(home, { recursive: true, mode: 448 });
   const path = join2(home, "auth.lock");
   for (; ; ) {
-    signal?.throwIfAborted();
     if (Date.now() >= deadline) throw new AuthBusyError();
     try {
       await mkdir2(path, { mode: 448 });
@@ -31469,7 +31468,6 @@ async function authLock(home, fn, waitMs = 1e4, signal) {
   const published = await writeFile2(join2(path, "pid"), String(process.pid)).then(() => writeFile2(join2(path, "owner"), owner)).then(() => true, () => false);
   let result;
   try {
-    signal?.throwIfAborted();
     if (Date.now() >= deadline) throw new AuthBusyError();
     result = await fn();
   } catch (error51) {
@@ -31768,7 +31766,7 @@ async function completeConnection(encrypted, home = dataHome(), fetcher = fetch)
   if (payload.expires_at < Date.now() || payload.expires_at > Date.now() + 18e4) throw new Error("Loom connection response expired.");
   return enroll(home, payload, payload.user_id, fetcher);
 }
-async function accessToken(home, current2, fetcher = fetch, rejectedToken, deadline) {
+async function accessToken(home, current2, fetcher = fetch, rejectedToken) {
   if (!current2.oauth) return current2.token;
   return authLock(home, async () => {
     const latest = await readConfig(home);
@@ -31783,7 +31781,7 @@ async function accessToken(home, current2, fetcher = fetch, rejectedToken, deadl
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: latest.oauth.refreshToken }),
       redirect: "error",
-      signal: deadline ?? AbortSignal.timeout(8e3)
+      signal: AbortSignal.timeout(8e3)
     });
     if (!response.ok) {
       if (response.status === 400 || response.status === 401) {
@@ -31803,7 +31801,7 @@ async function accessToken(home, current2, fetcher = fetch, rejectedToken, deadl
     await saveConfig(updated, home);
     Object.assign(current2, { ...updated, graph: current2.graph });
     return updated.token;
-  }, void 0, deadline);
+  });
 }
 
 // plugins/loom-memory/src/agent/capture-lock.ts
@@ -34829,12 +34827,10 @@ function deadUploader(pid) {
   }
 }
 async function api(store, path, body, fetcher = fetch, timeoutMs = 1e4) {
-  const deadline = path === "/retrieve" ? AbortSignal.timeout(timeoutMs) : void 0;
   const credential = async (rejected) => {
     try {
-      return await accessToken(store.home, store.config, fetcher, rejected, deadline);
+      return await accessToken(store.home, store.config, fetcher, rejected);
     } catch {
-      deadline?.throwIfAborted();
       throw new CredentialUnavailableError();
     }
   };
@@ -34847,7 +34843,7 @@ async function api(store, path, body, fetcher = fetch, timeoutMs = 1e4) {
       ...store.config.graph ? { "x-loom-graph": store.config.graph } : {}
     },
     body: JSON.stringify(body),
-    signal: deadline ?? AbortSignal.timeout(timeoutMs),
+    signal: AbortSignal.timeout(timeoutMs),
     redirect: "error"
   });
   let response = await send(token);
@@ -35629,7 +35625,7 @@ import { isIP as addressFamily } from "node:net";
 import { join as joinPath } from "node:path";
 import { TLSSocket } from "node:tls";
 function eligible(url2) {
-  return url2.protocol === "https:" && !url2.username && !url2.password && !addressFamily(url2.hostname) && !url2.hostname.startsWith("[") && !Object.keys(process.env).some((key) => /^(https?|all|no)_proxy$|^node_use_env_proxy$/i.test(key));
+  return url2.protocol === "https:" && !url2.username && !url2.password && !addressFamily(url2.hostname) && !url2.hostname.startsWith("[") && !Object.keys(process.env).some((key) => /^(https?|all)_proxy$/i.test(key) && process.env[key]);
 }
 function addressFile(home, origin) {
   return joinPath(home, `recall-address-${digest2(origin)}.json`);

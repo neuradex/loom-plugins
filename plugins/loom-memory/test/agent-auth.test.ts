@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { CompactEncrypt, importJWK } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { accessToken, authLock, completeConnection, connectionRequest } from "../src/agent/auth.js";
+import { accessToken, completeConnection, connectionRequest } from "../src/agent/auth.js";
 import { accountKey, readConfig, saveConfig } from "../src/agent/config.js";
 import { createRuntime, connectionHook } from "../src/agent/runtime.js";
 import { Store } from "../src/agent/store.js";
@@ -140,30 +140,44 @@ describe("refresh and outbox ownership", () => {
 		expect(await api(store, "/ingest/picks", {}, fetcher)).toEqual({ ok: true });
 		expect([tries, refreshes]).toEqual([2, 1]);
 	});
-	it("reports a recall timeout without fetching while another process holds the authentication lock", async () => {
+	it("saves a seven-second token rotation before starting six seconds of automatic recall", async () => {
 		const f = await fixture(); const { config } = await f.connect();
+		config.oauth!.expiresAt = 1;
+		config.token = "expired-fixture-token";
+		await saveConfig(config, f.home);
 		const store = new Store(f.home, config); cleanup.push(() => store.close());
-		let sent = false;
-		await authLock(f.home, async () => {
-			await expect(api(store, "/retrieve", {}, async () => { sent = true; return Response.json({}); }, 50))
-				.rejects.toMatchObject({ name: "TimeoutError" });
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		// Native AbortSignal.timeout uses internal timers outside the fake clock.
+		const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+			const controller = new AbortController();
+			setTimeout(() => controller.abort(), ms);
+			return controller.signal;
 		});
-		expect(sent).toBe(false);
-	});
-	it("shares the recall deadline across one refresh and stops at a second 401", async () => {
-		const f = await fixture(); const { config } = await f.connect();
-		const store = new Store(f.home, config); cleanup.push(() => store.close());
-		const paths: string[] = [], signals = new Set<AbortSignal>();
-		const fetcher: typeof fetch = async (input, init) => {
-			const path = new URL(String(input)).pathname;
-			paths.push(path); signals.add(init!.signal!);
-			return path === "/oauth/token"
-				? Response.json({ access_token: f.token, refresh_token: "rotated", expires_in: 3600, scope: "memory:read memory:write" })
-				: new Response(null, { status: 401 });
-		};
-		await expect(api(store, "/retrieve", {}, fetcher, 6000)).rejects.toMatchObject({ status: 401 });
-		expect(paths).toEqual(["/retrieve", "/oauth/token", "/retrieve"]);
-		expect(signals.size).toBe(1);
+		try {
+			const paths: string[] = [];
+			const result = await handleHook(store, {
+				session_id: "slow-refresh", hook_event_name: "UserPromptSubmit", prompt: "prior lesson?",
+			}, async (input, init) => {
+				const path = new URL(String(input)).pathname;
+				paths.push(path);
+				if (path === "/oauth/token") {
+					vi.advanceTimersByTime(7000);
+					init!.signal!.throwIfAborted();
+					return Response.json({ access_token: f.token, refresh_token: "rotated", expires_in: 3600, scope: "memory:read memory:write" });
+				}
+				expect((await readConfig(f.home)).oauth!.refreshToken).toBe("rotated");
+				expect(init).toMatchObject({ method: "POST", headers: { authorization: `Bearer ${f.token}` } });
+				vi.advanceTimersByTime(5999);
+				init!.signal!.throwIfAborted();
+				return Response.json({ candidate_lines: ['<knowledge id="9">prior lesson</knowledge>'], candidates: [{ ref: "kn:9" }] });
+			});
+			expect(paths).toEqual(["/oauth/token", "/retrieve"]);
+			expect(timeout.mock.calls).toEqual([[8000], [6000]]);
+			expect(JSON.stringify(result)).toContain("prior lesson");
+		} finally {
+			timeout.mockRestore();
+			vi.useRealTimers();
+		}
 	});
 	it("keeps expired grants queued, signals reconnect, and never repeatedly rotates a revoked token", async () => {
 		const f = await fixture(); const { config } = await f.connect(); config.oauth!.expiresAt = 1; await saveConfig(config, f.home);
