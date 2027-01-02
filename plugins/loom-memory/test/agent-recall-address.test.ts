@@ -111,7 +111,7 @@ it("checks the original name, sends once, and preserves HTTP, JSON and timeout f
 		"-nodes", "-subj", "/CN=cards.test", "-keyout", "key", "-out", "cert"], { cwd: home, stdio: "ignore" });
 	const seen: unknown[] = [];
 	const server = createServer({ cert: readFileSync(join(home, "cert")), key: readFileSync(join(home, "key")) }, (req, res) => {
-		seen.push([req.headers.host, req.headers.authorization, req.url]);
+		seen.push([req.headers.host, req.headers.authorization, req.url, req.headers["accept-encoding"]]);
 		req.resume();
 		switch (seen.length) {
 			case 1: return res.end('{"ok":true}');
@@ -142,7 +142,7 @@ it("checks the original name, sends once, and preserves HTTP, JSON and timeout f
 		await expect((await send()).json()).rejects.toThrow(SyntaxError);
 		await expect(send()).rejects.toThrow(/^Recall connection failed$/);
 		await expect(send(target, AbortSignal.timeout(300))).rejects.toMatchObject({ name: "TimeoutError" });
-		expect(seen).toEqual(Array(6).fill([target.host, post.headers.authorization, "/retrieve"]));
+		expect(seen).toEqual(Array(6).fill([target.host, post.headers.authorization, "/retrieve", "identity"]));
 		expect(fallback).toHaveBeenCalledTimes(1);
 		expect(readFileSync(path(target), "utf8")).toBe(before);
 	} finally { server.closeAllConnections(); server.close(); }

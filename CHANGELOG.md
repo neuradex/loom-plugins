@@ -6,7 +6,7 @@ Dates are when the version reached `main`. Versions up to 0.3.1 also have [GitHu
 
 ## 0.7.2 (2027-01-02)
 
-- Fewer prompts go without their memories when DNS is slow. Automatic recall skips the lookup if the plugin connected to the server and verified its certificate within the last 24 hours.
+- Fewer prompts go without their memories when DNS is slow. Automatic recall first tries the address of a connection the plugin verified within the last 24 hours. Setups with an HTTP proxy work as before.
 
 ## 0.7.1 (2026-12-27)
 

@@ -35703,6 +35703,7 @@ function tryAddress(url2, address, init, body) {
         clearTimeout(timer);
         try {
           new Headers(init.headers).forEach((value2, key) => req.setHeader(key, value2));
+          req.setHeader("accept-encoding", "identity");
           req.setHeader("content-length", Buffer.byteLength(body));
           req.end(body);
         } catch {

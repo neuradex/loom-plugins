@@ -87,6 +87,8 @@ function tryAddress(url: URL, address: string, init: RequestInit, body: string):
 				clearTimeout(timer);
 				try {
 					new Headers(init.headers).forEach((value, key) => req.setHeader(key, value));
+					// Unlike fetch, this request does not decode a compressed body.
+					req.setHeader("accept-encoding", "identity");
 					req.setHeader("content-length", Buffer.byteLength(body));
 					req.end(body);
 				} catch { fail(); }
