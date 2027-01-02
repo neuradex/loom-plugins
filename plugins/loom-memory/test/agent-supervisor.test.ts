@@ -127,7 +127,7 @@ function holdCaptureLock(home: string, pid: number, config: Config) {
 	// capture lock. Other collectors leave it alone while the owner is alive and
 	// inside the stale-hold bound; recovery comes from the supervisor ending it.
 	const lock = join(home, "capture.lock");
-	if (!existsSync(lock)) mkdirSync(lock);
+	mkdirSync(lock, { recursive: true });
 	// SIGSTOP can land between mkdir and the worker's asynchronous PID write.
 	// Publish the fixture's owner explicitly even when that directory exists;
 	// otherwise this tests an ownerless lock's grace period instead of recovery
