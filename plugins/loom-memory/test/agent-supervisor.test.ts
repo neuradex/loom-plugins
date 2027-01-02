@@ -110,6 +110,9 @@ function readRetryAt(home: string, config: Config): number {
 	const store = new Store(home, config);
 	try { return store.get("delivery", { retryAt: 0 }).retryAt; } finally { store.close(); }
 }
+/** For idle-stop tests. The supervisor looks again every 50 ms while a health check runs; an equal
+ * heartbeat can stay in step with it on a slow machine, so the worker never looks idle. */
+const HEARTBEAT = 130;
 async function waitForFailedUpload(home: string, config: Config): Promise<void> {
 	await expect.poll(() => readRetryAt(home, config), { timeout: 10_000 }).toBeGreaterThan(0);
 }
@@ -127,7 +130,7 @@ function holdCaptureLock(home: string, pid: number, config: Config) {
 	// capture lock. Other collectors leave it alone while the owner is alive and
 	// inside the stale-hold bound; recovery comes from the supervisor ending it.
 	const lock = join(home, "capture.lock");
-	if (!existsSync(lock)) mkdirSync(lock);
+	mkdirSync(lock, { recursive: true });
 	// SIGSTOP can land between mkdir and the worker's asynchronous PID write.
 	// Publish the fixture's owner explicitly even when that directory exists;
 	// otherwise this tests an ownerless lock's grace period instead of recovery
@@ -220,14 +223,14 @@ it.each(["SIGTERM", "SIGKILL"] as const)("does not orphan a worker when the inst
 }, 10_000);
 
 it("stops the worker after idleMs without a real tool call", async () => {
-	const f = await fixture({ idleMs: 250, heartbeatMs: 50 });
+	const f = await fixture({ idleMs: 250, heartbeatMs: HEARTBEAT });
 	const pid = f.supervisor.workerPid!;
 	expect(alive(pid)).toBe(true);
 	await waitUntilWorkerGone(f.supervisor, pid);
 }, 10_000);
 
 it("does not start a worker when only heartbeats continue after idle stop", async () => {
-	const f = await fixture({ idleMs: 250, heartbeatMs: 50 });
+	const f = await fixture({ idleMs: 250, heartbeatMs: HEARTBEAT });
 	const pid = f.supervisor.workerPid!;
 	await waitUntilWorkerGone(f.supervisor, pid);
 	const starts = f.supervisor.workerStarts;
@@ -240,7 +243,7 @@ it("does not start a worker when only heartbeats continue after idle stop", asyn
 }, 10_000);
 
 it("starts the worker again on the next real tool call after idle stop", async () => {
-	const f = await fixture({ idleMs: 250, heartbeatMs: 50 });
+	const f = await fixture({ idleMs: 250, heartbeatMs: HEARTBEAT });
 	const pid = f.supervisor.workerPid!;
 	await waitUntilWorkerGone(f.supervisor, pid);
 	const listed = await f.client.listTools();
@@ -268,7 +271,7 @@ it("does not stop a worker while a real tool call is still in flight", async () 
 }, 10_000);
 
 it("does not idle-stop while a capture is still queued, then delivers it without a tool call", async () => {
-	const f = await fixture({ idleMs: 400, heartbeatMs: 50, capture: true });
+	const f = await fixture({ idleMs: 400, heartbeatMs: HEARTBEAT, capture: true });
 	const pid = f.supervisor.workerPid!;
 	await waitForFailedUpload(f.home, f.config);
 	await new Promise(resolve => setTimeout(resolve, 800));
@@ -283,7 +286,7 @@ it("does not idle-stop while a capture is still queued, then delivers it without
 }, 25_000);
 
 it("uploads a hook capture that arrives after the worker has gone idle", async () => {
-	const f = await fixture({ idleMs: 500, heartbeatMs: 50, capture: true });
+	const f = await fixture({ idleMs: 500, heartbeatMs: HEARTBEAT, capture: true });
 	f.allowUploads();
 	await expectDelivered(f);
 	const pid = f.supervisor.workerPid;

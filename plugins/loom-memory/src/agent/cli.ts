@@ -14,6 +14,7 @@ import { currentEnrollment } from "./auth.js";
 import { Routing } from "./routing.js";
 import { createSupervisedServer } from "./supervisor.js";
 import { checkCodexHooks, currentApproval, observeHook, recheck } from "./codex-hooks.js";
+import { observeConnections } from "./recall-address.js";
 
 process.umask(0o077);
 const CLI_PATH = fileURLToPath(import.meta.url);
@@ -111,6 +112,7 @@ async function main(): Promise<void> {
 		return;
 	}
 	if (command === "mcp-worker") {
+		observeConnections(dataHome());
 		// Also handles abrupt supervisor death: its private stdin pipe reaches EOF.
 		process.stdin.once("end", () => process.exit(0));
 		const runtime = createRuntime(dataHome(), fetch, LOGIN);
