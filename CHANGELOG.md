@@ -4,9 +4,9 @@ What changed for users of the `loom-memory` plugin, newest first. To update, see
 
 Dates are when the version reached `main`. Versions up to 0.3.1 also have [GitHub releases](https://github.com/neuradex/loom-plugins/releases). A change that was merged without a new version number is listed under the next version.
 
-## Unreleased
+## 0.7.2 (2027-01-02)
 
-- Automatic recall can skip slow DNS lookups using a recent verified connection from the local MCP server.
+- Fewer prompts go without their memories when DNS is slow. Automatic recall skips the lookup if the plugin connected to the server and verified its certificate within the last 24 hours.
 
 ## 0.7.1 (2026-12-27)
 

@@ -44924,7 +44924,7 @@ import { arch, platform, release } from "node:os";
 // plugins/loom-memory/.claude-plugin/plugin.json
 var plugin_default = {
   name: "loom-memory",
-  version: "0.7.1",
+  version: "0.7.2",
   description: "Automatically capture coding experiences and recall Loom memory.",
   author: {
     name: "Neuradex"
